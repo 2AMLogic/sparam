@@ -176,19 +176,29 @@ scan_declarations() (
             my $gap = qr/(?:\h+|\h*\r?\n\h*(?:\/\/[\/!]?|\*|\#|;|--)?\h*)/;
             $name =~ s/ /$gap/g;
             my $subject = qr/\bthis${gap}(?:file|program|software|library|package|code|work|document)${gap}is${gap}/i;
-            # Prose that names a licence for another subject ("Licensed under
-            # the GPL, Qucs may be run as an oracle") is policy text, not a
-            # declaration of this file'"'"'s own licence.
-            my $other = qr/,?\h+(?-i:[A-Z][\w.+-]*)(?:\h+\w+){0,2}?\h+(?:may|can|must|should|is|are|was|were|has|have)\b/;
-            my $declaration = qr{
-                (?: ^(?!\h*(?:licen[cs]ed|distributed)) $mark | $subject (?:part${gap}of${gap}[^.!?\r\n]*?\h+)? )
+            my $terms = qr{
                 (?:licen[cs]ed|distributed)${gap}under${gap}
                 (?:the${gap})? (?:terms${gap}(?:and${gap}conditions${gap})?of${gap})?
                 (?:version${gap}\d+(?:\.\d+)*${gap}of${gap})?
                 (?:(?:either|both)${gap})?
                 (?: [\w+-]+(?:\.[\w+-]+)* (?:${gap}Licen[cs]e)? ${gap}(?:or|and)${gap} )*
                 (?:(?:the|a)${gap})? (?:GNU${gap})? $name
-                (?! $other )
+            }ix;
+            # With an implicit subject, the licence phrase must finish the
+            # statement. A comma after the name or version can instead open
+            # the main clause of a sentence about an external tool.
+            my $licence_end = qr{
+                (?:[-.]\w+)* \+?   # rest of an SPDX identifier
+                (?:\h+licen[cs]e)?
+                (?:\h*\([^()\r\n]+\))?
+                (?:,?\h*(?:version\h+|v\.?\h*)?\d+(?:\.\d+)*\+?)?
+                (?:\h+(?:or|and|with|as)(?:\h+[\w()+-]+(?:\.[\w+-]+)*)+)?
+                (?:\h*\([^()\r\n]+\))?
+                \h*(?:[.!?](?!\w) | ; | ,\h*see\b | (?:\*/|-->)?\h*\r?$)
+            }imx;
+            my $declaration = qr{
+                $subject (?:part${gap}of${gap}[^.!?\r\n]*?\h+)? $terms
+                | $mark $terms $licence_end
             }imx;
             while (defined(my $path = <STDIN>)) {
                 chomp $path;

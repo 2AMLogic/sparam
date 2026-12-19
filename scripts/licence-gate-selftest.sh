@@ -326,7 +326,7 @@ branch_against_moved_base() {
 }
 
 run_cases() {
-    local dir spec_path quoted_path identifier
+    local dir spec_path quoted_path identifier prefix
 
     dir="${WORK}/clean-workspace"
     git clone -q "$BASE_REPO" "$dir"
@@ -478,6 +478,25 @@ run_cases() {
     expect_output 'notices: FAIL copyleft-boilerplate: crate-a/src/lib.rs:1:'
     end_case
 
+    dir="$(new_case standalone-declaration)"
+    printf 'Licensed under the %s, version 3.\n' 'GNU General Public License' > "${dir}/crate-a/LICENSE"
+    sgit "$dir" add crate-a/LICENSE
+    check_notice_case "$dir" 'a standalone declaration in a licence file is rejected' \
+        'copyleft-boilerplate: crate-a/LICENSE:1:'
+
+    printf 'Distributed under %s.\n' GPL-3.0-or-later > "${dir}/crate-a/LICENSE"
+    check_notice_case "$dir" 'a standalone distribution declaration with an SPDX version is rejected' \
+        'copyleft-boilerplate: crate-a/LICENSE:1:'
+
+    dir="$(new_case qualified-declaration)"
+    printf '// Licensed under the %s (GPL), version 3 or later; see COPYING.\n' 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a source declaration with an abbreviation and licence details is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// Licensed under the %s as published by the Free Software Foundation.\n' 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a source declaration qualified by the licence publisher is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
     dir="$(new_case wrapped-declaration)"
     printf '// This file is licensed under the terms of the\n// %s, version 3.\n' 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a copyleft declaration wrapped across source comment lines is rejected' \
@@ -521,6 +540,14 @@ run_cases() {
     dir="$(new_case policy-bullet)"
     printf -- '- Licensed under the %s, Qucs may be run as an external oracle.\n' GPL >> "${dir}/CONTRIBUTING.md"
     check_notice_case "$dir" 'a policy bullet naming an external tool'"'"'s licence is accepted'
+
+    dir="$(new_case external-tool-policy)"
+    for prefix in '' '- '; do
+        printf '%sLicensed under the %s, Qucs provides a reference implementation.\n' "$prefix" GPL > "${dir}/CONTRIBUTING.md"
+        check_notice_case "$dir" "a policy line starting with '${prefix}Licensed under' may describe an external tool"
+    done
+    printf -- '- Distributed under the %s, version 3, the tool supplies test data.\n' 'GNU General Public License' > "${dir}/CONTRIBUTING.md"
+    check_notice_case "$dir" 'a versioned licence in the introductory clause of a policy bullet is accepted'
 
     dir="$(new_case alternative-licences)"
     printf '// This file is part of a library licensed under either MIT or %s.\n' OSL-3.0 > "${dir}/crate-a/src/lib.rs"
