@@ -192,6 +192,21 @@ add_dependency() {
     (cd "$dir" && cargo generate-lockfile --offline --quiet)
 }
 
+add_dev_dependency() {
+    local dir=$1 name=$2 licence=$3
+    local manifest="${dir}/deps/${name}/Cargo.toml"
+    mkdir -p "${dir}/deps/${name}/src"
+    {
+        printf '[package]\nname = "%s"\nversion = "0.1.0"\nlicense = "%s"\nedition = "2021"\n' "$name" "$licence"
+    } > "$manifest"
+    printf 'pub fn d() {}\n' > "${dir}/deps/${name}/src/lib.rs"
+    printf '\n[dev-dependencies]\n%s = { path = "../deps/%s" }\n' "$name" "$name" >> "${dir}/crate-a/Cargo.toml"
+    # A path crate inside the workspace root is an implicit member; excluding it
+    # leaves the dev-dependency edge as the only way the crate is reached.
+    sed -i 's|^members = \["crate-a"\]$|&\nexclude = ["deps"]|' "${dir}/Cargo.toml"
+    (cd "$dir" && cargo generate-lockfile --offline --quiet)
+}
+
 notice_spdx() {
     printf '// %s: %s\n' 'SPDX-License-Identifier' "$2" > "$1"
 }
@@ -365,6 +380,16 @@ run_cases() {
     fi
     end_case
 
+    dir="$(new_case dependency-dev-only)"
+    add_dev_dependency "$dir" dev-gpl-dep 'GPL-3.0-only'
+    commit_all "$dir" 'add a dev-dependency under a copyleft licence'
+    begin_case 'dev-dependency under a copyleft licence is rejected and the crate is named'
+    run_gate gate_in "$dir"
+    expect_exit 1
+    expect_output 'dependencies: FAIL'
+    expect_output 'dev-gpl-dep'
+    end_case
+
     for identifier in GPL-3.0-or-later OSL-3.0 CERN-OHL-S-2.0 CERN-OHL-W-2.0; do
         dir="$(new_case "notice-spdx-${identifier}")"
         notice_spdx "${dir}/crate-a/src/lib.rs" "$identifier"
@@ -470,6 +495,32 @@ run_cases() {
     dir="$(new_case policy-with-title)"
     printf '%s sources must go through the spec route.\n' 'Mozilla Public License Version 2.0' >> "${dir}/CONTRIBUTING.md"
     check_notice_case "$dir" 'policy prose starting with a licence title is accepted'
+
+    dir="$(new_case compound-field)"
+    printf '// %s: %s AND %s\n' License MIT GPL-3.0-only > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a copyleft licence after a permissive term in a non-spec licence field is rejected' \
+        'licence-field: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case parenthesised-field)"
+    printf '// %s: (%s)\n' License GPL-3.0-only > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a parenthesised copyleft licence in a non-spec licence field is rejected' \
+        'licence-field: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case compound-field-in-spec)"
+    write_spec "${dir}/docs/specs/measurement.md" "MIT AND ${identifier:-GPL-2.0-or-later}"
+    check_notice_case "$dir" 'a compound copyleft licence in spec-route source metadata is accepted'
+
+    dir="$(new_case field-then-prose)"
+    printf '// %s: MIT. %s tools may be run externally.\n' License GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a permissive licence field followed by a sentence about copyleft tools is accepted'
+
+    dir="$(new_case policy-about-tool-licence)"
+    printf 'Licensed under the %s, Qucs may be run as an external oracle.\n' GPL >> "${dir}/CONTRIBUTING.md"
+    check_notice_case "$dir" 'policy prose naming an external tool'"'"'s licence is accepted'
+
+    dir="$(new_case policy-bullet)"
+    printf -- '- Licensed under the %s, Qucs may be run as an external oracle.\n' GPL >> "${dir}/CONTRIBUTING.md"
+    check_notice_case "$dir" 'a policy bullet naming an external tool'"'"'s licence is accepted'
 
     dir="$(new_case alternative-licences)"
     printf '// This file is part of a library licensed under either MIT or %s.\n' OSL-3.0 > "${dir}/crate-a/src/lib.rs"

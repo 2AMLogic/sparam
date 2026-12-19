@@ -3,6 +3,8 @@ all-features = true
 
 [licenses]
 version = 2
+# Dev-dependencies are part of the resolved graph that CI and contributors build.
+include-dev = true
 allow = [
     "0BSD",
     "Apache-2.0",

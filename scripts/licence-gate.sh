@@ -107,7 +107,12 @@ readonly VERSION_NUMBER='[0-9]+([.][0-9]+)*'
 readonly TITLE_VERSION="([, -]+([Vv]ersion |v[.]? ?)?${VERSION_NUMBER})?"
 readonly LICENCE_TITLE="(GNU (AFFERO |LESSER |LIBRARY )?GENERAL PUBLIC LICENSE|GNU FREE DOCUMENTATION LICENSE|COMMON DEVELOPMENT AND DISTRIBUTION LICENSE|EUROPEAN UNION PUBLIC LICEN[CS]E)${TITLE_VERSION}|Mozilla Public License Version ${VERSION_NUMBER}|Eclipse Public License - v ${VERSION_NUMBER}|Creative Commons Attribution-(ShareAlike|NonCommercial)[A-Za-z-]* ${VERSION_NUMBER}( International)?"
 readonly LICENCE_BODY='TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION|Everyone is permitted to copy and distribute verbatim copies of this license document|Copyright \([Cc]\).*Free Software Foundation'
-readonly LICENCE_FIELD="${MARK}licen[cs](e|ed under)[_\"'[:space:]]*[:=]?[_\"'[:space:]]*(the[[:space:]]+)?(gnu[[:space:]]+)?(version[[:space:]]+|v[.]?[[:space:]]*)?${COPYLEFT}"
+# The value of a licence field is scanned as a whole: an SPDX-style expression
+# may name a copyleft licence after permissive terms or inside parentheses. A
+# full stop only continues a token when an alphanumeric follows it, so the
+# sentence "License: MIT. GPL tools may be run externally." still passes.
+readonly FIELD_VALUE="([A-Za-z0-9+-]+([.][A-Za-z0-9]+)*[[:blank:]\"')]+|[(\"'])*"
+readonly LICENCE_FIELD="${MARK}licen[cs]e[_\"'[:space:]]*([:=][[:space:]]*${FIELD_VALUE}|(the[[:space:]]+)?(gnu[[:space:]]+)?(version[[:space:]]+|v[.]?[[:space:]]*)?)${COPYLEFT}"
 readonly -a NOTICE_RULES=(
     $'spdx-declaration\tall\ti\t'"SPDX-License-Identifier:.*${COPYLEFT}"
     $'copyleft-boilerplate\tall\ti\t'"${FSF_NOTICE}|${OTHER_NOTICE}"
@@ -171,14 +176,19 @@ scan_declarations() (
             my $gap = qr/(?:\h+|\h*\r?\n\h*(?:\/\/[\/!]?|\*|\#|;|--)?\h*)/;
             $name =~ s/ /$gap/g;
             my $subject = qr/\bthis${gap}(?:file|program|software|library|package|code|work|document)${gap}is${gap}/i;
+            # Prose that names a licence for another subject ("Licensed under
+            # the GPL, Qucs may be run as an oracle") is policy text, not a
+            # declaration of this file'"'"'s own licence.
+            my $other = qr/,?\h+(?-i:[A-Z][\w.+-]*)(?:\h+\w+){0,2}?\h+(?:may|can|must|should|is|are|was|were|has|have)\b/;
             my $declaration = qr{
-                (?: $mark | $subject (?:part${gap}of${gap}[^.!?\r\n]*?\h+)? )
+                (?: ^(?!\h*(?:licen[cs]ed|distributed)) $mark | $subject (?:part${gap}of${gap}[^.!?\r\n]*?\h+)? )
                 (?:licen[cs]ed|distributed)${gap}under${gap}
                 (?:the${gap})? (?:terms${gap}(?:and${gap}conditions${gap})?of${gap})?
                 (?:version${gap}\d+(?:\.\d+)*${gap}of${gap})?
                 (?:(?:either|both)${gap})?
                 (?: [\w+-]+(?:\.[\w+-]+)* (?:${gap}Licen[cs]e)? ${gap}(?:or|and)${gap} )*
                 (?:(?:the|a)${gap})? (?:GNU${gap})? $name
+                (?! $other )
             }imx;
             while (defined(my $path = <STDIN>)) {
                 chomp $path;
