@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly NAME='licence gate'
+readonly SPEC_ROUTE_DIR='docs/specs'
+readonly SPEC_ROUTE_SOURCES='docs/sources.md'
+readonly SELF='scripts/licence-gate.sh'
+
+usage() {
+    cat <<'EOF'
+usage: scripts/licence-gate.sh [--base <ref>]
+
+Clean-room licence gate for the repository containing the current directory.
+The policy is CONTRIBUTING.md. Exit codes: 0 every check passed, 1 the gate
+rejected the content, 2 a usage or environment error.
+
+Checks
+  dependencies
+      cargo-deny `check licenses` over the resolved workspace graph
+      (Cargo.lock, --locked). Every crate must be satisfied by the permissive
+      allowlist in deny.toml; a crate with no licence, an unparsable licence
+      expression or any other licence is rejected by name. Needs cargo-deny:
+      on PATH, or CARGO_DENY set to its binary.
+  notices
+      Tracked files must not carry a copyleft licence notice: an SPDX licence
+      declaration, FSF, Eclipse or Mozilla notice boilerplate, a copy of a
+      copyleft licence text, or, outside the spec route, a Licence: or
+      License: field naming a copyleft licence. Licence names in prose are
+      allowed, and docs/specs/ and docs/sources.md may record a source's
+      licence in such a field.
+  spec-route
+      Only with --base <ref>, the pull request's base branch. The complete
+      diff from the merge base of <ref> and HEAD, deleted paths and both sides
+      of a rename included, must lie either wholly inside docs/specs/ and
+      docs/sources.md or wholly outside them.
+
+scripts/licence-gate.sh itself is not scanned for notices; it holds the
+patterns.
+EOF
+}
+
+die() {
+    printf '%s: error: %s\n' "$NAME" "$*" >&2
+    exit 2
+}
+
+say() {
+    printf '%s: %s\n' "$NAME" "$*"
+}
+
+indent() {
+    if [[ -n $1 ]]; then
+        printf '%s\n' "$1" | sed 's/^/      /'
+    fi
+}
+
+BASE=''
+while (($#)); do
+    case $1 in
+        --base)
+            [[ $# -ge 2 && -n $2 ]] || die '--base needs a reference'
+            BASE=$2
+            shift 2
+            ;;
+        --base=*)
+            BASE=${1#--base=}
+            [[ -n $BASE ]] || die '--base needs a reference'
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage >&2
+            die "unknown argument: $1"
+            ;;
+    esac
+done
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || die 'not inside a git repository'
+[[ -f "${ROOT}/Cargo.toml" ]] || die "${ROOT}/Cargo.toml is missing"
+[[ -f "${ROOT}/Cargo.lock" ]] || die "${ROOT}/Cargo.lock is missing; the dependency check reads the committed lockfile"
+[[ -f "${ROOT}/deny.toml" ]] || die "${ROOT}/deny.toml is missing"
+
+CARGO_DENY="${CARGO_DENY:-cargo-deny}"
+command -v "$CARGO_DENY" >/dev/null 2>&1 \
+    || die 'cargo-deny is not installed: put cargo-deny on PATH or set CARGO_DENY to its binary'
+
+readonly MARK="^([[:space:]_]|[/>#*+|;:\"'!<,@{-])*"
+readonly COPYLEFT='((A|L)?GPL|GFDL|(Affero |Lesser |Library )?General Public Licen[cs]e|Mozilla Public Licen[cs]e|MPL[- v]*[0-9]|Eclipse Public Licen[cs]e|EPL[- v]*[0-9]|CDDL|Common Development and Distribution Licen[cs]e|EUPL|European Union Public Licen[cs]e|SISSL|Sun Industry Standards Source Licen[cs]e|SSPL|Server Side Public Licen[cs]e|CC[- ]BY[- ]SA|CC[- ]BY[- ]NC)'
+readonly FSF_NOTICE='this (program|file|software|library|package) is free software[:;,]|is free software[:;,][[:space:]]*you can (re)?distribute|you should have received a copy of the GNU|write to the Free Software Foundation, Inc|51 Franklin Street, Fifth Floor|along with this (program|file|software|library|package)[.;,]? if not|if not, see .*gnu\.org/licen[cs]es|either version [0-9.]+ of the (gnu )?(affero |lesser |library )?(general public )?licen[cs]e'
+readonly OTHER_NOTICE='this source code form is subject to the terms of|made available under the terms of the Eclipse Public License'
+readonly DECLARATION="this (file|program|software|library|package|code|work|document) (is licen[cs]ed under|is part of .*licen[cs]ed under).*${COPYLEFT}"
+readonly LICENCE_TEXT='GNU (AFFERO |LESSER |LIBRARY )?GENERAL PUBLIC LICENSE|GNU FREE DOCUMENTATION LICENSE|TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION|Everyone is permitted to copy and distribute verbatim copies of this license document|Mozilla Public License Version [0-9]|Eclipse Public License - v [0-9]|COMMON DEVELOPMENT AND DISTRIBUTION LICENSE|EUROPEAN UNION PUBLIC LICEN[CS]E|Creative Commons Attribution-(ShareAlike|NonCommercial)[A-Za-z-]* [0-9]|Copyright \([Cc]\).*Free Software Foundation'
+readonly LICENCE_FIELD="${MARK}licen[cs](e|ed under)[_\"'[:space:]]*[:=]?[_\"'[:space:]]*(the[[:space:]]+)?(gnu[[:space:]]+)?(version[[:space:]]+|v[.]?[[:space:]]*)?${COPYLEFT}"
+readonly -a NOTICE_RULES=(
+    $'spdx-declaration\tall\ti\t'"SPDX-License-Identifier:.*${COPYLEFT}"
+    $'copyleft-boilerplate\tall\ti\t'"${FSF_NOTICE}|${OTHER_NOTICE}|${DECLARATION}"
+    $'copyleft-licence-text\tall\tc\t'"${LICENCE_TEXT}"
+    $'licence-field\tnon-spec\ti\t'"${LICENCE_FIELD}"
+)
+
+check_dependencies() {
+    local version out status=0
+    version="$("$CARGO_DENY" --version 2>/dev/null || printf 'unknown version')"
+    say "dependencies: ${version}, check licenses with ${ROOT}/deny.toml"
+    out="$("$CARGO_DENY" --color never --manifest-path "${ROOT}/Cargo.toml" --config "${ROOT}/deny.toml" \
+        --locked check licenses -A license-not-encountered 2>&1)" || status=$?
+    if ((status != 0)); then
+        indent "$out"
+        say "dependencies: FAIL (cargo-deny exited ${status}; the report above names each offending crate and its licence expression)"
+        return 1
+    fi
+    say "dependencies: ok"
+}
+
+scan_rule() {
+    local name=$1 scope=$2 mode=$3 regex=$4
+    local -a options=(-n -I -E)
+    local -a pathspecs=('.' ":(exclude)${SELF}")
+    if [[ $mode == i ]]; then
+        options+=(-i)
+    fi
+    if [[ $scope == non-spec ]]; then
+        pathspecs+=(":(exclude)${SPEC_ROUTE_DIR}" ":(exclude)${SPEC_ROUTE_SOURCES}")
+    fi
+    local matches status=0 line
+    matches="$(git -C "$ROOT" -c core.quotePath=false grep "${options[@]}" -e "$regex" -- "${pathspecs[@]}" 2>&1)" \
+        || status=$?
+    case $status in
+        0)
+            while IFS= read -r line; do
+                say "notices: FAIL ${name}: ${line}"
+            done <<<"$matches"
+            return 1
+            ;;
+        1)
+            return 0
+            ;;
+        *)
+            die "git grep failed for notice rule ${name}: ${matches}"
+            ;;
+    esac
+}
+
+check_notices() {
+    local record name scope mode regex failed=0 scanned
+    for record in "${NOTICE_RULES[@]}"; do
+        IFS=$'\t' read -r name scope mode regex <<<"$record"
+        scan_rule "$name" "$scope" "$mode" "$regex" || failed=1
+    done
+    scanned="$(git -C "$ROOT" ls-files | wc -l)"
+    if ((failed)); then
+        say "notices: FAIL copyleft licence notice(s) in tracked files (CONTRIBUTING.md: copyleft sources are read through the spec route and never copied)"
+        return 1
+    fi
+    say "notices: ok (${scanned} tracked files)"
+}
+
+check_spec_route() {
+    local base=$1 base_sha head_sha merge_base records index status path entry
+    base_sha="$(git -C "$ROOT" rev-parse --verify --quiet --end-of-options "${base}^{commit}")" \
+        || die "cannot resolve base reference: ${base}"
+    head_sha="$(git -C "$ROOT" rev-parse --verify --quiet HEAD)" || die 'cannot resolve HEAD'
+    merge_base="$(git -C "$ROOT" merge-base "$base_sha" "$head_sha")" \
+        || die "no common ancestor between ${base} and HEAD"
+    say "spec-route: base ${base} at ${base_sha:0:12}, merge base ${merge_base:0:12}, head ${head_sha:0:12}"
+    records="$(git -C "$ROOT" -c core.quotePath=false diff --name-status --no-renames -z "$merge_base" "$head_sha" \
+        | tr '\0' '\036')" || die 'git diff failed'
+    local -a parts=() spec=() other=()
+    IFS=$'\036' read -r -a parts <<<"$records"
+    for ((index = 0; index + 1 < ${#parts[@]}; index += 2)); do
+        status="${parts[index]}"
+        path="${parts[index + 1]}"
+        if [[ $path == "$SPEC_ROUTE_SOURCES" || $path == "${SPEC_ROUTE_DIR}/"* ]]; then
+            spec+=("${status} ${path}")
+        else
+            other+=("${status} ${path}")
+        fi
+    done
+    local route="${SPEC_ROUTE_DIR}/ or ${SPEC_ROUTE_SOURCES}"
+    if ((${#other[@]} == 0)); then
+        if ((${#spec[@]} > 0)); then
+            say "spec-route: ok (spec-route change: ${#spec[@]} path(s), all under ${route})"
+        else
+            say "spec-route: ok (no changes)"
+        fi
+        return 0
+    fi
+    if ((${#spec[@]} == 0)); then
+        say "spec-route: ok (ordinary change: ${#other[@]} path(s), none under ${route})"
+        return 0
+    fi
+    say "spec-route: FAIL mixed change: ${#spec[@]} path(s) under ${route} and ${#other[@]} outside it"
+    for entry in "${spec[@]}"; do
+        say "spec-route:     spec-route ${entry}"
+    done
+    for entry in "${other[@]}"; do
+        say "spec-route:     outside    ${entry}"
+    done
+    say "spec-route:     CONTRIBUTING.md: a spec-route pull request touches ${route} only"
+    return 1
+}
+
+say "repository: ${ROOT}"
+failures=0
+check_dependencies || failures=$((failures + 1))
+check_notices || failures=$((failures + 1))
+if [[ -n $BASE ]]; then
+    check_spec_route "$BASE" || failures=$((failures + 1))
+else
+    say 'spec-route: skipped (no --base; pass the pull request'"'"'s base branch to check its path isolation)'
+fi
+if ((failures > 0)); then
+    say "FAIL (${failures} check(s) failed)"
+    exit 1
+fi
+say 'PASS'
