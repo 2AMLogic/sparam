@@ -14,7 +14,7 @@ built there at run time, so no copyleft notice and no disallowed dependency is
 ever tracked. Fixture text that would match a notice rule is assembled from
 pieces, which is what lets this file itself pass the gate.
 
-Needs git, cargo and cargo-deny (or CARGO_DENY naming its binary). The scratch
+Needs git, Perl, cargo and cargo-deny (or CARGO_DENY naming its binary). The scratch
 workspaces contain path dependencies only, so no network access happens.
 
 Exit codes
@@ -116,6 +116,21 @@ gate_in() {
     (cd "$dir" && scripts/licence-gate.sh "$@")
 }
 
+# Without an expected diagnostic, the entire gate must pass.
+check_notice_case() {
+    local dir=$1 description=$2 diagnostic=${3:-}
+    begin_case "$description"
+    run_gate gate_in "$dir"
+    if [[ -n $diagnostic ]]; then
+        expect_exit 1
+        expect_output "notices: FAIL ${diagnostic}"
+    else
+        expect_exit 0
+        expect_output 'notices: ok'
+    fi
+    end_case
+}
+
 sgit() {
     local dir=$1
     shift
@@ -178,7 +193,7 @@ add_dependency() {
 }
 
 notice_spdx() {
-    printf '// %s: %s\n' 'SPDX-License-Identifier' 'GPL-3.0-or-later' > "$1"
+    printf '// %s: %s\n' 'SPDX-License-Identifier' "$2" > "$1"
 }
 
 notice_fsf() {
@@ -296,7 +311,7 @@ branch_against_moved_base() {
 }
 
 run_cases() {
-    local dir spec_path quoted_path
+    local dir spec_path quoted_path identifier
 
     dir="${WORK}/clean-workspace"
     git clone -q "$BASE_REPO" "$dir"
@@ -350,14 +365,13 @@ run_cases() {
     fi
     end_case
 
-    dir="$(new_case notice-spdx)"
-    notice_spdx "${dir}/crate-a/src/lib.rs"
-    commit_all "$dir" 'add a copyleft licence identifier'
-    begin_case 'copyleft SPDX licence declaration is rejected'
-    run_gate gate_in "$dir"
-    expect_exit 1
-    expect_output 'notices: FAIL spdx-declaration: crate-a/src/lib.rs:1:'
-    end_case
+    for identifier in GPL-3.0-or-later OSL-3.0 CERN-OHL-S-2.0 CERN-OHL-W-2.0; do
+        dir="$(new_case "notice-spdx-${identifier}")"
+        notice_spdx "${dir}/crate-a/src/lib.rs" "$identifier"
+        commit_all "$dir" 'add a copyleft licence identifier'
+        check_notice_case "$dir" "copyleft SPDX identifier ${identifier} in tracked source is rejected" \
+            'spdx-declaration: crate-a/src/lib.rs:1:'
+    done
 
     dir="$(new_case notice-boilerplate)"
     notice_fsf "${dir}/crate-a/src/notice.rs"
@@ -438,6 +452,38 @@ run_cases() {
     expect_exit 1
     expect_output 'notices: FAIL copyleft-boilerplate: crate-a/src/lib.rs:1:'
     end_case
+
+    dir="$(new_case wrapped-declaration)"
+    printf '// This file is licensed under the terms of the\n// %s, version 3.\n' 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a copyleft declaration wrapped across source comment lines is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case distribution-declaration)"
+    printf '// This file is distributed under the terms of the %s, version 3.\n' 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a copyleft distribution declaration is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case policy-with-declaration)"
+    printf 'This library is licensed under %s. %s tools may be run as external programs.\n' MIT GPL >> "${dir}/CONTRIBUTING.md"
+    check_notice_case "$dir" 'a separate sentence mentioning copyleft tools after a permissive declaration is accepted'
+
+    dir="$(new_case policy-with-title)"
+    printf '%s sources must go through the spec route.\n' 'Mozilla Public License Version 2.0' >> "${dir}/CONTRIBUTING.md"
+    check_notice_case "$dir" 'policy prose starting with a licence title is accepted'
+
+    dir="$(new_case alternative-licences)"
+    printf '// This file is part of a library licensed under either MIT or %s.\n' OSL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a copyleft alternative in an explicit source declaration is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case hardware-licence-field)"
+    printf '// %s: %s\n' License CERN-OHL-S-2.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a reciprocal hardware licence in a non-spec licence field is rejected' \
+        'licence-field: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case permissive-spdx)"
+    notice_spdx "${dir}/crate-a/src/lib.rs" CERN-OHL-P-2.0
+    check_notice_case "$dir" 'the permissive CERN identifier in a source file is accepted'
 
     dir="$(new_case spec-only)"
     write_spec "${dir}/docs/specs/touchstone.md" 'GPL-2.0-or-later'

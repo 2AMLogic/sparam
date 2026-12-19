@@ -23,9 +23,10 @@ Checks
       on PATH, or CARGO_DENY set to its binary.
   notices
       Reject copyleft licence declarations (SPDX or prose), notice
-      boilerplate and copied copyleft licence text in tracked files. Also
-      reject a Licence: or License: field naming a copyleft licence outside
-      the spec route. Prose and spec source metadata may name licences.
+      boilerplate and copied copyleft licence text in tracked files using Perl
+      and Git. Also reject a Licence: or License: field naming a copyleft
+      licence outside the spec route. Prose and spec source metadata may name
+      licences.
   spec-route
       With --base, compare the PR head (--head, default HEAD) to its merge
       base with the given base ref. All changed paths, including deletions and
@@ -98,18 +99,19 @@ CARGO_DENY="${CARGO_DENY:-cargo-deny}"
 command -v "$CARGO_DENY" >/dev/null 2>&1 \
     || die 'cargo-deny is not installed: put cargo-deny on PATH or set CARGO_DENY to its binary'
 
-readonly MARK="^([[:space:]_]|[/>#*+|;:\"'!<,@{-])*"
-readonly COPYLEFT='((A|L)?GPL|GFDL|(Affero |Lesser |Library )?General Public Licen[cs]e|Mozilla Public Licen[cs]e|MPL[- v]*[0-9]|Eclipse Public Licen[cs]e|EPL[- v]*[0-9]|CDDL|Common Development and Distribution Licen[cs]e|EUPL|European Union Public Licen[cs]e|SISSL|Sun Industry Standards Source Licen[cs]e|SSPL|Server Side Public Licen[cs]e|CC[- ]BY[- ]SA|CC[- ]BY[- ]NC)'
+readonly MARK="^([[:blank:]_]|[/>#*+|;:\"'!<,@{-])*"
+readonly COPYLEFT='((A|L)?GPL|GFDL|(Affero |Lesser |Library )?General Public Licen[cs]e|Mozilla Public Licen[cs]e|MPL[-[:blank:]v]*[0-9]|Eclipse Public Licen[cs]e|EPL[-[:blank:]v]*[0-9]|CDDL|Common Development and Distribution Licen[cs]e|EUPL|European Union Public Licen[cs]e|SISSL|Sun Industry Standards Source Licen[cs]e|SSPL|Server Side Public Licen[cs]e|OSL-[0-9]|Open Software Licen[cs]e|CERN-OHL-[SW]-[0-9]|CC[-[:blank:]]BY[-[:blank:]]SA|CC[-[:blank:]]BY[-[:blank:]]NC)'
 readonly FSF_NOTICE='this (program|file|software|library|package) is free software[:;,]|is free software[:;,][[:space:]]*you can (re)?distribute|you should have received a copy of the GNU|write to the Free Software Foundation, Inc|51 Franklin Street, Fifth Floor|along with this (program|file|software|library|package)[.;,]? if not|if not, see .*gnu\.org/licen[cs]es|either version [0-9.]+ of the (gnu )?(affero |lesser |library )?(general public )?licen[cs]e'
 readonly OTHER_NOTICE='this source code form is subject to the terms of|made available under the terms of the Eclipse Public License'
-readonly DECLARATION="(${MARK}|this (file|program|software|library|package|code|work|document) (is |is part of .*))licen[cs]ed under.*${COPYLEFT}"
-readonly LICENCE_TITLE='GNU (AFFERO |LESSER |LIBRARY )?GENERAL PUBLIC LICENSE|GNU FREE DOCUMENTATION LICENSE|Mozilla Public License Version [0-9]|Eclipse Public License - v [0-9]|COMMON DEVELOPMENT AND DISTRIBUTION LICENSE|EUROPEAN UNION PUBLIC LICEN[CS]E|Creative Commons Attribution-(ShareAlike|NonCommercial)[A-Za-z-]* [0-9]'
+readonly VERSION_NUMBER='[0-9]+([.][0-9]+)*'
+readonly TITLE_VERSION="([, -]+([Vv]ersion |v[.]? ?)?${VERSION_NUMBER})?"
+readonly LICENCE_TITLE="(GNU (AFFERO |LESSER |LIBRARY )?GENERAL PUBLIC LICENSE|GNU FREE DOCUMENTATION LICENSE|COMMON DEVELOPMENT AND DISTRIBUTION LICENSE|EUROPEAN UNION PUBLIC LICEN[CS]E)${TITLE_VERSION}|Mozilla Public License Version ${VERSION_NUMBER}|Eclipse Public License - v ${VERSION_NUMBER}|Creative Commons Attribution-(ShareAlike|NonCommercial)[A-Za-z-]* ${VERSION_NUMBER}( International)?"
 readonly LICENCE_BODY='TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION|Everyone is permitted to copy and distribute verbatim copies of this license document|Copyright \([Cc]\).*Free Software Foundation'
 readonly LICENCE_FIELD="${MARK}licen[cs](e|ed under)[_\"'[:space:]]*[:=]?[_\"'[:space:]]*(the[[:space:]]+)?(gnu[[:space:]]+)?(version[[:space:]]+|v[.]?[[:space:]]*)?${COPYLEFT}"
 readonly -a NOTICE_RULES=(
     $'spdx-declaration\tall\ti\t'"SPDX-License-Identifier:.*${COPYLEFT}"
-    $'copyleft-boilerplate\tall\ti\t'"${FSF_NOTICE}|${OTHER_NOTICE}|${DECLARATION}"
-    $'copyleft-licence-text\tall\tc\t'"${MARK}(${LICENCE_TITLE})|${LICENCE_BODY}"
+    $'copyleft-boilerplate\tall\ti\t'"${FSF_NOTICE}|${OTHER_NOTICE}"
+    $'copyleft-licence-text\tall\tc\t'"${MARK}(${LICENCE_TITLE})[[:space:][:punct:]]*$|${LICENCE_BODY}"
     $'licence-field\tnon-spec\ti\t'"${LICENCE_FIELD}"
 )
 
@@ -156,12 +158,60 @@ scan_rule() {
     esac
 }
 
+# git grep selects tracked text files. Inspect each candidate separately so a
+# declaration can wrap across comment lines without crossing a file boundary.
+scan_declarations() (
+    cd "$ROOT" || exit 2
+    { git grep -Iilz -E 'licen[cs]ed|distributed' -- . ":(exclude)${SELF}" || [[ $? == 1 ]]; } |
+        perl -0 -e '
+            use strict;
+            use warnings;
+            my ($mark, $name) = @ARGV;
+            # Whitespace between words can include a continued source comment.
+            my $gap = qr/(?:\h+|\h*\r?\n\h*(?:\/\/[\/!]?|\*|\#|;|--)?\h*)/;
+            $name =~ s/ /$gap/g;
+            my $subject = qr/\bthis${gap}(?:file|program|software|library|package|code|work|document)${gap}is${gap}/i;
+            my $declaration = qr{
+                (?: $mark | $subject (?:part${gap}of${gap}[^.!?\r\n]*?\h+)? )
+                (?:licen[cs]ed|distributed)${gap}under${gap}
+                (?:the${gap})? (?:terms${gap}(?:and${gap}conditions${gap})?of${gap})?
+                (?:version${gap}\d+(?:\.\d+)*${gap}of${gap})?
+                (?:(?:either|both)${gap})?
+                (?: [\w+-]+(?:\.[\w+-]+)* (?:${gap}Licen[cs]e)? ${gap}(?:or|and)${gap} )*
+                (?:(?:the|a)${gap})? (?:GNU${gap})? $name
+            }imx;
+            while (defined(my $path = <STDIN>)) {
+                chomp $path;
+                open my $file, "<", $path or die "open $path: $!";
+                my @lines = do { local $/ = "\n"; <$file> };
+                close $file or die "close $path: $!";
+                my $text = join "", @lines;
+                my ($line, $previous) = (1, 0);
+                while ($text =~ /$declaration/g) {
+                    my $start = $-[0];
+                    $line += substr($text, $previous, $start - $previous) =~ tr/\n//;
+                    $previous = $start;
+                    (my $source = $lines[$line - 1]) =~ s/\r?\n\z//;
+                    print "$path:$line:$source\n";
+                }
+            }
+        ' "$MARK" "$COPYLEFT"
+)
+
 check_notices() {
     local record name scope mode regex failed=0 scanned
     for record in "${NOTICE_RULES[@]}"; do
         IFS=$'\t' read -r name scope mode regex <<<"$record"
         scan_rule "$name" "$scope" "$mode" "$regex" || failed=1
     done
+    local declarations line
+    declarations="$(scan_declarations)" || die 'cannot scan source licence declarations'
+    if [[ -n $declarations ]]; then
+        while IFS= read -r line; do
+            say "notices: FAIL copyleft-boilerplate: ${line}"
+        done <<<"$declarations"
+        failed=1
+    fi
     scanned="$(git -C "$ROOT" ls-files | wc -l)"
     if ((failed)); then
         say "notices: FAIL copyleft licence notice(s) in tracked files (CONTRIBUTING.md: copyleft sources are read through the spec route and never copied)"
