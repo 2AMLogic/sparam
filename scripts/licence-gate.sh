@@ -184,9 +184,19 @@ scan_declarations() (
                 (?: [\w+-]+(?:\.[\w+-]+)* (?:${gap}Licen[cs]e)? ${gap}(?:or|and)${gap} )*
                 (?:(?:the|a)${gap})? (?:GNU${gap})? $name
             }ix;
-            # With an implicit subject, the licence phrase must finish the
-            # statement. A comma after the name or version can instead open
-            # the main clause of a sentence about an external tool.
+            # A comma can introduce the subject of an external-tool sentence.
+            # Match only notice clauses that qualify the implicit declaration.
+            my $continuation = qr{
+                (?:and${gap}(?:is${gap})?)?
+                (?:
+                    as${gap}(?:published|issued|released)${gap}by
+                    | (?:provided${gap})?(?:with${gap}no|without)${gap}(?:any${gap})?warranty
+                    | derived${gap}from
+                    | copyright${gap}(?:\(c\)${gap})?\d{4}
+                    | or${gap}(?:\(at${gap}your${gap}option\)${gap})?(?:any${gap})?later${gap}version
+                    | see
+                )\b
+            }ix;
             my $licence_end = qr{
                 (?:[-.]\w+)* \+?   # rest of an SPDX identifier
                 (?:\h+licen[cs]e)?
@@ -194,7 +204,7 @@ scan_declarations() (
                 (?:,?\h*(?:version\h+|v\.?\h*)?\d+(?:\.\d+)*\+?)?
                 (?:\h+(?:or|and|with|as)(?:\h+[\w()+-]+(?:\.[\w+-]+)*)+)?
                 (?:\h*\([^()\r\n]+\))?
-                \h*(?:[.!?](?!\w) | ; | ,\h*see\b | (?:\*/|-->)?\h*\r?$)
+                \h*(?:[.!?](?!\w) | ; | ,(?:$gap)?$continuation | (?:\*/|-->)?\h*\r?$)
             }imx;
             my $declaration = qr{
                 $subject (?:part${gap}of${gap}[^.!?\r\n]*?\h+)? $terms

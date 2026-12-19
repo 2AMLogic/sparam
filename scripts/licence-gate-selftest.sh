@@ -326,7 +326,7 @@ branch_against_moved_base() {
 }
 
 run_cases() {
-    local dir spec_path quoted_path identifier prefix
+    local dir spec_path quoted_path identifier prefix licence clause path
 
     dir="${WORK}/clean-workspace"
     git clone -q "$BASE_REPO" "$dir"
@@ -488,6 +488,30 @@ run_cases() {
     check_notice_case "$dir" 'a standalone distribution declaration with an SPDX version is rejected' \
         'copyleft-boilerplate: crate-a/LICENSE:1:'
 
+    dir="$(new_case declaration-with-continuation)"
+    while IFS='|' read -r licence clause; do
+        printf '// Licensed under %s, %s.\n' "$licence" "$clause" > "${dir}/crate-a/src/lib.rs"
+        check_notice_case "$dir" "a declaration of ${licence} followed by '${clause}' is rejected" \
+            'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+    done <<'EOF'
+the GNU General Public License, version 3|as published by the Free Software Foundation
+the GPL, version 3|and provided without warranty
+the GPL v3|Copyright 2020 Example Corp
+the GPL|with no warranty of any kind
+the GPL-3.0-only|derived from an upstream project
+the AGPL-3.0|Copyright 2021
+the GNU General Public License, version 3|or (at your option) any later version
+EOF
+
+    for path in crate-a/LICENSE docs/specs/legacy.md; do
+        dir="$(new_case "declaration-with-continuation-${path##*/}")"
+        printf 'Licensed under the %s, version 3, as published by the Free Software Foundation.\n' \
+            'GNU General Public License' > "${dir}/${path}"
+        sgit "$dir" add -- "$path"
+        check_notice_case "$dir" "a declaration with a publisher clause in ${path} is rejected" \
+            "copyleft-boilerplate: ${path}:1:"
+    done
+
     dir="$(new_case qualified-declaration)"
     printf '// Licensed under the %s (GPL), version 3 or later; see COPYING.\n' 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a source declaration with an abbreviation and licence details is rejected' \
@@ -548,6 +572,8 @@ run_cases() {
     done
     printf -- '- Distributed under the %s, version 3, the tool supplies test data.\n' 'GNU General Public License' > "${dir}/CONTRIBUTING.md"
     check_notice_case "$dir" 'a versioned licence in the introductory clause of a policy bullet is accepted'
+    printf 'Licensed under the %s, as an external program Qucs can generate reference data.\n' GPL > "${dir}/CONTRIBUTING.md"
+    check_notice_case "$dir" 'an external-tool sentence with an introductory as clause is accepted'
 
     dir="$(new_case alternative-licences)"
     printf '// This file is part of a library licensed under either MIT or %s.\n' OSL-3.0 > "${dir}/crate-a/src/lib.rs"
