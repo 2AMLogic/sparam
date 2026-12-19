@@ -75,7 +75,13 @@ jobs:
           echo "${RUNNER_TEMP}/cargo-deny" >> "${GITHUB_PATH}"
       - name: Gate
         env:
-          BASE_REF: ${{ github.base_ref }}
-        run: scripts/licence-gate.sh ${BASE_REF:+--base "origin/${BASE_REF}"}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            scripts/licence-gate.sh --base "$PR_BASE" --head "$PR_HEAD"
+          else
+            scripts/licence-gate.sh
+          fi
       - name: Gate self-test
         run: scripts/licence-gate-selftest.sh

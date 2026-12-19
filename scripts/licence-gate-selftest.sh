@@ -296,7 +296,7 @@ branch_against_moved_base() {
 }
 
 run_cases() {
-    local dir
+    local dir spec_path quoted_path
 
     dir="${WORK}/clean-workspace"
     git clone -q "$BASE_REPO" "$dir"
@@ -413,6 +413,32 @@ run_cases() {
     expect_output 'notices: FAIL copyleft-boilerplate: docs/specs/pasted.md:2:'
     end_case
 
+    dir="$(new_case spelled-out-metadata)"
+    write_spec "${dir}/docs/specs/measurement.md" 'Mozilla Public License Version 2.0'
+    commit_all "$dir" 'record the full source licence name'
+    begin_case 'a spelled-out copyleft licence name in source metadata is accepted'
+    run_gate gate_in "$dir"
+    expect_exit 0
+    expect_output 'notices: ok'
+    end_case
+
+    printf '# %s\n' 'Mozilla Public License Version 2.0' >> "${dir}/docs/specs/measurement.md"
+    commit_all "$dir" 'paste a licence title below the metadata'
+    begin_case 'a copied licence title in the same spec is rejected'
+    run_gate gate_in "$dir"
+    expect_exit 1
+    expect_output 'notices: FAIL copyleft-licence-text: docs/specs/measurement.md:6:'
+    end_case
+
+    dir="$(new_case explicit-declaration)"
+    printf '// Licensed under the terms of the %s, version 3.\n' 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
+    commit_all "$dir" 'add an explicit source licence declaration'
+    begin_case 'an explicit copyleft licence declaration in a source header is rejected'
+    run_gate gate_in "$dir"
+    expect_exit 1
+    expect_output 'notices: FAIL copyleft-boilerplate: crate-a/src/lib.rs:1:'
+    end_case
+
     dir="$(new_case spec-only)"
     write_spec "${dir}/docs/specs/touchstone.md" 'GPL-2.0-or-later'
     write_spec "${dir}/docs/specs/two ports.md" 'MIT'
@@ -445,6 +471,29 @@ run_cases() {
     expect_exit 1
     expect_output 'spec-route: FAIL'
     expect_output 'M crate-a/src/lib.rs'
+    end_case
+
+    dir="$(new_case mixed-control-characters)"
+    spec_path=$'docs/specs/port\036name\nmeasurement.md'
+    write_spec "${dir}/${spec_path}" 'MIT'
+    printf 'pub fn measure() {}\n' > "${dir}/measurement.rs"
+    commit_all "$dir" 'add an implementation and a spec with control characters in its name'
+    begin_case 'a newline and a record separator in a filename preserve both paths of a mixed change'
+    run_gate gate_in "$dir" --base main
+    expect_exit 1
+    expect_output 'spec-route: FAIL mixed change: 1 path(s)'
+    expect_output 'and 1 outside it'
+    printf -v quoted_path '%q' "$spec_path"
+    expect_output "A ${quoted_path}"
+    expect_output 'A measurement.rs'
+    end_case
+
+    sgit "$dir" config diff.orderFile missing-order-file
+    begin_case 'a failed git diff is an environment error'
+    run_gate gate_in "$dir" --base main
+    expect_exit 2
+    expect_output 'git diff failed'
+    reject_output 'spec-route: ok'
     end_case
 
     dir="$(new_case mixed-deletion)"
@@ -516,7 +565,7 @@ run_cases() {
     sgit "$dir" checkout -q -b ci-merge main
     sgit "$dir" merge --quiet --no-ff feature
     begin_case 'test merge commit, moved base: implementation change is diffed from the merge base and accepted'
-    run_gate gate_in "$dir" --base main
+    run_gate gate_in "$dir" --base main --head feature
     expect_exit 0
     expect_output 'spec-route: ok'
     reject_output 'docs/specs/touchstone.md'
@@ -527,16 +576,41 @@ run_cases() {
     sgit "$dir" checkout -q -b ci-merge main
     sgit "$dir" merge --quiet --no-ff feature
     begin_case 'test merge commit, moved base: spec-route change is diffed from the merge base and accepted'
-    run_gate gate_in "$dir" --base main
+    run_gate gate_in "$dir" --base main --head feature
     expect_exit 0
     expect_output 'spec-route: ok'
     reject_output 'crate-a/src/lib.rs'
+    end_case
+
+    dir="$(new_case mixed-merge-overlap)"
+    branch_against_moved_base "$dir" change_specification change_implementation
+    change_implementation "$dir"
+    commit_all "$dir" 'make the same implementation edit on the feature branch'
+    sgit "$dir" checkout -q -b ci-merge main
+    sgit "$dir" merge --quiet --no-ff feature
+    begin_case 'a test merge cannot hide a mixed PR when the base landed the same code edit'
+    run_gate gate_in "$dir" --base main --head feature
+    expect_exit 1
+    expect_output 'spec-route: FAIL mixed change'
+    expect_output 'M crate-a/src/lib.rs'
     end_case
 
     dir="$(new_case unknown-base)"
     begin_case 'unknown base reference is an error'
     run_gate gate_in "$dir" --base no-such-ref
     expect_exit 2
+    end_case
+
+    begin_case 'unknown PR head is an error'
+    run_gate gate_in "$dir" --base main --head no-such-ref
+    expect_exit 2
+    expect_output 'cannot resolve head reference'
+    end_case
+
+    begin_case 'a head without a base is an error'
+    run_gate gate_in "$dir" --head feature
+    expect_exit 2
+    expect_output '--head requires --base'
     end_case
 
     begin_case 'missing cargo-deny is an error'

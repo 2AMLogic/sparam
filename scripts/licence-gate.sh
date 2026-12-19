@@ -8,7 +8,7 @@ readonly SELF='scripts/licence-gate.sh'
 
 usage() {
     cat <<'EOF'
-usage: scripts/licence-gate.sh [--base <ref>]
+usage: scripts/licence-gate.sh [--base <ref> [--head <ref>]]
 
 Clean-room licence gate for the repository containing the current directory.
 The policy is CONTRIBUTING.md. Exit codes: 0 every check passed, 1 the gate
@@ -22,17 +22,16 @@ Checks
       expression or any other licence is rejected by name. Needs cargo-deny:
       on PATH, or CARGO_DENY set to its binary.
   notices
-      Tracked files must not carry a copyleft licence notice: an SPDX licence
-      declaration, FSF, Eclipse or Mozilla notice boilerplate, a copy of a
-      copyleft licence text, or, outside the spec route, a Licence: or
-      License: field naming a copyleft licence. Licence names in prose are
-      allowed, and docs/specs/ and docs/sources.md may record a source's
-      licence in such a field.
+      Reject copyleft licence declarations (SPDX or prose), notice
+      boilerplate and copied copyleft licence text in tracked files. Also
+      reject a Licence: or License: field naming a copyleft licence outside
+      the spec route. Prose and spec source metadata may name licences.
   spec-route
-      Only with --base <ref>, the pull request's base branch. The complete
-      diff from the merge base of <ref> and HEAD, deleted paths and both sides
-      of a rename included, must lie either wholly inside docs/specs/ and
-      docs/sources.md or wholly outside them.
+      With --base, compare the PR head (--head, default HEAD) to its merge
+      base with the given base ref. All changed paths, including deletions and
+      both sides of renames, must lie wholly inside docs/specs/ and
+      docs/sources.md or wholly outside them. The dependency and notice checks
+      always use the checkout.
 
 scripts/licence-gate.sh itself is not scanned for notices; it holds the
 patterns.
@@ -55,6 +54,7 @@ indent() {
 }
 
 BASE=''
+HEAD_REF=''
 while (($#)); do
     case $1 in
         --base)
@@ -67,6 +67,16 @@ while (($#)); do
             [[ -n $BASE ]] || die '--base needs a reference'
             shift
             ;;
+        --head)
+            [[ $# -ge 2 && -n $2 ]] || die '--head needs a reference'
+            HEAD_REF=$2
+            shift 2
+            ;;
+        --head=*)
+            HEAD_REF=${1#--head=}
+            [[ -n $HEAD_REF ]] || die '--head needs a reference'
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -77,6 +87,7 @@ while (($#)); do
             ;;
     esac
 done
+[[ -z $HEAD_REF || -n $BASE ]] || die '--head requires --base'
 
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || die 'not inside a git repository'
 [[ -f "${ROOT}/Cargo.toml" ]] || die "${ROOT}/Cargo.toml is missing"
@@ -91,13 +102,14 @@ readonly MARK="^([[:space:]_]|[/>#*+|;:\"'!<,@{-])*"
 readonly COPYLEFT='((A|L)?GPL|GFDL|(Affero |Lesser |Library )?General Public Licen[cs]e|Mozilla Public Licen[cs]e|MPL[- v]*[0-9]|Eclipse Public Licen[cs]e|EPL[- v]*[0-9]|CDDL|Common Development and Distribution Licen[cs]e|EUPL|European Union Public Licen[cs]e|SISSL|Sun Industry Standards Source Licen[cs]e|SSPL|Server Side Public Licen[cs]e|CC[- ]BY[- ]SA|CC[- ]BY[- ]NC)'
 readonly FSF_NOTICE='this (program|file|software|library|package) is free software[:;,]|is free software[:;,][[:space:]]*you can (re)?distribute|you should have received a copy of the GNU|write to the Free Software Foundation, Inc|51 Franklin Street, Fifth Floor|along with this (program|file|software|library|package)[.;,]? if not|if not, see .*gnu\.org/licen[cs]es|either version [0-9.]+ of the (gnu )?(affero |lesser |library )?(general public )?licen[cs]e'
 readonly OTHER_NOTICE='this source code form is subject to the terms of|made available under the terms of the Eclipse Public License'
-readonly DECLARATION="this (file|program|software|library|package|code|work|document) (is licen[cs]ed under|is part of .*licen[cs]ed under).*${COPYLEFT}"
-readonly LICENCE_TEXT='GNU (AFFERO |LESSER |LIBRARY )?GENERAL PUBLIC LICENSE|GNU FREE DOCUMENTATION LICENSE|TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION|Everyone is permitted to copy and distribute verbatim copies of this license document|Mozilla Public License Version [0-9]|Eclipse Public License - v [0-9]|COMMON DEVELOPMENT AND DISTRIBUTION LICENSE|EUROPEAN UNION PUBLIC LICEN[CS]E|Creative Commons Attribution-(ShareAlike|NonCommercial)[A-Za-z-]* [0-9]|Copyright \([Cc]\).*Free Software Foundation'
+readonly DECLARATION="(${MARK}|this (file|program|software|library|package|code|work|document) (is |is part of .*))licen[cs]ed under.*${COPYLEFT}"
+readonly LICENCE_TITLE='GNU (AFFERO |LESSER |LIBRARY )?GENERAL PUBLIC LICENSE|GNU FREE DOCUMENTATION LICENSE|Mozilla Public License Version [0-9]|Eclipse Public License - v [0-9]|COMMON DEVELOPMENT AND DISTRIBUTION LICENSE|EUROPEAN UNION PUBLIC LICEN[CS]E|Creative Commons Attribution-(ShareAlike|NonCommercial)[A-Za-z-]* [0-9]'
+readonly LICENCE_BODY='TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION|Everyone is permitted to copy and distribute verbatim copies of this license document|Copyright \([Cc]\).*Free Software Foundation'
 readonly LICENCE_FIELD="${MARK}licen[cs](e|ed under)[_\"'[:space:]]*[:=]?[_\"'[:space:]]*(the[[:space:]]+)?(gnu[[:space:]]+)?(version[[:space:]]+|v[.]?[[:space:]]*)?${COPYLEFT}"
 readonly -a NOTICE_RULES=(
     $'spdx-declaration\tall\ti\t'"SPDX-License-Identifier:.*${COPYLEFT}"
     $'copyleft-boilerplate\tall\ti\t'"${FSF_NOTICE}|${OTHER_NOTICE}|${DECLARATION}"
-    $'copyleft-licence-text\tall\tc\t'"${LICENCE_TEXT}"
+    $'copyleft-licence-text\tall\tc\t'"${MARK}(${LICENCE_TITLE})|${LICENCE_BODY}"
     $'licence-field\tnon-spec\ti\t'"${LICENCE_FIELD}"
 )
 
@@ -159,26 +171,24 @@ check_notices() {
 }
 
 check_spec_route() {
-    local base=$1 base_sha head_sha merge_base records index status path entry
+    local base=$1 head=$2 records=$3 base_sha head_sha merge_base status path entry
     base_sha="$(git -C "$ROOT" rev-parse --verify --quiet --end-of-options "${base}^{commit}")" \
         || die "cannot resolve base reference: ${base}"
-    head_sha="$(git -C "$ROOT" rev-parse --verify --quiet HEAD)" || die 'cannot resolve HEAD'
+    head_sha="$(git -C "$ROOT" rev-parse --verify --quiet --end-of-options "${head}^{commit}")" \
+        || die "cannot resolve head reference: ${head}"
     merge_base="$(git -C "$ROOT" merge-base "$base_sha" "$head_sha")" \
-        || die "no common ancestor between ${base} and HEAD"
+        || die "no common ancestor between ${base} and ${head}"
     say "spec-route: base ${base} at ${base_sha:0:12}, merge base ${merge_base:0:12}, head ${head_sha:0:12}"
-    records="$(git -C "$ROOT" -c core.quotePath=false diff --name-status --no-renames -z "$merge_base" "$head_sha" \
-        | tr '\0' '\036')" || die 'git diff failed'
-    local -a parts=() spec=() other=()
-    IFS=$'\036' read -r -a parts <<<"$records"
-    for ((index = 0; index + 1 < ${#parts[@]}; index += 2)); do
-        status="${parts[index]}"
-        path="${parts[index + 1]}"
+    git -C "$ROOT" diff --name-status --no-renames -z "$merge_base" "$head_sha" -- > "$records" || die 'git diff failed'
+    local -a spec=() other=()
+    while IFS= read -r -d '' status && IFS= read -r -d '' path; do
+        printf -v entry '%s %q' "$status" "$path"
         if [[ $path == "$SPEC_ROUTE_SOURCES" || $path == "${SPEC_ROUTE_DIR}/"* ]]; then
-            spec+=("${status} ${path}")
+            spec+=("$entry")
         else
-            other+=("${status} ${path}")
+            other+=("$entry")
         fi
-    done
+    done < "$records"
     local route="${SPEC_ROUTE_DIR}/ or ${SPEC_ROUTE_SOURCES}"
     if ((${#other[@]} == 0)); then
         if ((${#spec[@]} > 0)); then
@@ -208,7 +218,9 @@ failures=0
 check_dependencies || failures=$((failures + 1))
 check_notices || failures=$((failures + 1))
 if [[ -n $BASE ]]; then
-    check_spec_route "$BASE" || failures=$((failures + 1))
+    diff_file="$(mktemp "${TMPDIR:-/tmp}/sparam-licence-paths.XXXXXX")" || die 'cannot create temporary diff file'
+    trap 'rm -f -- "$diff_file"' EXIT
+    check_spec_route "$BASE" "${HEAD_REF:-HEAD}" "$diff_file" || failures=$((failures + 1))
 else
     say 'spec-route: skipped (no --base; pass the pull request'"'"'s base branch to check its path isolation)'
 fi
