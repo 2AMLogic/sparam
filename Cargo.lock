@@ -154,6 +154,8 @@ version = "0.0.0"
 dependencies = [
  "libm",
  "nalgebra",
+ "num-rational",
+ "num-traits",
 ]
 
 [[package]]

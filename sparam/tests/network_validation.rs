@@ -935,3 +935,152 @@ fn small_coupling_survives_large_diagonal_loads() {
         (network::s_to_y(&large, &[1.0 / t; 2]).unwrap()[(0, 1)] + real(2.0)).norm() < TOLERANCE
     );
 }
+
+#[test]
+fn renormalization_preserves_an_ideal_through_when_both_references_change() {
+    let through = from_rows(&[[real(0.0), real(1.0)], [real(1.0), real(0.0)]]);
+    for (old, new) in [(50.0, 5e16), (5e16, 50.0), (1e-308, 1e308), (1e308, 1e-308)] {
+        let changed = network::renormalize_s(&through, &[old; 2], &[new; 2]).unwrap();
+        assert_close(
+            &changed,
+            &through,
+            "ideal through under simultaneous reference changes",
+        );
+    }
+}
+
+#[test]
+fn renormalization_preserves_small_imaginary_part_of_large_reflection() {
+    let t = 2.0_f64.powi(56);
+    let scattering = from_rows(&[[c(t, t)]]);
+    for (old, new) in [(50.0, 25.0), (25.0, 50.0)] {
+        let result = network::renormalize_s(&scattering, &[old], &[new]).unwrap();
+        // S' = (3S ± 1)/(±S + 3). The imaginary part has the same sign
+        // in both cases, since the determinant of the transform is 8.
+        let denominator_real = if old > new { t + 3.0 } else { 3.0 - t };
+        let expected = 8.0 * t / (denominator_real * denominator_real + t * t);
+        assert!(
+            (result[(0, 0)].im / expected - 1.0).abs() < TOLERANCE,
+            "imaginary reflection changing {old} to {new} Ω: {}",
+            result[(0, 0)]
+        );
+        // Rounding S′ to f64 limits the accuracy of the reverse conversion,
+        // but its nonzero imaginary part still makes the denominator nonzero.
+        assert!(network::renormalize_s(&result, &[new], &[old]).is_ok());
+    }
+}
+
+#[test]
+fn physical_inversion_preserves_reciprocal_coupling_across_extreme_scales() {
+    for (small, large) in [(1e-200, 1e200), (1e200, 1e-200)] {
+        let matrix = from_rows(&[[real(small), real(1e-200)], [real(1e-200), real(large)]]);
+        for inverse in [
+            network::z_to_y(&matrix).unwrap(),
+            network::y_to_z(&matrix).unwrap(),
+        ] {
+            for (row, col) in [(0, 1), (1, 0)] {
+                assert!(
+                    (inverse[(row, col)] / 1e-200 + real(1.0)).norm() < TOLERANCE,
+                    "inverse coupling [{row},{col}]: {}",
+                    inverse[(row, col)]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn extreme_scale_solves_still_report_singular_and_nonfinite_results() {
+    // A wide component range selects the exact solve. Its zero pivot must
+    // still be reported, including the network's frequency sample index.
+    let singular = from_rows(&[[real(1e-200), real(1e200)], [real(1e-200), real(1e200)]]);
+    let impedance = ZParameters::new(
+        FREQUENCIES.to_vec(),
+        vec![ComplexMatrix::identity(2, 2), singular],
+    )
+    .unwrap();
+    assert_eq!(
+        impedance.to_admittance().unwrap_err(),
+        NetworkError::Singular {
+            step: ConversionStep::ImpedanceToAdmittance,
+            sample: Some(1),
+        }
+    );
+    let scattering = make_network(
+        &[129.0],
+        vec![
+            from_rows(&[[real(0.0)]]),
+            from_rows(&[[real(-65.0 / 64.0)]]),
+        ],
+    );
+    assert_eq!(
+        scattering.renormalize(&[1.0]).unwrap_err(),
+        NetworkError::Singular {
+            step: ConversionStep::Renormalization,
+            sample: Some(1),
+        }
+    );
+    let tiny = from_rows(&[[real(1e-320), real(0.0)], [real(0.0), real(1.0)]]);
+    assert_eq!(
+        network::y_to_z(&tiny).unwrap_err(),
+        NetworkError::NonFiniteResult {
+            step: ConversionStep::AdmittanceToImpedance,
+            sample: None,
+        }
+    );
+}
+
+#[test]
+fn extreme_scale_inversion_handles_column_pivoting() {
+    let matrix = from_rows(&[[real(0.0), real(1e200)], [real(1e-200), real(0.0)]]);
+    let inverse = network::z_to_y(&matrix).unwrap();
+    assert_eq!(inverse[(0, 0)], real(0.0));
+    assert_eq!(inverse[(1, 1)], real(0.0));
+    for (row, col) in [(0, 1), (1, 0)] {
+        assert!((inverse[(row, col)] / matrix[(row, col)].re - real(1.0)).norm() < TOLERANCE);
+    }
+}
+
+#[test]
+fn renormalization_keeps_subnormal_transmission_at_moderate_reference_ratios() {
+    let tiny = f64::from_bits(1);
+    let s = from_rows(&[[real(0.0), real(tiny)], [real(tiny), real(0.0)]]);
+    // The exact transmission is 8S12/9 up to terms of order S12 cubed,
+    // which rounds to the smallest positive subnormal.
+    let changed = network::renormalize_s(&s, &[50.0; 2], &[25.0; 2]).unwrap();
+    assert_eq!(changed[(0, 1)], real(tiny));
+    assert_eq!(changed[(1, 0)], real(tiny));
+}
+
+#[test]
+fn scattering_to_physical_keeps_subnormal_transmissions_with_large_output_units() {
+    let tiny = f64::from_bits(1);
+    let scattering = from_rows(&[[real(0.0), real(tiny)], [real(tiny), real(0.0)]]);
+    let z = network::s_to_z(&scattering, &[1e308; 2]).unwrap();
+    let y = network::s_to_y(&scattering, &[1e-308; 2]).unwrap();
+    let expected_z = 2.0 * tiny * 1e308;
+    let expected_y = -2.0 * tiny / 1e-308;
+    for (row, col) in [(0, 1), (1, 0)] {
+        assert!((z[(row, col)] / expected_z - real(1.0)).norm() < TOLERANCE);
+        assert!((y[(row, col)] / expected_y - real(1.0)).norm() < TOLERANCE);
+    }
+}
+
+#[test]
+fn physical_to_scattering_keeps_coupling_when_a_normalized_load_overflows() {
+    let matrix = from_rows(&[[real(1e200), real(1e200)], [real(0.0), real(1e-200)]]);
+    // With normalized M = [[t, t], [0, 1]], S12 = ±t/(t + 1).
+    // Here t = 1e400 and the transmission rounds to ±1.
+    let s_z = network::z_to_s(&matrix, &[1e-200; 2]).unwrap();
+    let s_y = network::y_to_s(&matrix, &[1e200; 2]).unwrap();
+    assert!((s_z[(0, 1)] - real(1.0)).norm() < TOLERANCE);
+    assert!((s_y[(0, 1)] + real(1.0)).norm() < TOLERANCE);
+
+    // The same normalized triangular form with t = 1e200 and unequal
+    // references also exercises the similarity factors in the exact solve.
+    let unequal = from_rows(&[[real(1e100), real(1e200)], [real(0.0), real(1e100)]]);
+    let s_z = network::z_to_s(&unequal, &[1e-100, 1e100]).unwrap();
+    let s_y = network::y_to_s(&unequal, &[1e100, 1e-100]).unwrap();
+    assert!((s_z[(0, 1)] - real(1.0)).norm() < TOLERANCE);
+    assert!((s_y[(0, 1)] + real(1.0)).norm() < TOLERANCE);
+}
