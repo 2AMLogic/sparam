@@ -167,7 +167,9 @@ scan_rule() {
 # declaration can wrap across comment lines without crossing a file boundary.
 scan_declarations() (
     cd "$ROOT" || exit 2
-    { git grep -Iilz -E 'licen[cs]ed|distributed|released|available|subject|governed' -- . ":(exclude)${SELF}" || [[ $? == 1 ]]; } |
+    # Short identifiers fit on one line. The long names in COPYLEFT that can
+    # wrap across comment lines all contain the word "licence" or "license".
+    { git grep -Iilz -E "${COPYLEFT}|licen[cs]e" -- . ":(exclude)${SELF}" || [[ $? == 1 ]]; } |
         perl -0 -e '
             use strict;
             use warnings;
@@ -284,9 +286,12 @@ scan_declarations() (
             # A membership noun phrase ends at a relative clause or a new
             # finite copula. Coordination inside a relative clause can
             # describe its own subject, such as a simulator used by a harness.
+            # A comma-delimited version qualifies the preceding name. Other
+            # comma clauses may introduce a new subject and stay separate.
+            my $version = qr/(?:version $gap v? | v) \d[\w+-]*(?:\.[\w+-]+)*/ix;
             my $membership_word = qr{
                 (?! (?:that|which|who|whom|whose|where|when|is|are|was|were)\b )
-                [^\s,.!?;:]+(?:\.[^\s,.!?;:]+)*
+                [^\s,.!?;:]+(?:\.[^\s,.!?;:]+)* (?: , $gap $version )?
             }ix;
             # The file or parent can declare its licence in the present,
             # past or perfect tense, with affirmative modifiers between auxiliaries.
@@ -300,8 +305,10 @@ scan_declarations() (
             # Conjunctions can join noun modifiers ("build and test suite").
             # A coordinated verb or an exclusion can introduce a different
             # licence subject ("and runs Qucs", "but not Qucs").
+            # Markdown can delimit a command with one or more backticks.
+            my $code_span = qr/(`++) [^`\r\n]++ \g{-1} (?!`)/x;
             my $action_object = qr{
-                (?-i:[A-Z]) | (?:an?|the|this|that|these|those|it|them)\b | $tool_phrase
+                (?-i:[A-Z]) | $code_span | (?:an?|the|this|that|these|those|it|them)\b | $tool_phrase
             }ix;
             # Recognise tool-use predicates explicitly. A word ending in
             # "s" or "ed" can be a noun or modifier in a project description
@@ -313,9 +320,11 @@ scan_declarations() (
                     | starts | started | wraps | wrapped | loads | loaded
                 )
                 | (?-i:depends|depended|relies|relied) $gap on
+                | (?-i:links|linked) $gap (?:to|with|against)
                 | $modal $gap $modifiers (?:
                     (?-i:run|call|invoke|execute|launch|use|start|wrap|load)
                     | (?-i:depend|rely) $gap on
+                    | (?-i:link) $gap (?:to|with|against)
                 )
             }ix;
             # A bare lower-case command can precede its licence clause.
@@ -426,6 +435,9 @@ scan_declarations() (
                 my @lines = do { local $/ = "\n"; <$file> };
                 close $file or die "close $path: $!";
                 my $text = join "", @lines;
+                # Every declaration contains a copyleft name. Check that
+                # necessary condition before trying the full clause grammar.
+                next unless $text =~ /$name/ix;
                 my ($line, $previous) = (1, 0);
                 while ($text =~ /$declaration/g) {
                     my $start = $-[0];

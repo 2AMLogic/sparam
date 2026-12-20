@@ -526,6 +526,10 @@ EOF
     check_notice_case "$dir" 'a copyleft declaration wrapped across source comment lines is rejected' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
+    printf '// This file is distributed under the %s\n// License.\n' 'Mozilla Public' > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a copyleft licence name can wrap across comment lines' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
     for clause in 'licensed under' 'distributed under' 'released under' 'available under' 'subject to' 'governed by'; do
         printf '// The contents of this file are\n// %s the %s.\n' "$clause" GPL > "${dir}/crate-a/src/lib.rs"
         check_notice_case "$dir" "the wrapped '${clause}' declaration applies to the file contents" \
@@ -954,8 +958,20 @@ EOF2
         check_notice_case "$dir" "a compound parent can be followed by a tool attribution after '${action}'"
     done
 
-    printf 'This source file is part of the test harness and runs gcc, which is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
-    check_notice_case "$dir" 'a lowercase command name retains its own licence attribution'
+    while IFS= read -r action; do
+        printf 'This source file is part of the test harness and %s, which is %s under the GPL.\n' \
+            "$action" licensed > "${dir}/docs/specs/oracle.md"
+        check_notice_case "$dir" "the command in '$action' retains its own licence attribution"
+    done <<'EOF'
+runs gcc
+runs `gcc`
+runs `ngspice`
+runs ``gcc -v``
+runs `gcc`, version 2
+links to Qucs
+linked against ngspice
+can link to `gcc`
+EOF
 
     printf 'This source file is part of the test harness and runs embedded simulators, which are %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a coordinated action can introduce a described group of tools'
@@ -979,6 +995,18 @@ EOF2
     check_notice_case "$dir" 'coordinated licence adjectives describing external tools are accepted'
 
     dir="$(new_case part-of-declaration)"
+    while IFS= read -r clause; do
+        printf '// This file is part of %s %s under the GPL.\n' "$clause" licensed > "${dir}/crate-a/src/lib.rs"
+        check_notice_case "$dir" "the file or parent declares its licence after '$clause'" \
+            'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+    done <<'EOF'
+Foo, version 2, and is
+Foo, version 2, which is
+Foo, version 2.1.0-rc.1, and is
+Git for Windows, v2.1, which is
+the harness and runs `gcc`, and is
+EOF
+
     printf '// This %s is part of Foo, which is %s under the %s, version 3.\n' 'source file' licensed 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a source file declared part of a project licensed under a copyleft licence is rejected' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
