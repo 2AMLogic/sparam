@@ -703,11 +703,17 @@ EOF
     printf 'This file is part of the test harness; Qucs is %s-licensed.\n' GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a change of subject ends the declaration about the file'
 
+    printf 'This file is part of the test harness; Qucs is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a licence verb after a change to a tool subject is accepted'
+
     printf 'This file is part of the test harness for Qucs, which is %s-licensed.\n' GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a relative clause about an external tool used by the harness is accepted'
 
     printf 'This source file is part of the test harness for Qucs, which is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a relative clause licence about an external tool used by the harness is accepted'
+
+    printf 'This source file is part of the test harness for Qucs, a simulator %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'an appositive licence clause about an external tool is accepted'
 
     printf '%s-licensed\ntools generate the reference data.\n' GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a licence adjective at the start of a paragraph can modify a noun on the next line'
@@ -724,8 +730,28 @@ EOF
     check_notice_case "$dir" 'a licence adjective declaring the named parent project licence is rejected' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
+    printf '// This file is part of GNU Emacs, which is %s under the %s.\n' licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a relative clause declaring a multi-word parent project licence is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of GNU\n// Emacs, which is %s-licensed.\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a licence adjective declaring a wrapped parent project licence is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo, a library %s under the %s.\n' licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'an appositive licence clause about the parent project is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
     printf '// This file is part of Foo; %s under the %s-3.0.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a licence verb after a semicolon still declares the file licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo; the file itself is %s under the %s.\n' licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'an explicit file subject after a semicolon declares the file licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of the test harness for Qucs; the source code is %s-licensed.\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'an explicit file subject can declare its licence after mentioning a tool' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
     dir="$(new_case declaration-after-copyright-comma)"

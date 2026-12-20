@@ -188,13 +188,14 @@ scan_declarations() (
                 ${mark}\bcopyright\b ${copyright_char}{0,12}? \d{4}(?:,\h*\d{4})* ${copyright_char}{0,80}?
                 (?: $separator\h+ | $separator?\h*\r?\n\K$mark )
             }imx;
-            # The definite article counts only for a file or source code after a
-            # copyright notice: elsewhere a subject such as "the program" may
-            # name an external tool.
+            # A copyright notice can introduce a definite file or source-code
+            # subject. A subject such as "the program" may name an external tool.
+            my $file_noun = qr/(?:source${gap})?(?:file|code)(?:${gap}itself)?/i;
+            my $predicate = qr/${gap}is${gap}(?:hereby${gap})?/i;
             my $subject = qr{
                 (?: \bthis${gap}(?:source${gap})?(?:file|program|software|library|package|code|work|document)
-                | $copyright \bthe${gap}(?:source${gap})?(?:file|code)
-                ) ${gap}is${gap}(?:hereby${gap})?
+                | $copyright \bthe${gap}$file_noun
+                ) $predicate
             }ix;
             my $terms = qr{
                 (?:
@@ -241,18 +242,23 @@ scan_declarations() (
                 (?:\h*\([^()\r\n]+\))?
                 $notice_end
             }imx;
+            # Read the parent as a noun phrase. A modifier introduced by
+            # "for", "that" or "which" may refer to a different project.
+            my $parent_word = qr/(?! (?:for|that|which)\b) [^\s,.!?;:]+(?:\.[^\s,.!?;:]+)*/ix;
+            my $parent = qr/$parent_word(?:$gap$parent_word)*?/;
+            my $licence = qr/(?:$terms|$adjective)/;
             my $declaration = qr{
                 $subject (?:
-                    (?:part${gap}of${gap}(?:
-                        # A semicolon may only be followed by the licence verb:
-                        # any other word there starts a new subject. A relative
-                        # clause names the parent project only when it directly
-                        # follows a single-token name; otherwise it may describe
-                        # an external tool the file merely uses.
-                        (?:(?!,${gap}which\b)[^.!?;\r\n])*?(?:\h+|;${gap})
-                        | [\w.+-]+,${gap}which${gap}is${gap}
-                    ))? $terms
-                    | (?:part${gap}of${gap}[\w.+-]+,${gap}which${gap}is${gap})? $adjective
+                    $licence
+                    | part${gap}of${gap}(?:
+                        $parent (?:
+                            ,${gap}which $predicate $licence
+                            | (?: $gap | ,${gap}(?:(?:an?|the)${gap}$parent$gap)? ) $terms
+                        )
+                        # A semicolon can resume the file declaration with
+                        # either an implicit or an explicit file subject.
+                        | [^.!?;\r\n]++; ${gap} (?:(?:the|this)${gap}$file_noun$predicate)? $licence
+                    )
                 )
                 | (?: $mark | (?<![ei]\.[ge]\.) (?<=[.!?])\h+ | $copyright ) $terms $licence_end
                 | (?: $copyright | $paragraph_start ) $adjective
