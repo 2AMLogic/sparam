@@ -242,11 +242,16 @@ scan_declarations() (
                 (?:\h*\([^()\r\n]+\))?
                 $notice_end
             }imx;
-            # Read the parent as a noun phrase. A modifier introduced by
-            # "for", "that" or "which" may refer to a different project.
-            my $parent_word = qr/(?! (?:for|that|which)\b) [^\s,.!?;:]+(?:\.[^\s,.!?;:]+)*/ix;
+            # Read the parent as a noun phrase. Modifiers introducing a tool
+            # or a subordinate clause can refer to a different project.
+            my $membership_word = qr/[^\s,.!?;:]+(?:\.[^\s,.!?;:]+)*/;
+            my $parent_word = qr/(?! (?:for|that|which|using|with|via)\b) $membership_word/ix;
             my $parent = qr/$parent_word(?:$gap$parent_word)*?/;
             my $licence = qr/(?:$terms|$adjective)/;
+            # A coordinated predicate resumes the file subject even if the
+            # membership clause includes a modifier naming another project.
+            my $membership = qr/$membership_word(?:$gap$membership_word)*?/;
+            my $coordinated = qr/(?:and|but)${gap}(?:is${gap}(?:hereby${gap})?)?/i;
             my $declaration = qr{
                 $subject (?:
                     $licence
@@ -255,6 +260,7 @@ scan_declarations() (
                             ,${gap}which $predicate $licence
                             | (?: $gap | ,${gap}(?:(?:an?|the)${gap}$parent$gap)? ) $terms
                         )
+                        | $membership ,? $gap $coordinated $licence
                         # A semicolon can resume the file declaration with
                         # either an implicit or an explicit file subject.
                         | [^.!?;\r\n]++; ${gap} (?:(?:the|this)${gap}$file_noun$predicate)? $licence
