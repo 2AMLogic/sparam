@@ -12,5 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #22**: fix: detect copyleft declarations after a copyright notice
+- **PR #18**: test: stage the in-spec compound licence fixture in the gate selftest
+- **Issue #16** (closed): Licence gate accepts a copyleft declaration preceded by a copyright notice
+- **Issue #17** (closed): Licence gate self-test: compound-field-in-spec case asserts nothing
 - **PR #15**: chore: add clean-room licence gate to CI
 - **Issue #4** (closed): Enforce clean-room dependency licences and spec-route isolation in CI
