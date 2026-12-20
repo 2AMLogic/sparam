@@ -243,7 +243,15 @@ scan_declarations() (
             }imx;
             my $declaration = qr{
                 $subject (?:
-                    (?:part${gap}of${gap}[^.!?;\r\n]*?\h+)? $terms
+                    (?:part${gap}of${gap}(?:
+                        # A semicolon may only be followed by the licence verb:
+                        # any other word there starts a new subject. A relative
+                        # clause names the parent project only when it directly
+                        # follows a single-token name; otherwise it may describe
+                        # an external tool the file merely uses.
+                        (?:(?!,${gap}which\b)[^.!?;\r\n])*?(?:\h+|;${gap})
+                        | [\w.+-]+,${gap}which${gap}is${gap}
+                    ))? $terms
                     | (?:part${gap}of${gap}[\w.+-]+,${gap}which${gap}is${gap})? $adjective
                 )
                 | (?: $mark | (?<![ei]\.[ge]\.) (?<=[.!?])\h+ | $copyright ) $terms $licence_end
