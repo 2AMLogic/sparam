@@ -715,6 +715,21 @@ EOF
     printf 'This source file is part of the test harness for Qucs, a simulator %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'an appositive licence clause about an external tool is accepted'
 
+    printf 'This source file is part of a GUI for Qucs, a simulator %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'an appositive describes the simulator used by a GUI'
+
+    printf 'This source file is part of a GUI for Qucs, which is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a relative clause describes the simulator used by a GUI'
+
+    printf 'This source file is part of a GUI for Qucs; it is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a pronoun can refer to the simulator used by a GUI'
+
+    printf 'This source file is part of the GUI for Qucs (which is %s under the GPL).\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a parenthesised relative clause can describe an external simulator'
+
+    printf 'This source file is part of Foo, a GUI for Qucs %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'an appositive describing the parent can introduce a separately licensed tool'
+
     printf 'This source file is part of a wrapper around Qucs, which is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a relative clause describing the tool wrapped by the parent is accepted'
 
@@ -764,6 +779,14 @@ EOF
     check_notice_case "$dir" 'a source file declared part of a project licensed under a copyleft licence is rejected' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
+    printf '// This file is part of Foo (which is %s under the %s).\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a parenthesised relative clause declares the parent licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo (which is %s-licensed).\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a licence adjective can end a parenthesised relative clause' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
     printf '// This file is part of Foo, which is %s-licensed.\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a licence adjective declaring the named parent project licence is rejected' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
@@ -778,6 +801,10 @@ EOF
 
     printf '// This file is part of Git for Windows, a project %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'an appositive clause can declare the licence of a parent whose name contains a preposition' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of the Git for Windows project, which is %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a definite article can introduce an explicitly named parent project' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
     printf '// This file is part of Git for Windows; it is %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"

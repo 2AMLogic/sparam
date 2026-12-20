@@ -230,8 +230,11 @@ scan_declarations() (
             # start a paragraph. A soft wrap can put its subject on the
             # preceding line or the noun it modifies on the following line.
             my $paragraph_start = qr/(?:\A|$mark\r?\n)\K$mark/m;
-            my $adjective = qr{
+            my $licence_adjective = qr{
                 $name(?:v\.?\d+(?:\.\d+)*)?(?:[-.]\w+)*[-\h]+licen[cs]ed
+            }ix;
+            my $adjective = qr{
+                $licence_adjective
                 \h*(?:$clause_end | (?:\*/|-->)\h*\r?$ | (?=\r?\n$mark\r?$) | (?:\r?\n)?\z)
             }imx;
             my $licence_end = qr{
@@ -250,31 +253,41 @@ scan_declarations() (
                 (?! (?:that|which|who|whom|whose|where|when|is|are|was|were)\b )
                 [^\s,.!?;:]+(?:\.[^\s,.!?;:]+)*
             }ix;
-            # A modifier can introduce a different project. When a preposition
-            # connects capitalized name words, keep it inside the parent name
-            # (Git for Windows). A descriptive phrase such as "a wrapper
-            # around Qucs" ends before the tool modifier.
+            # A description ends before a tool modifier, even when its noun
+            # is capitalized ("a GUI for Qucs"). A name can span a preposition
+            # in "Git for Windows" and "the Git for Windows project".
             my $parent_word = qr/(?! (?:for|around|using|with|via)\b) $membership_word/ix;
+            my $description = qr/$parent_word(?:$gap$parent_word)*?/;
             my $project_word = qr/(?=[A-Z])$parent_word/;
-            my $parent_term = qr{
-                $project_word(?:$gap(?:for|around)$gap$project_word)+ | $parent_word
+            my $name_words = qr/$project_word(?:$gap$project_word)*/;
+            my $joined_name = qr{
+                (?! (?:an?|the)\b ) $name_words (?:$gap(?:for|around)$gap$name_words)+
             }ix;
-            my $parent = qr/$parent_term(?:$gap$parent_term)*?/;
+            my $parent = qr{
+                $description | $joined_name (?:$gap$description)?
+                | the$gap $joined_name $gap (?:project|library|package)\b
+            }ix;
             my $licence = qr/(?:$terms|$adjective)/;
             # A coordinated file predicate can follow a membership noun
             # phrase even when that phrase includes a tool modifier.
             my $membership = qr/$membership_word(?:$gap$membership_word)*?/;
             my $coordinated = qr/(?:and|but)(?:$predicate|$gap$licence_adverb)/i;
+            my $relative = qr{
+                (?:which|that) (?:
+                    $predicate (?:$parent ,? $gap (?:$coordinated)?)?
+                    | $gap $membership ,? $gap $coordinated
+                )
+            }ix;
             my $declaration = qr{
                 $subject (?:
                     $licence
                     | part${gap}of${gap}(?:
                         $parent (?:
-                            ,?${gap}(?:which|that) (?:
-                                $predicate (?:$parent ,? $gap (?:$coordinated)?)? $licence
-                                | $gap $membership ,? $gap $coordinated $licence
+                            ,?$gap $relative $licence
+                            | (?:$gap)? \( (?:$gap)? $relative (?:
+                                $licence | $licence_adjective \h* \)
                             )
-                            | (?: $gap | ,${gap}(?:(?:an?|the)${gap}$parent$gap)? ) $terms
+                            | (?: $gap | ,${gap}(?:(?=(?:an?|the)$gap)$parent$gap)? ) $terms
                         )
                         | $membership ,? $gap $coordinated $licence
                         # After a direct parent, a pronoun refers to the
