@@ -167,7 +167,7 @@ scan_rule() {
 # declaration can wrap across comment lines without crossing a file boundary.
 scan_declarations() (
     cd "$ROOT" || exit 2
-    { git grep -Iilz -E 'licen[cs]ed|distributed' -- . ":(exclude)${SELF}" || [[ $? == 1 ]]; } |
+    { git grep -Iilz -E 'licen[cs]ed|distributed|released|available|subject|governed' -- . ":(exclude)${SELF}" || [[ $? == 1 ]]; } |
         perl -0 -e '
             use strict;
             use warnings;
@@ -177,7 +177,7 @@ scan_declarations() (
             $name =~ s/ /$gap/g;
             my $subject = qr/\bthis${gap}(?:file|program|software|library|package|code|work|document)${gap}is${gap}/i;
             my $terms = qr{
-                (?:licen[cs]ed|distributed)${gap}under${gap}
+                (?:(?:licen[cs]ed|distributed|released|available)${gap}under|subject${gap}to|governed${gap}by)${gap}
                 (?:the${gap})? (?:terms${gap}(?:and${gap}conditions${gap})?of${gap})?
                 (?:version${gap}\d+(?:\.\d+)*${gap}of${gap})?
                 (?:(?:either|both)${gap})?
@@ -208,7 +208,7 @@ scan_declarations() (
             }imx;
             my $declaration = qr{
                 $subject (?:part${gap}of${gap}[^.!?\r\n]*?\h+)? $terms
-                | $mark $terms $licence_end
+                | (?: $mark | (?<![ei]\.[ge]\.) (?<=[.!?])\h+ ) $terms $licence_end
             }imx;
             while (defined(my $path = <STDIN>)) {
                 chomp $path;
