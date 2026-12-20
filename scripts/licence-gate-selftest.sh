@@ -326,7 +326,7 @@ branch_against_moved_base() {
 }
 
 run_cases() {
-    local dir spec_path quoted_path identifier prefix licence clause path
+    local dir spec_path quoted_path identifier prefix licence clause path verb
 
     dir="${WORK}/clean-workspace"
     git clone -q "$BASE_REPO" "$dir"
@@ -700,6 +700,33 @@ EOF
     printf 'The external reference tool Qucs is\n%s-licensed.\n' GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'wrapping after the external tool subject preserves its attribution'
 
+    while IFS='|' read -r verb licence; do
+        printf 'The external simulator is\n%s under %s.\n' "$verb" "$licence" > "${dir}/docs/specs/oracle.md"
+        check_notice_case "$dir" "a wrapped '${verb}' clause describes the external simulator"
+
+        printf '// This file is\n// %s under %s.\n' "$verb" "$licence" > "${dir}/docs/specs/oracle.md"
+        check_notice_case "$dir" "a wrapped '${verb}' file declaration is rejected at its subject" \
+            'copyleft-boilerplate: docs/specs/oracle.md:1:'
+    done <<'EOF'
+dual-licensed|MIT or GPL-3.0
+tri-licensed|MIT or GPL-3.0
+made available|the GPL
+EOF
+
+    printf 'The spec uses a simulator made\navailable under the %s.\n' GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a wrap inside a compound licence verb preserves the simulator attribution'
+
+    printf '// This file is dual-\n// licensed under MIT or %s.\n' GPL-3.0 > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a wrap inside a dual-licence declaration still reports the file subject' \
+        'copyleft-boilerplate: docs/specs/oracle.md:1:'
+
+    printf 'The external simulator is\nlicensed under the %s.\n' GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a bare licence verb after a wrapped simulator subject stays an attribution'
+
+    printf 'The spec describes a simulator.\n%s under the %s.\n' 'Made available' GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a completed sentence can precede a standalone licence notice on the next line' \
+        'copyleft-boilerplate: docs/specs/oracle.md:2:'
+
     printf 'This file is part of the test harness; Qucs is %s-licensed.\n' GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a change of subject ends the declaration about the file'
 
@@ -834,6 +861,14 @@ EOF
 
     printf '// This file is part of Git for Windows; it is %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a pronoun can refer to the file or a parent whose name contains a preposition' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo, free software %s under the %s.\n' distributed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'free software after a project name declares the parent licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo, free and open source software %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a compound modifier can describe software after a project name' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
     printf '// This file is part of Foo, which is free software %s under the %s.\n' licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"

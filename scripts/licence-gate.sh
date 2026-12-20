@@ -198,10 +198,12 @@ scan_declarations() (
                 | $copyright \bthe${gap}$file_noun
                 ) $predicate
             }ix;
-            my $terms = qr{
+            my $verb_prefix = qr{
+                (?:dual|tri)(?:[-\h]+|-?$gap)(?=licen[cs]ed\b) | made$gap(?=available\b)
+            }ix;
+            my $basic_terms = qr{
                 (?:
-                    (?:(?:dual|tri)[-\h]+)?licen[cs]ed${gap}under
-                    | (?:distributed|released|(?:made${gap})?available)${gap}under
+                    (?:licen[cs]ed|distributed|released|available)${gap}under
                     | subject${gap}to
                     | governed${gap}by
                 )${gap}
@@ -211,6 +213,7 @@ scan_declarations() (
                 (?: [\w+-]+(?:\.[\w+-]+)* (?:${gap}Licen[cs]e)? ${gap}(?:or|and)${gap} )*
                 (?:(?:the|a)${gap})? (?:GNU${gap})? $name
             }ix;
+            my $terms = qr/(?:$verb_prefix)?$basic_terms/;
             # A comma can introduce the subject of an external-tool sentence.
             # Match only notice clauses that qualify the implicit declaration.
             my $continuation = qr{
@@ -271,14 +274,22 @@ scan_declarations() (
             }ix;
             # Direct and relative descriptions stop at a conjunction or
             # negation. "Free and open source" is a single modifier here.
+            my $open_source = qr/open(?:-|$gap)source\b/i;
+            my $free_and_open = qr/free $gap and $gap $open_source/ix;
             my $descriptor = qr{
-                free $gap and $gap open (?:-|$gap) source\b
+                $free_and_open
                 | (?! (?:and|but|or|nor|not|never|no|neither|without)\b ) $parent_word
             }ix;
             my $affirmative_description = qr/$descriptor(?:$gap$descriptor)*?/;
             my $direct_parent = qr{
                 $affirmative_description | $joined_name (?:$gap$affirmative_description)?
                 | the$gap $joined_name $gap (?:project|library|package)\b
+            }ix;
+            # Count nouns normally take an article in an appositive. The
+            # mass noun "software" can describe the named parent without one.
+            my $appositive = qr{
+                (?=(?:an?|the)$gap) $direct_parent
+                | (?: (?:free|$free_and_open|$open_source) $gap )? software\b
             }ix;
             my $licence = qr/(?:$terms|$adjective)/;
             # A coordinated file predicate can follow a membership noun
@@ -297,6 +308,12 @@ scan_declarations() (
                     | $gap $membership ,? $gap $coordinated
                 )
             }ix;
+            # Compound licence verbs without a subject need a notice boundary.
+            # A physical line start alone may be a soft wrap in prose.
+            my $implicit_start = qr{
+                $copyright | $paragraph_start
+                | (?<![ei]\.[ge]\.) (?<=[.!?]) (?:\h+ | \h*\r?\n\K$mark)
+            }imx;
             my $declaration = qr{
                 $subject (?:
                     $licence
@@ -308,7 +325,7 @@ scan_declarations() (
                             )
                         )
                         | $direct_parent (?:
-                            $gap | , $gap (?: (?=(?:an?|the)$gap) $direct_parent $gap )?
+                            $gap | , $gap (?: $appositive ,? $gap )?
                         ) $terms
                         | $membership ,? $gap $coordinated $licence
                         # After a direct parent, a pronoun refers to the
@@ -320,8 +337,13 @@ scan_declarations() (
                         | [^.!?;\r\n]++; ${gap} (?:(?:the|this)${gap}$file_noun$predicate)? $licence
                     )
                 )
-                | (?: $mark | (?<![ei]\.[ge]\.) (?<=[.!?])\h+ | $copyright ) $terms $licence_end
+                | (?: $implicit_start (?:$verb_prefix)? | $mark ) $basic_terms $licence_end
                 | (?: $copyright | $paragraph_start ) $adjective
+                # An explicit file declaration matches above from its subject.
+                # Consume other predicates as a unit so a wrap inside one
+                # cannot restart the implicit match at "licensed" or "available".
+                | \b(?: (?:is|are|was|were) $gap $licence_adverb | $verb_prefix )
+                    $basic_terms (*SKIP)(*FAIL)
             }imx;
             while (defined(my $path = <STDIN>)) {
                 chomp $path;
