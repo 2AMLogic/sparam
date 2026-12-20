@@ -495,6 +495,73 @@ fn tiny_physical_loads_remain_distinct_from_ideal_opens_and_shorts() {
 }
 
 #[test]
+fn one_way_coupling_preserves_open_short_and_adjacent_reflections() {
+    for sign in [1.0_f64, -1.0] {
+        for magnitude in [1.0, 1.0 - 2.0_f64.powi(-53)] {
+            let reflection = real(sign * magnitude);
+            let upper = from_rows(&[[reflection, real(0.5)], [real(0.0), real(0.0)]]);
+            for input in [upper.clone(), upper.transpose()] {
+                let changed = network::renormalize_s(&input, &[50.0; 2], &[75.0, 50.0]).unwrap();
+                // The scalar quotient (5x − 1)/(5 − x) rounds back to x
+                // at each of these four floats. The coupling changes by
+                // T/(1 + Γx), where Γ = −1/5 and T = √(1 − Γ²).
+                let factor = 24.0_f64.sqrt() / (5.0 - reflection.re);
+                assert_eq!(changed[(0, 0)], reflection);
+                for ij in [(0, 1), (1, 0)] {
+                    assert!((changed[ij] - input[ij] * factor).norm() < TOLERANCE);
+                }
+                let (physical, step) = if sign > 0.0 {
+                    (
+                        network::s_to_z(&changed, &[75.0, 50.0]),
+                        ConversionStep::ScatteringToImpedance,
+                    )
+                } else {
+                    (
+                        network::s_to_y(&changed, &[75.0, 50.0]),
+                        ConversionStep::ScatteringToAdmittance,
+                    )
+                };
+                if magnitude == 1.0 {
+                    assert_eq!(
+                        physical.unwrap_err(),
+                        NetworkError::Singular { step, sample: None }
+                    );
+                } else {
+                    let unit = if sign > 0.0 { 75.0 } else { 1.0 / 75.0 };
+                    let expected = unit * (1.0 + magnitude) / (1.0 - magnitude);
+                    assert!((physical.unwrap()[(0, 0)] / expected - real(1.0)).norm() < TOLERANCE);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tiny_physical_load_survives_large_one_way_coupling() {
+    let tiny = 2.0_f64.powi(-54);
+    let adjacent = 1.0 - 2.0_f64.powi(-53);
+    for coupling in [0.4, 1.0, 2.0, 32.1] {
+        let upper = from_rows(&[[real(tiny), real(coupling)], [real(0.0), real(1.0)]]);
+        for load in [upper.clone(), upper.transpose()] {
+            for (scattering, sign) in [
+                (network::z_to_s(&load, &[1.0; 2]).unwrap(), -1.0),
+                (network::y_to_s(&load, &[1.0; 2]).unwrap(), 1.0),
+            ] {
+                assert_eq!(scattering[(0, 0)], real(sign * adjacent));
+                let back = if sign < 0.0 {
+                    network::s_to_z(&scattering, &[1.0; 2])
+                } else {
+                    network::s_to_y(&scattering, &[1.0; 2])
+                }
+                .unwrap();
+                assert!((back[(0, 0)] / tiny - real(1.0)).norm() < TOLERANCE);
+                assert_close(&back, &load, "coupled load round trip");
+            }
+        }
+    }
+}
+
+#[test]
 fn free_functions_report_singular_inputs() {
     let identity = ComplexMatrix::identity(2, 2);
     let zeros = ComplexMatrix::zeros(2, 2);

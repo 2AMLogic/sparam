@@ -75,14 +75,14 @@
 //!
 //! Ordinarily each matrix quotient is evaluated by a transposed linear solve.
 //! Its equations are equilibrated by powers of two before LU factorization
-//! with partial pivoting. A pivot at or below `N·ε·max|entry|` of that scaled
-//! matrix counts as singular (`ε` is machine epsilon). Renormalizations with
-//! severe cancellation or ill-conditioned incident waves, conversions involving
-//! extreme normalized entries, and Z/Y inversion with widely separated
-//! components use an exact rational solve to retain terms that could disappear
-//! during scaling or cancellation.
-//! Independent ports are renormalized with scalar rational quotients to
-//! preserve the exact open/short endpoints without slowing the coupled solve.
+//! with partial pivoting and residual refinement for multiport systems. The
+//! floating-point solve rejects pivots at or below `N·ε·max|entry|` of its
+//! scaled matrix. S-to-physical conversions and renormalization retry with
+//! exact rational arithmetic when that solve fails or the estimated loss
+//! of precision is large. Extreme normalized entries and Z/Y inversion with
+//! widely separated components can also require the exact solve.
+//! When a port has no return path through other changed references, its
+//! scalar reflection preserves opens, shorts and the adjacent finite loads.
 //! In the rational solve only a zero pivot counts as singular. A singular
 //! inversion is reported as [`NetworkError::Singular`], a result outside the finite `f64`
 //! range as [`NetworkError::NonFiniteResult`]. No conversion panics or returns
@@ -520,6 +520,17 @@ fn max_component(value: Complex<f64>) -> f64 {
     value.re.abs().max(value.im.abs())
 }
 
+/// Without both incoming and outgoing coupling to the selected ports, the
+/// diagonal entry of a wave quotient depends only on this port.
+fn scalar_diagonal(
+    matrix: &ComplexMatrix,
+    port: usize,
+    ports: impl Iterator<Item = usize> + Clone,
+) -> bool {
+    let mut others = ports.filter(|&j| j != port);
+    others.clone().all(|j| matrix[(port, j)] == ZERO) || others.all(|j| matrix[(j, port)] == ZERO)
+}
+
 /// Solve X·D = N as Dᵀ·Xᵀ = Nᵀ. Equilibrate each equation by a power of
 /// two, then scale each right-hand side independently. This keeps the LU
 /// pivots and complex divisions in ordinary units even for subnormal inputs.
@@ -528,7 +539,7 @@ fn right_solve(
     mut numerator: ComplexMatrix,
     mut denominator: ComplexMatrix,
     step: ConversionStep,
-    restore: impl Fn(usize, usize, Complex<f64>, i32) -> Complex<f64>,
+    mut restore: impl FnMut(usize, usize, Complex<f64>, i32) -> Complex<f64>,
 ) -> Result<ComplexMatrix, NetworkError> {
     let ports = denominator.nrows();
     let mut column_exponents = Vec::with_capacity(ports);
@@ -559,7 +570,8 @@ fn right_solve(
     numerator.transpose_mut();
     let tolerance =
         ports as f64 * f64::EPSILON * denominator.iter().map(|v| v.norm()).fold(0.0, f64::max);
-    let lu = denominator.lu();
+    let lu = denominator.clone().lu();
+    let rhs = numerator.clone();
     if lu
         .u()
         .diagonal()
@@ -568,6 +580,14 @@ fn right_solve(
         || !lu.solve_mut(&mut numerator)
     {
         return Err(NetworkError::Singular { step, sample: None });
+    }
+    // Refine in the equilibrated units. A large transmission can amplify
+    // substitution error, including a small load lost in a pivot exchange.
+    if ports > 1 {
+        let mut residual = rhs - denominator * &numerator;
+        // The first solve succeeded with this factorization.
+        lu.solve_mut(&mut residual);
+        numerator += residual;
     }
     numerator.transpose_mut();
     for (row, &exponent) in rhs_exponents.iter().enumerate() {
@@ -590,17 +610,19 @@ fn scattering_to_physical(
 ) -> Result<ComplexMatrix, NetworkError> {
     let ports = validate_matrix(scattering)?;
     validate_references(references, ports)?;
-    if tiny_scattering_components(scattering)
-        || scattering
-            .iter()
-            .any(|&s| max_component(s) > MAX_FAST_MAGNITUDE)
+    let impedance = step == ConversionStep::ScatteringToImpedance;
+    let endpoint = Complex::from(if impedance { 1.0 } else { -1.0 });
+    if (0..ports)
+        .any(|i| scattering[(i, i)] == endpoint && scalar_diagonal(scattering, i, 0..ports))
     {
+        return Err(NetworkError::Singular { step, sample: None });
+    }
+    if tiny_scattering_components(scattering) {
         return scattering_to_physical_exact(scattering, references, step);
     }
     let identity = ComplexMatrix::identity(ports, ports);
     let voltage = &identity + scattering;
     let current = identity - scattering;
-    let impedance = step == ConversionStep::ScatteringToImpedance;
     let (mut numerator, denominator) = if impedance {
         (voltage, current)
     } else {
@@ -619,7 +641,12 @@ fn scattering_to_physical(
             numerator[(row, row)].re = 2.0;
         }
     }
-    right_solve(
+    let denominator_norm = denominator
+        .row_iter()
+        .map(|row| row.iter().map(|v| v.norm()).sum())
+        .fold(1.0, f64::max);
+    let mut inverse_row_bounds = vec![0.5; ports];
+    let result = right_solve(
         numerator,
         denominator,
         step,
@@ -634,6 +661,9 @@ fn scattering_to_physical(
                 value = scale_pow2(value, exp - common) - scalbn(1.0, -common);
                 exp = common;
             }
+            // In normalized units X = 2D⁻¹ − I. Accumulate a bound for
+            // ‖D⁻¹‖∞ before applying the physical reference units.
+            inverse_row_bounds[row] += scalbn(value.norm(), exp - 1);
             let (unit, shift) = geometric_mean(references[row], references[column]);
             if impedance {
                 scale_pow2(value * unit, exp + shift)
@@ -641,7 +671,12 @@ fn scattering_to_physical(
                 scale_pow2(value / unit, exp - shift)
             }
         },
-    )
+    );
+    let inverse_bound = inverse_row_bounds.into_iter().fold(0.0, f64::max);
+    if result.is_err() || denominator_norm * inverse_bound * f64::EPSILON > f64::EPSILON.sqrt() {
+        return scattering_to_physical_exact(scattering, references, step);
+    }
+    result
 }
 
 /// Converts one scattering matrix to impedance parameters in ohms.
@@ -683,9 +718,7 @@ fn physical_to_scattering(
     // the reciprocal is not exactly representable.
     if !impedance
         && references.iter().enumerate().any(|(i, r)| {
-            matrix[(i, i)] == Complex::new(-r.recip(), 0.0)
-                && ((0..ports).all(|j| j == i || matrix[(i, j)] == ZERO)
-                    || (0..ports).all(|j| j == i || matrix[(j, i)] == ZERO))
+            matrix[(i, i)] == Complex::new(-r.recip(), 0.0) && scalar_diagonal(matrix, i, 0..ports)
         })
     {
         return Err(NetworkError::Singular { step, sample: None });
@@ -715,11 +748,7 @@ fn physical_to_scattering(
     let mut offsets = vec![0.0; ports];
     for (i, &(_, unit)) in units.iter().enumerate() {
         let entry = incoming[(i, i)].re;
-        let row_peak = incoming
-            .row(i)
-            .iter()
-            .map(|&v| max_component(v))
-            .fold(0.0, f64::max);
+        let diagonal_magnitude = max_component(incoming[(i, i)]);
         let shift = if impedance {
             incoming[(i, i)].re = entry + unit;
             outgoing[(i, i)].re = entry - unit;
@@ -737,7 +766,7 @@ fn physical_to_scattering(
             outgoing.row_mut(i).fill(ZERO);
             outgoing[(i, i)].re = -2.0 * shift;
             offsets[i] = 1.0;
-        } else if row_peak <= 0.5 * shift {
+        } else if diagonal_magnitude <= 0.5 * shift {
             // Near a short (Z) or open (Y), preserve the small physical
             // load by solving N = 2M − D as 2M first, then subtracting I.
             outgoing[(i, i)].re = entry;
@@ -808,9 +837,6 @@ fn exact_geometric_mean(a: f64, b: f64) -> BigRational {
     rational(unit) * rational(2.0).pow(exponent)
 }
 
-// Limit the amplification of cancellation in the floating-point quotient.
-const MAX_FAST_MAGNITUDE: f64 = 32.0;
-
 fn tiny_scattering_components(matrix: &ComplexMatrix) -> bool {
     // Compare small components to the implicit unit incident wave too.
     let min_component = scalbn(1.0, -500);
@@ -876,6 +902,8 @@ fn exact_right_solve(
     mut denominator: ExactMatrix,
     step: ConversionStep,
 ) -> Result<ExactMatrix, NetworkError> {
+    #[cfg(test)]
+    tests::USED_EXACT_SOLVE.set(true);
     let ports = denominator.nrows();
     for k in 0..ports {
         let pivot_col = (k..ports)
@@ -1043,6 +1071,20 @@ fn renormalize_exact(
     rounded_exact(&result, step)
 }
 
+/// With no return path the port reflection is a scalar wave quotient,
+/// even if the port transmits to other ports or receives from them.
+fn scalar_reflection(
+    scattering: Complex<f64>,
+    old: f64,
+    new: f64,
+) -> Result<Complex<f64>, NetworkError> {
+    if old == new {
+        return Ok(scattering);
+    }
+    let scalar = ComplexMatrix::from_element(1, 1, scattering);
+    Ok(renormalize_exact(&scalar, &[old], &[new])?[(0, 0)])
+}
+
 /// Re-expresses one scattering matrix for new per-port references. Per row,
 /// the voltage wave is proportional to `Z0·(I + S)` and the current wave
 /// to `Z0′·(I − S)`. Their difference and sum give the new outgoing and
@@ -1070,11 +1112,11 @@ pub fn renormalize_s(
 
     let mut result = scattering.clone();
     for port in independent {
-        if references[port] != new_references[port] {
-            let scalar = ComplexMatrix::from_element(1, 1, scattering[(port, port)]);
-            result[(port, port)] =
-                renormalize_exact(&scalar, &[references[port]], &[new_references[port]])?[(0, 0)];
-        }
+        result[(port, port)] = scalar_reflection(
+            scattering[(port, port)],
+            references[port],
+            new_references[port],
+        )?;
     }
     if !coupled.is_empty() {
         let n = coupled.len();
@@ -1162,21 +1204,48 @@ fn renormalize_f64(
         return None;
     }
 
-    for (col, &(col_unit, col_exp)) in transmission.iter().enumerate() {
-        for (row, &(row_unit, row_exp)) in transmission.iter().enumerate() {
-            let mut value = scale_pow2(
-                result[(row, col)] * (row_unit * col_unit),
-                row_exp + col_exp,
+    // Compute diagonal entries before rescaling W in place. If a port has
+    // no incoming or no outgoing link through a changed reference, its
+    // reflection is independent of the other ports. The scalar quotient
+    // correctly rounds even a load one representable step from an endpoint.
+    let mut diagonal = Vec::with_capacity(ports);
+    for i in 0..ports {
+        let changed_ports = (0..ports).filter(|&j| references[j] != new_references[j]);
+        if scalar_diagonal(scattering, i, changed_ports) {
+            diagonal.push(
+                scalar_reflection(scattering[(i, i)], references[i], new_references[i]).ok()?,
             );
-            if row == col {
-                value.re += reflection[row];
-                // A near match can cancel the reflected wave. Re-evaluate
-                // its small residual using the original reference values.
-                if value.re.abs() < precision_limit * reflection[row].abs() {
-                    return None;
+            continue;
+        }
+        let (unit, exp) = transmission[i];
+        let mut value = scale_pow2(result[(i, i)] * (unit * unit), 2 * exp);
+        value.re += reflection[i];
+        if value.re.abs() < precision_limit * reflection[i].abs() {
+            // A component near a match can cancel in Γ + TWT. Evaluate the
+            // diagonal of (S + Γ)(I − ΓW) instead, using D⁻¹ = I − ΓW.
+            // The diagonal similarity factors cancel. Only this dot product
+            // needs re-evaluation, not the factorization for all ports.
+            let mut direct = (scattering[(i, i)] + reflection[i])
+                * (Complex::from(1.0) - result[(i, i)] * reflection[i]);
+            for j in 0..ports {
+                if i != j {
+                    direct -= scattering[(i, j)] * reflection[j] * result[(j, i)];
                 }
             }
-            result[(row, col)] = value;
+            value.re = direct.re;
+        }
+        diagonal.push(value);
+    }
+    for (col, &(col_unit, col_exp)) in transmission.iter().enumerate() {
+        for (row, &(row_unit, row_exp)) in transmission.iter().enumerate() {
+            result[(row, col)] = if row == col {
+                diagonal[row]
+            } else {
+                scale_pow2(
+                    result[(row, col)] * (row_unit * col_unit),
+                    row_exp + col_exp,
+                )
+            };
         }
     }
     result.iter().all(|v| v.is_finite()).then_some(result)
@@ -1318,6 +1387,10 @@ impl YParameters {
 mod tests {
     use super::*;
 
+    thread_local! {
+        pub(super) static USED_EXACT_SOLVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     fn dense_sample() -> ComplexMatrix {
         ComplexMatrix::from_fn(16, 16, |row, col| {
             let k = (1 + row + 16 * col) as f64;
@@ -1357,6 +1430,44 @@ mod tests {
             for (a, b) in actual.iter().zip(expected.iter()) {
                 assert!((a - b).norm() <= 1e-12);
             }
+        }
+    }
+
+    #[test]
+    fn dense_complex_reflections_stay_on_the_floating_point_solve() {
+        let mut expected = dense_sample();
+        for row in 0..16 {
+            for col in 0..row {
+                expected[(row, col)] = expected[(col, row)];
+            }
+        }
+        for real in [0.01, 0.0] {
+            expected[(0, 0)] = Complex::new(real, 0.15);
+            let at_50 = renormalize_s(&expected, &[75.0; 16], &[50.0; 16]).unwrap();
+            USED_EXACT_SOLVE.set(false);
+            let actual = renormalize_s(&at_50, &[50.0; 16], &[75.0; 16]).unwrap();
+            assert!(!USED_EXACT_SOLVE.get());
+            assert!((&actual - &expected).iter().all(|v| v.norm() < 1e-12));
+        }
+    }
+
+    #[test]
+    fn dense_physical_conversions_with_gain_stay_on_the_floating_point_solve() {
+        let mut s = dense_sample();
+        let identity = ComplexMatrix::identity(16, 16);
+        for gain in [32.0, 32.1] {
+            s[(1, 0)] = Complex::new(gain, 0.0);
+            let voltage = &identity + &s;
+            let current = &identity - &s;
+            USED_EXACT_SOLVE.set(false);
+            let z = s_to_z(&s, &[50.0; 16]).unwrap();
+            let y = s_to_y(&s, &[50.0; 16]).unwrap();
+            assert!(!USED_EXACT_SOLVE.get());
+            let expected_z =
+                voltage.clone() * current.clone().try_inverse().unwrap() * Complex::from(50.0);
+            let expected_y = current * voltage.try_inverse().unwrap() / Complex::from(50.0);
+            assert!((z - expected_z).iter().all(|v| v.norm() < 1e-12));
+            assert!((y - expected_y).iter().all(|v| v.norm() < 1e-12));
         }
     }
 
