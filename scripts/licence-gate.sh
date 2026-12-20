@@ -191,7 +191,8 @@ scan_declarations() (
             # A copyright notice can introduce a definite file or source-code
             # subject. A subject such as "the program" may name an external tool.
             my $file_noun = qr/(?:source${gap})?(?:file|code)(?:${gap}itself)?/i;
-            my $predicate = qr/${gap}is${gap}(?:hereby${gap})?/i;
+            my $licence_adverb = qr/(?:(?:hereby|also)${gap})?/i;
+            my $predicate = qr/${gap}is${gap}$licence_adverb/i;
             my $subject = qr{
                 (?: \bthis${gap}(?:source${gap})?(?:file|program|software|library|package|code|work|document)
                 | $copyright \bthe${gap}$file_noun
@@ -249,15 +250,21 @@ scan_declarations() (
                 (?! (?:that|which|who|whom|whose|where|when|is|are|was|were)\b )
                 [^\s,.!?;:]+(?:\.[^\s,.!?;:]+)*
             }ix;
-            # A parent project may also have a descriptive noun phrase.
-            # Modifiers introducing a tool can refer to a different project.
-            my $parent_word = qr/(?! (?:for|using|with|via)\b) $membership_word/ix;
-            my $parent = qr/$parent_word(?:$gap$parent_word)*?/;
+            # A modifier can introduce a different project. When a preposition
+            # connects capitalized name words, keep it inside the parent name
+            # (Git for Windows). A descriptive phrase such as "a wrapper
+            # around Qucs" ends before the tool modifier.
+            my $parent_word = qr/(?! (?:for|around|using|with|via)\b) $membership_word/ix;
+            my $project_word = qr/(?=[A-Z])$parent_word/;
+            my $parent_term = qr{
+                $project_word(?:$gap(?:for|around)$gap$project_word)+ | $parent_word
+            }ix;
+            my $parent = qr/$parent_term(?:$gap$parent_term)*?/;
             my $licence = qr/(?:$terms|$adjective)/;
             # A coordinated file predicate can follow a membership noun
             # phrase even when that phrase includes a tool modifier.
             my $membership = qr/$membership_word(?:$gap$membership_word)*?/;
-            my $coordinated = qr/(?:and|but)${gap}(?:is${gap}(?:hereby${gap})?)?/i;
+            my $coordinated = qr/(?:and|but)(?:$predicate|$gap$licence_adverb)/i;
             my $declaration = qr{
                 $subject (?:
                     $licence
