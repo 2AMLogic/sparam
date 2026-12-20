@@ -175,12 +175,12 @@ scan_declarations() (
             # Whitespace between words can include a continued source comment.
             my $gap = qr/(?:\h+|\h*\r?\n\h*(?:\/\/[\/!]?|\*|\#|;|--)?\h*)/;
             $name =~ s/ /$gap/g;
-            # A copyright notice names the owner of the scanned file, so the
-            # licence declaration that follows it, after a comma, a dash or a
-            # sentence end, describes the scanned file. The dashes are the
-            # UTF-8 em and en dashes. The bounded gaps keep a long line that
-            # merely mentions a copyright year from being rescanned.
-            my $copyright = qr/\bcopyright\b[^.!?\r\n]{0,12}?\d{4}[^.!?\r\n]{0,80}?(?:[.,;:-]|\xE2\x80[\x93\x94])\h+/i;
+            # A copyright notice at the start of a line (after comment marks)
+            # can introduce a licence declaration about the scanned file.
+            # In-line copyright attributions may describe external tools.
+            # The dashes are the UTF-8 em and en dashes. Bounded gaps keep
+            # a long line mentioning a copyright year from being rescanned.
+            my $copyright = qr/${mark}\bcopyright\b[^.!?\r\n]{0,12}?\d{4}[^.!?\r\n]{0,80}?(?:[.,;:-]|\xE2\x80[\x93\x94])\h+/im;
             # The definite article counts only for a file or source code after a
             # copyright notice: elsewhere a subject such as "the program" may
             # name an external tool.
@@ -189,8 +189,6 @@ scan_declarations() (
                 | $copyright \bthe${gap}(?:source${gap})?(?:file|code)
                 ) ${gap}is${gap}(?:hereby${gap})?
             }ix;
-            # A licence name may also qualify the verb: "GPLv3-licensed".
-            my $adjective = qr/$name(?:v\.?\d+(?:\.\d+)*)?(?:[-.]\w+)*[-\h]+licen[cs]ed/i;
             my $terms = qr{
                 (?:
                     (?:(?:dual|tri)[-\h]+)?licen[cs]ed${gap}under
@@ -203,7 +201,6 @@ scan_declarations() (
                 (?:(?:either|both)${gap})?
                 (?: [\w+-]+(?:\.[\w+-]+)* (?:${gap}Licen[cs]e)? ${gap}(?:or|and)${gap} )*
                 (?:(?:the|a)${gap})? (?:GNU${gap})? $name
-                | $adjective
             }ix;
             # A comma can introduce the subject of an external-tool sentence.
             # Match only notice clauses that qualify the implicit declaration.
@@ -218,6 +215,10 @@ scan_declarations() (
                     | see
                 )\b
             }ix;
+            my $notice_end = qr{\h*(?:[.!?](?!\w) | ; | ,(?:$gap)?$continuation | (?:\*/|-->)?\h*\r?$)}imx;
+            # A postpositive licence adjective must end a declaration clause.
+            # A licence adjective followed by a noun can describe a tool.
+            my $adjective = qr/$name(?:v\.?\d+(?:\.\d+)*)?(?:[-.]\w+)*[-\h]+licen[cs]ed$notice_end/i;
             my $licence_end = qr{
                 (?:[-.]\w+)* \+?   # rest of an SPDX identifier
                 (?:\h+licen[cs]e)?
@@ -225,11 +226,11 @@ scan_declarations() (
                 (?:,?\h*(?:version\h+|v\.?\h*)?\d+(?:\.\d+)*\+?)?
                 (?:\h+(?:or|and|with|as)(?:\h+[\w()+-]+(?:\.[\w+-]+)*)+)?
                 (?:\h*\([^()\r\n]+\))?
-                \h*(?:[.!?](?!\w) | ; | ,(?:$gap)?$continuation | (?:\*/|-->)?\h*\r?$)
+                $notice_end
             }imx;
             my $declaration = qr{
-                $subject (?:part${gap}of${gap}[^.!?\r\n]*?\h+)? $terms
-                | (?: $mark | (?<![ei]\.[ge]\.) (?<=[.!?])\h+ | $copyright ) $terms $licence_end
+                $subject (?:part${gap}of${gap}[^.!?\r\n]*?\h+)? (?: $terms | $adjective )
+                | (?: $mark | (?<![ei]\.[ge]\.) (?<=[.!?])\h+ | $copyright ) (?: $terms $licence_end | $adjective )
             }imx;
             while (defined(my $path = <STDIN>)) {
                 chomp $path;
