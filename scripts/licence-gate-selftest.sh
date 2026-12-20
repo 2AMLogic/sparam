@@ -575,6 +575,63 @@ EOF
     printf 'Licensed under the %s, as an external program Qucs can generate reference data.\n' GPL > "${dir}/CONTRIBUTING.md"
     check_notice_case "$dir" 'an external-tool sentence with an introductory as clause is accepted'
 
+    dir="$(new_case policy-after-sentence)"
+    printf 'Sources are never copied. Licensed under the %s, Qucs may be run as an external oracle.\n' GPL > "${dir}/CONTRIBUTING.md"
+    check_notice_case "$dir" 'a declaration after a sentence boundary that introduces an external tool is accepted'
+
+    dir="$(new_case policy-after-abbreviation)"
+    for abbreviation in 'e.g.' 'i.e.'; do
+        printf 'Sources are never copied, %s licensed under the %s.\n' "$abbreviation" GPL > "${dir}/CONTRIBUTING.md"
+        check_notice_case "$dir" "a licence fragment after the abbreviation '${abbreviation}' is accepted"
+    done
+
+    dir="$(new_case policy-declaration-verbs)"
+    while IFS='|' read -r verb particle; do
+        printf '%s %s the %s, Qucs may be run as an external oracle.\n' "$verb" "$particle" GPL > "${dir}/CONTRIBUTING.md"
+        check_notice_case "$dir" "a policy line starting with '${verb} ${particle} the GPL' may describe an external tool"
+    done <<'EOF'
+Released|under
+Available|under
+Subject|to
+Governed|by
+EOF
+
+    dir="$(new_case declaration-after-copyright)"
+    printf '// Copyright (C) 2020 Example Corp. Licensed under the %s.\n' AGPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    commit_all "$dir" 'add a licence declaration after a copyright notice'
+    check_notice_case "$dir" 'a licence declaration after a copyright notice on the same line is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case declaration-after-copyright-version)"
+    printf '// Copyright 2020 Foo Ltd.  Licensed under the %s, version 3.\n' 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
+    commit_all "$dir" 'add a versioned licence declaration after a copyright notice'
+    check_notice_case "$dir" 'a versioned licence declaration after a copyright notice on the same line is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case release-declaration)"
+    printf '// Released under the %s, version 3.\n' 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
+    commit_all "$dir" 'add a release declaration'
+    check_notice_case "$dir" 'a release declaration in a source header is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case availability-declaration)"
+    printf '// This file is available under the %s licence.\n' GPL-3.0-only > "${dir}/crate-a/src/lib.rs"
+    commit_all "$dir" 'add an availability declaration'
+    check_notice_case "$dir" 'an availability declaration in a source header is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case subject-to-declaration)"
+    printf '// Use of this file is subject to the %s v2.\n' 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
+    commit_all "$dir" 'add a declaration that use of the file is subject to a copyleft licence'
+    check_notice_case "$dir" 'a declaration that use of a file is subject to a copyleft licence is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case governed-by-declaration)"
+    printf '// Governed by the terms of the %s, version 3.\n' 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
+    commit_all "$dir" 'add a declaration that the file is governed by copyleft terms'
+    check_notice_case "$dir" 'a declaration that a file is governed by the terms of a copyleft licence is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
     dir="$(new_case alternative-licences)"
     printf '// This file is part of a library licensed under either MIT or %s.\n' OSL-3.0 > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a copyleft alternative in an explicit source declaration is rejected' \
