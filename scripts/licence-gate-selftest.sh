@@ -754,6 +754,15 @@ EOF
     printf 'The build system that processes this script is %s under the %s.\n' licensed GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a script used as a verb object does not declare its licence'
 
+    printf 'The build system that processes\nthis script is %s under the %s.\n' licensed GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'wrapping before the script object preserves the build system attribution'
+
+    printf 'The parser for this file is %s under MIT or %s.\n' dual-licensed GPL-3.0 > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a dual licence can describe the parser for the file'
+
+    printf 'The build system that processes\nthis script is\n%s under the %s.\n' licensed GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a second wrap before the licence verb still describes the build system'
+
     printf 'The compiler for this module is %s under the %s. This module is %s under the %s.\n' \
         licensed MIT licensed GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a new sentence can declare the module licence after a compiler attribution' \
@@ -879,6 +888,15 @@ EOF
     printf 'This source file is part of the test harness for Qucs; it is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a pronoun after a tool modifier can refer to the external tool'
 
+    printf 'This file is part of the test harness for Qucs: it is %s under the %s.\n' licensed GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a colon before a pronoun preserves its possible tool antecedent'
+
+    printf 'This file is part of Foo: Qucs may be %s under the %s.\n' distributed GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a named tool after a colon can have its own distribution terms'
+
+    printf 'This file is part of Foo and may not be %s under the %s.\n' distributed GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a negated modal does not declare a distribution licence'
+
     printf 'This source file is part of Foo and Qucs is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a coordinated clause with a new subject stays a tool attribution without a comma'
 
@@ -980,6 +998,18 @@ EOF
     printf '// This file is part of Foo and is also %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a coordinated predicate with a licence adverb still declares the file licence' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    while IFS= read -r clause; do
+        printf '// This file is part of %s under the terms of the %s.\n' "$clause" 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
+        check_notice_case "$dir" "the membership clause '${clause}' introduces a file or parent licence" \
+            'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+    done <<'EOF'
+Foo and may be distributed
+Foo and is therefore licensed
+Foo, which may be distributed
+Foo: licensed
+Foo: it is licensed
+EOF
 
     printf '// This file is part of Foo, and is made available under the %s.\n' GPL > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a coordinated predicate with made available declares the file licence' \

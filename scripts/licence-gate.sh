@@ -207,12 +207,12 @@ scan_declarations() (
                 ) $predicate
                 | $clause_start (?:the$gap)? contents${gap}of${gap}$artifact ${gap}are${gap}$licence_adverb
             }ix;
-            # In a generator attribution the file can be the object of a
-            # relative clause ("that generated this file") or an infinitive
-            # ("used to generate this file"). Skip only that file reference.
-            my $generated_object = qr{
+            # A tool can generate or process the file. The artifact is then
+            # the object of a relative clause or infinitive, even across lines.
+            my $tool_object = qr{
                 \b(?:that|which|who|to) $gap (?: (?:has|had) $gap )? (?:[\w-]+ly $gap)*
-                (?: (?:generat|produc|creat)(?:e[ds]?|ing) | emit(?:s|ted|ting)? | writ(?:es?|ing) | wrote )
+                (?: (?:generat|produc|creat)(?:e[ds]?|ing) | emit(?:s|ted|ting)? | writ(?:es?|ing) | wrote
+                    | process(?:es|ed|ing)? )
                 $gap $artifact
             }ix;
             my $verb_prefix = qr{
@@ -235,9 +235,9 @@ scan_declarations() (
             # copula alone cannot identify the subject of the following line.
             my $tool_phrase = qr{
                 (?: (?:an?|the)$gap )? (?:(?:external|reference)$gap)*
-                (?:compiler|generator|simulator|tool)s?\b
+                (?:compiler|generator|parser|simulator|tool|build$gap system)s?\b
                 (?: \h+ (?-i:[A-Z][\w-]*) )?
-                (?: $gap (?: for $gap $artifact | (?:used $gap)? $generated_object ) )?
+                (?: $gap (?: for $gap $artifact | (?:used $gap)? $tool_object ) )?
             }ix;
             my $tool_attribution = qr{
                 (?: $clause_start $tool_phrase $gap (?:is|are|was|were) $gap $licence_adverb
@@ -326,14 +326,18 @@ scan_declarations() (
             # phrase even when that phrase includes a tool modifier.
             my $membership = qr/$membership_word(?:$gap$membership_word)*?/;
             my $conjunction = qr/(?:and|but)/i;
-            my $coordinated = qr/$conjunction(?:$predicate|$gap$licence_adverb)/;
+            # Within a membership declaration, an affirmative predicate may
+            # qualify the licence with a modal or an adverb.
+            my $copula = qr/(?:is|(?:may|can|must|shall|should|will|could|would|might)$gap be)\b/ix;
+            my $member_predicate = qr/$gap$copula$gap(?:therefore$gap)?$licence_adverb/i;
+            my $coordinated = qr/$conjunction(?:$member_predicate|$gap$licence_adverb)/;
             my $relative = qr{
                 (?:which|that) (?:
-                    $predicate (?:
+                    $member_predicate (?:
                         $affirmative_description ,? $gap (?:$coordinated)?
                         # An explicit second copula starts an affirmative
                         # predicate even after a negated first predicate.
-                        | $parent ,? $gap $conjunction $predicate
+                        | $parent ,? $gap $conjunction $member_predicate
                     )?
                     | $gap $membership ,? $gap $coordinated
                 )
@@ -345,7 +349,7 @@ scan_declarations() (
                 | (?<![ei]\.[ge]\.) (?<=[.!?]) (?:\h+ | \h*\r?\n\K$mark)
             }imx;
             my $declaration = qr{
-                (?: $tool_attribution | $generated_object ) (*SKIP)(*FAIL)
+                (?: $tool_attribution | $tool_object ) (*SKIP)(*FAIL)
                 | $subject (?:
                     $licence
                     | part${gap}of${gap}(?:
@@ -362,10 +366,10 @@ scan_declarations() (
                         # After a direct parent, a pronoun refers to the
                         # file or its parent. A tool modifier introduces
                         # another possible antecedent.
-                        | $parent (?: ; | ,? $gap $conjunction ) $gap it $predicate $licence
-                        # A semicolon can resume the file declaration with
-                        # an implicit or an explicit file subject.
-                        | [^.!?;\r\n]++; ${gap} (?:(?:the|this)${gap}$file_noun$predicate)? $licence
+                        | $parent (?: [:;] | ,? $gap $conjunction ) $gap it $member_predicate $licence
+                        # A colon or semicolon can resume the declaration
+                        # with an implicit or explicit file subject.
+                        | [^.!?;\r\n]+? [:;] $gap (?:(?:the|this)${gap}$file_noun$member_predicate)? $licence
                     )
                 )
                 | (?: $implicit_start (?:$verb_prefix)? | $mark ) $basic_terms $licence_end
