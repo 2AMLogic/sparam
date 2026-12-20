@@ -771,6 +771,12 @@ EOF
     printf 'This source file is part of a project which is not %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'an explicitly negated parent licence is accepted'
 
+    printf 'This source file is part of an MIT-licensed project and uses a tool %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a direct parent description cannot consume a conjunction before a tool licence'
+
+    printf 'This source file is part of a project not %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a direct parent description cannot consume a negation'
+
     printf 'This source file is part of the test harness for Qucs; it is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a pronoun after a tool modifier can refer to the external tool'
 
@@ -862,6 +868,10 @@ EOF
 
     printf '// This file is part of Foo and is also %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a coordinated predicate with a licence adverb still declares the file licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo, and is made available under the %s.\n' GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a coordinated predicate with made available declares the file licence' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
     printf '// This file is part of GNU Emacs\n// and is %s-licensed.\n' GPLv3 > "${dir}/crate-a/src/lib.rs"

@@ -201,7 +201,7 @@ scan_declarations() (
             my $terms = qr{
                 (?:
                     (?:(?:dual|tri)[-\h]+)?licen[cs]ed${gap}under
-                    | (?:distributed|released|available)${gap}under
+                    | (?:distributed|released|(?:made${gap})?available)${gap}under
                     | subject${gap}to
                     | governed${gap}by
                 )${gap}
@@ -267,6 +267,16 @@ scan_declarations() (
                 $description | $joined_name (?:$gap$description)?
                 | the$gap $joined_name $gap (?:project|library|package)\b
             }ix;
+            # A direct parent description stops at a conjunction or a
+            # negation, so it cannot reach the licence of a tool or a
+            # negated one. Relative clauses handle those words themselves.
+            my $stop_word = qr/(?:and|but|or|nor|not|never|no|neither|without)\b/i;
+            my $direct_word = qr/(?!$stop_word)$parent_word/;
+            my $direct_description = qr/$direct_word(?:$gap$direct_word)*?/;
+            my $direct_parent = qr{
+                $direct_description | $joined_name (?:$gap$direct_description)?
+                | the$gap $joined_name $gap (?:project|library|package)\b
+            }ix;
             my $licence = qr/(?:$terms|$adjective)/;
             # A coordinated file predicate can follow a membership noun
             # phrase even when that phrase includes a tool modifier.
@@ -301,8 +311,8 @@ scan_declarations() (
                             | (?:$gap)? \( (?:$gap)? $relative (?:
                                 $licence | $licence_adjective \h* \)
                             )
-                            | (?: $gap | ,${gap}(?:(?=(?:an?|the)$gap)$parent$gap)? ) $terms
                         )
+                        | $direct_parent (?: $gap | ,${gap}(?:(?=(?:an?|the)$gap)$parent$gap)? ) $terms
                         | $membership ,? $gap $coordinated $licence
                         # After a direct parent, a pronoun refers to the
                         # file or its parent. A tool modifier introduces
