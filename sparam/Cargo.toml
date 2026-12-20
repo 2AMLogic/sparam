@@ -12,4 +12,5 @@ keywords = ["s-parameters", "touchstone", "rf", "vector-fitting", "eda"]
 categories = ["science", "command-line-utilities"]
 
 [dependencies]
+libm = "0.2"
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }

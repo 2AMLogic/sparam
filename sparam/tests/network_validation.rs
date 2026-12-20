@@ -747,3 +747,145 @@ fn representable_complex_reciprocals_survive_extreme_magnitudes() {
     let tall = network::z_to_y(&from_rows(&[[c(1.0e307, 1.0e308)]])).unwrap();
     assert!(tall[(0, 0)].re > 0.0 && tall[(0, 0)].im < 0.0);
 }
+
+#[test]
+fn physical_reference_shifts_preserve_singular_loads() {
+    let z = from_rows(&[[real(-49.0), real(1.0)], [real(1.0), real(-49.0)]]);
+    assert_eq!(
+        network::z_to_s(&z, &[50.0; 2]).unwrap_err(),
+        NetworkError::Singular {
+            step: ConversionStep::ImpedanceToScattering,
+            sample: None
+        }
+    );
+    let y = network::z_to_y(&from_rows(&[[real(-49.0)]])).unwrap();
+    assert_eq!(
+        network::y_to_s(&y, &[49.0]).unwrap_err(),
+        NetworkError::Singular {
+            step: ConversionStep::AdmittanceToScattering,
+            sample: None
+        }
+    );
+}
+
+#[test]
+fn finite_loads_next_to_an_open_or_short_keep_the_small_wave() {
+    let near_open = 1.0 - 2.0_f64.powi(-53);
+    let large = 2.0_f64.powi(54);
+    let open = from_rows(&[[real(near_open)]]);
+    let short = from_rows(&[[real(-near_open)]]);
+    assert_eq!(
+        network::s_to_z(&short, &[large]).unwrap()[(0, 0)],
+        real(1.0)
+    );
+    assert_eq!(
+        network::s_to_y(&open, &[1.0 / large]).unwrap()[(0, 0)],
+        real(1.0)
+    );
+    // The exact new reflection is ±1/(2⁵⁵ − 1). Scale it before comparing.
+    for (s, reference, sign) in [(&open, large, -1.0), (&short, 1.0 / large, 1.0)] {
+        let result = network::renormalize_s(s, &[1.0], &[reference]).unwrap();
+        assert!((result[(0, 0)] * (2.0 * large) - real(sign)).norm() < TOLERANCE);
+    }
+}
+
+#[test]
+fn renormalization_depends_on_reference_ratios_across_ports() {
+    let references = [1.0e-8, 1.0e8];
+    let matched = ComplexMatrix::zeros(2, 2);
+    let changed = network::renormalize_s(&matched, &references, &[2.0e-8, 2.0e8]).unwrap();
+    assert_close(
+        &changed,
+        &ComplexMatrix::identity(2, 2).scale(-1.0 / 3.0),
+        "doubled references",
+    );
+    assert_eq!(
+        network::renormalize_s(&matched, &references, &references).unwrap(),
+        matched
+    );
+    // With S² = 0 and both references doubled, S′ = −I/3 + 8S/9.
+    // The geometric mean of the first two references lies between subnormals.
+    let tiny = f64::from_bits(1);
+    let through = from_rows(&[[real(0.0), real(1.0)], [real(0.0), real(0.0)]]);
+    let doubled = network::renormalize_s(&through, &[tiny, 8.0], &[2.0 * tiny, 16.0]).unwrap();
+    let expected = &through * real(8.0 / 9.0) - ComplexMatrix::identity(2, 2).scale(1.0 / 3.0);
+    assert_close(&doubled, &expected, "coupling under doubled references");
+    let coupled = from_rows(&[[real(0.5), c(-0.2, 0.1)], [real(0.3), real(0.5)]]);
+    let extreme = [1.0e308, 1.0e-310];
+    assert_eq!(
+        network::renormalize_s(&coupled, &extreme, &extreme).unwrap(),
+        coupled
+    );
+}
+
+#[test]
+fn large_complex_loads_have_representable_reciprocals_in_both_directions() {
+    for (re, im) in [(1.0e308, 1.0e308), (1.2e308, -1.5e308), (1.5e308, 1.5e308)] {
+        let z = from_rows(&[[c(re, im)]]);
+        let y = network::z_to_y(&z).unwrap();
+        let scaled = c(re / 1.0e308, im / 1.0e308);
+        let expected = scaled.conj() / scaled.norm_sqr();
+        assert!((y[(0, 0)] * 1.0e308 - expected).norm() < TOLERANCE);
+        let back = network::y_to_z(&y).unwrap();
+        assert!((back[(0, 0)] / 1.0e308 - scaled).norm() < TOLERANCE);
+    }
+}
+
+#[test]
+fn finite_scattering_survives_extreme_normalized_impedance_and_admittance() {
+    let large = from_rows(&[[real(1.0e200)]]);
+    assert_eq!(
+        network::z_to_s(&large, &[1.0e-200]).unwrap()[(0, 0)],
+        real(1.0)
+    );
+    assert_eq!(
+        network::y_to_s(&large, &[1.0e200]).unwrap()[(0, 0)],
+        real(-1.0)
+    );
+    // Matched and open/short loads also work when a reference admittance overflows.
+    assert_eq!(
+        network::y_to_s(&from_rows(&[[real(0.0)]]), &[1.0e-310]).unwrap()[(0, 0)],
+        real(1.0)
+    );
+    assert_eq!(
+        network::z_to_s(&from_rows(&[[real(1.0e308)]]), &[1.0e308]).unwrap()[(0, 0)],
+        real(0.0)
+    );
+}
+
+#[test]
+fn coupled_ports_keep_their_dimensionless_scattering_across_reference_scales() {
+    // In normalized units Z is [[1,0],[1,1]], and Y is its inverse.
+    let r = [1.0e-200, 1.0e200];
+    let z = from_rows(&[[real(r[0]), real(0.0)], [real(1.0), real(r[1])]]);
+    let y = from_rows(&[
+        [real(r[0].recip()), real(0.0)],
+        [real(-1.0), real(r[1].recip())],
+    ]);
+    let expected = from_rows(&[[real(0.0), real(0.0)], [real(0.5), real(0.0)]]);
+    assert_close(
+        &network::z_to_s(&z, &r).unwrap(),
+        &expected,
+        "widely separated port impedances",
+    );
+    assert_close(
+        &network::y_to_s(&y, &r).unwrap(),
+        &expected,
+        "widely separated port admittances",
+    );
+}
+
+#[test]
+fn small_coupling_survives_large_diagonal_loads() {
+    // For M = t(I + E12), E12² = 0. The off-diagonal of the Cayley
+    // transform is 2t/(1 ± t)², with sign set by the conversion direction.
+    let t = 1e200;
+    let large = from_rows(&[[real(t), real(t)], [real(0.0), real(t)]]);
+    let coupling = |matrix: ComplexMatrix| matrix[(0, 1)] * t;
+    assert!((coupling(network::z_to_s(&large, &[1.0; 2]).unwrap()) - real(2.0)).norm() < TOLERANCE);
+    assert!((coupling(network::y_to_s(&large, &[1.0; 2]).unwrap()) + real(2.0)).norm() < TOLERANCE);
+    assert!((network::s_to_z(&large, &[t; 2]).unwrap()[(0, 1)] - real(2.0)).norm() < TOLERANCE);
+    assert!(
+        (network::s_to_y(&large, &[1.0 / t; 2]).unwrap()[(0, 1)] + real(2.0)).norm() < TOLERANCE
+    );
+}
