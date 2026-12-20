@@ -271,10 +271,24 @@ scan_declarations() (
             # A coordinated file predicate can follow a membership noun
             # phrase even when that phrase includes a tool modifier.
             my $membership = qr/$membership_word(?:$gap$membership_word)*?/;
-            my $coordinated = qr/(?:and|but)(?:$predicate|$gap$licence_adverb)/i;
+            my $conjunction = qr/(?:and|but)/i;
+            my $coordinated = qr/$conjunction(?:$predicate|$gap$licence_adverb)/;
+            # After "which is", stop the description at a conjunction or
+            # negation. A conjunction may then introduce a licence predicate
+            # of the parent, or a different verb such as "uses a tool".
+            my $descriptor = qr{
+                free $gap and $gap open (?:-|$gap) source\b
+                | (?! (?:and|but|or|nor|not|never|no|neither|without)\b ) $parent_word
+            }ix;
+            my $relative_description = qr/$descriptor(?:$gap$descriptor)*?/;
             my $relative = qr{
                 (?:which|that) (?:
-                    $predicate (?:$parent ,? $gap (?:$coordinated)?)?
+                    $predicate (?:
+                        $relative_description ,? $gap (?:$coordinated)?
+                        # An explicit second copula starts an affirmative
+                        # predicate even after a negated first predicate.
+                        | $parent ,? $gap $conjunction $predicate
+                    )?
                     | $gap $membership ,? $gap $coordinated
                 )
             }ix;
@@ -293,7 +307,7 @@ scan_declarations() (
                         # After a direct parent, a pronoun refers to the
                         # file or its parent. A tool modifier introduces
                         # another possible antecedent.
-                        | $parent ; $gap it $predicate $licence
+                        | $parent (?: ; | ,? $gap $conjunction ) $gap it $predicate $licence
                         # A semicolon can resume the file declaration with
                         # an implicit or an explicit file subject.
                         | [^.!?;\r\n]++; ${gap} (?:(?:the|this)${gap}$file_noun$predicate)? $licence

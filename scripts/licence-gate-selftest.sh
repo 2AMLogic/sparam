@@ -753,6 +753,9 @@ EOF
     printf 'This source file is part of the test harness using Qucs, and Qucs is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a coordinated clause with an external tool subject is accepted'
 
+    printf 'This source file is part of a GUI for Qucs, and it is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a coordinated pronoun after a tool modifier can refer to the tool'
+
     printf 'This source file is part of the test harness for an external simulator that runs on Linux and is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'coordinated predicates in a relative clause describe the external simulator'
 
@@ -761,6 +764,12 @@ EOF
 
     printf 'This source file is part of Foo, which is a test harness for tools %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a descriptive parent clause can introduce tools with their own licence'
+
+    printf 'This source file is part of a project which is MIT-licensed and uses a tool %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a permissively licensed parent can use a copyleft tool'
+
+    printf 'This source file is part of a project which is not %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'an explicitly negated parent licence is accepted'
 
     printf 'This source file is part of the test harness for Qucs; it is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a pronoun after a tool modifier can refer to the external tool'
@@ -815,6 +824,14 @@ EOF
     check_notice_case "$dir" 'a descriptive relative clause still declares the parent licence' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
+    printf '// This file is part of Foo, which is free and open source software %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'free and open source describes the parent carrying the licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo, which is not MIT-licensed but is %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a parent can deny one licence and declare another' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
     printf '// This file is part of Foo which is a library\n// %s under the %s.\n' distributed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a restrictive relative clause still declares the parent licence' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
@@ -865,6 +882,10 @@ EOF
 
     printf '// This file is part of Foo; it is %s under the %s.\n' licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a pronoun after a semicolon resumes the file declaration' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo, and it is %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a coordinated pronoun resumes the file declaration' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
     printf '// This file is part of Foo; it is %s-licensed.\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
