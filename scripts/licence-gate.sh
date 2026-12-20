@@ -193,10 +193,20 @@ scan_declarations() (
             my $file_noun = qr/(?:source${gap})?(?:file|code)(?:${gap}itself)?/i;
             my $licence_adverb = qr/(?:(?:hereby|also)${gap})?/i;
             my $predicate = qr/${gap}is${gap}$licence_adverb/i;
+            my $artifact = qr{
+                \bthis${gap}(?:source${gap})?(?:file|module|script|program|software|library|package|code|work|document)\b
+            }ix;
             my $subject = qr{
-                (?: \bthis${gap}(?:source${gap})?(?:file|program|software|library|package|code|work|document)
-                | $copyright \bthe${gap}$file_noun
-                ) $predicate
+                (?: $artifact | $copyright \bthe${gap}$file_noun ) $predicate
+                | \bcontents${gap}of${gap}$artifact ${gap}are${gap}$licence_adverb
+            }ix;
+            # In a generator attribution the file can be the object of a
+            # relative clause ("that generated this file") or an infinitive
+            # ("used to generate this file"). Skip only that file reference.
+            my $generated_object = qr{
+                \b(?:that|which|who|to) $gap (?: (?:has|had) $gap )? (?:[\w-]+ly $gap)*
+                (?: (?:generat|produc|creat)(?:e[ds]?|ing) | emit(?:s|ted|ting)? | writ(?:es?|ing) | wrote )
+                $gap $artifact
             }ix;
             my $verb_prefix = qr{
                 (?:dual|tri)(?:[-\h]+|-?$gap)(?=licen[cs]ed\b) | made$gap(?=available\b)
@@ -315,7 +325,8 @@ scan_declarations() (
                 | (?<![ei]\.[ge]\.) (?<=[.!?]) (?:\h+ | \h*\r?\n\K$mark)
             }imx;
             my $declaration = qr{
-                $subject (?:
+                $generated_object (*SKIP)(*FAIL)
+                | $subject (?:
                     $licence
                     | part${gap}of${gap}(?:
                         $parent (?:

@@ -326,7 +326,7 @@ branch_against_moved_base() {
 }
 
 run_cases() {
-    local dir spec_path quoted_path identifier prefix licence clause path verb
+    local dir spec_path quoted_path identifier prefix licence clause path verb subject
 
     dir="${WORK}/clean-workspace"
     git clone -q "$BASE_REPO" "$dir"
@@ -526,6 +526,20 @@ EOF
     check_notice_case "$dir" 'a copyleft declaration wrapped across source comment lines is rejected' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
+    for clause in 'licensed under' 'distributed under' 'released under' 'available under' 'subject to' 'governed by'; do
+        printf '// The contents of this file are\n// %s the %s.\n' "$clause" GPL > "${dir}/crate-a/src/lib.rs"
+        check_notice_case "$dir" "the wrapped '${clause}' declaration applies to the file contents" \
+            'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+    done
+
+    printf '// This module is\n// %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a wrapped declaration about this module is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// Generated\n// This source file is %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a generated-file banner can precede a direct file declaration' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:2:'
+
     dir="$(new_case distribution-declaration)"
     printf '// This file is distributed under the terms of the %s, version 3.\n' 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a copyleft distribution declaration is rejected' \
@@ -712,6 +726,22 @@ dual-licensed|MIT or GPL-3.0
 tri-licensed|MIT or GPL-3.0
 made available|the GPL
 EOF
+
+    for subject in 'this source file' 'this source code'; do
+        printf 'The simulator that generated %s is %s under the %s.\n' "$subject" licensed GPL > "${dir}/docs/specs/oracle.md"
+        check_notice_case "$dir" "the simulator that generated ${subject} can declare its own licence"
+
+        printf 'The generator that produced\n%s is\n%s under MIT or %s.\n' "$subject" dual-licensed GPL-3.0 > "${dir}/docs/specs/oracle.md"
+        check_notice_case "$dir" "a wrapped dual licence describes the generator of ${subject}"
+
+        printf 'The simulator that generated %s is %s under the %s.\nBut %s is %s under MIT or %s.\n' \
+            "$subject" licensed GPL "$subject" dual-licensed GPL-3.0 > "${dir}/docs/specs/oracle.md"
+        check_notice_case "$dir" "a subsequent declaration about ${subject} is rejected" \
+            'copyleft-boilerplate: docs/specs/oracle.md:2:'
+    done
+
+    printf 'The tool used to generate this source file is %s under the %s.\n' licensed GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'an infinitive identifies the generated file as the tool output'
 
     printf 'The spec uses a simulator made\navailable under the %s.\n' GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a wrap inside a compound licence verb preserves the simulator attribution'
