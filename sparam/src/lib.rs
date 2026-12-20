@@ -1,10 +1,7 @@
-//! `sparam` — clean-room mit rust touchstone (.snp) s-parameter toolkit, passivity/causality checker, and passive spice macromodel synthesizer.
-//! Seed crate skeleton; implementation follows the workspace plan.
+//! `sparam` — clean-room MIT Rust Touchstone (`.snp`) S-parameter toolkit, passivity/causality checker, and passive SPICE macromodel synthesizer.
+//!
+//! [`network`] holds the N-port network model and its S, Z and Y conversions.
+//! The Touchstone reader, the RF figure extraction and the macromodel synthesis
+//! follow the workspace plan in the repository README.
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn skeleton_builds() {
-        assert_eq!(2 + 2, 4);
-    }
-}
+pub mod network;

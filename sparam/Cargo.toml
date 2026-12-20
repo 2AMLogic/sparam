@@ -1,6 +1,6 @@
 [package]
 name = "sparam"
-description = "Clean-room MIT Rust Touchstone (.sNp) S-parameter toolkit, passivity/causality checker, and passive SPICE macromodel synthesizer. Placeholder release: no functionality yet."
+description = "Clean-room MIT Rust Touchstone (.sNp) S-parameter toolkit, passivity/causality checker, and passive SPICE macromodel synthesizer."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +10,6 @@ authors.workspace = true
 readme = "README.md"
 keywords = ["s-parameters", "touchstone", "rf", "vector-fitting", "eda"]
 categories = ["science", "command-line-utilities"]
+
+[dependencies]
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
