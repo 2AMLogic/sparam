@@ -790,6 +790,52 @@ fn finite_loads_next_to_an_open_or_short_keep_the_small_wave() {
 }
 
 #[test]
+fn renormalization_preserves_a_reactance_at_distant_references() {
+    let scattering = from_rows(&[[c(0.0, 1.0)]]);
+    let large = 2.0_f64.powi(56);
+    for reference in [large, large.recip()] {
+        let changed = network::renormalize_s(&scattering, &[1.0], &[reference]).unwrap();
+        let expected_im = 2.0 * reference / (1.0 + reference * reference);
+        assert!(
+            (changed[(0, 0)].im / expected_im - 1.0).abs() < TOLERANCE,
+            "reflection at {reference:e} Ω: {}",
+            changed[(0, 0)]
+        );
+        let impedance = network::s_to_z(&changed, &[reference]).unwrap();
+        assert_close(&impedance, &scattering, "recovered 1 Ω reactance");
+    }
+}
+
+#[test]
+fn renormalization_preserves_reciprocal_transmission_at_distant_references() {
+    let scattering = from_rows(&[[real(0.0), real(0.5)], [real(0.5), real(0.0)]]);
+    let large = 2.0_f64.powi(56);
+    for (old, new) in [
+        (50.0_f64, 50.0 * large),
+        (50.0, 50.0 / large),
+        (1.0e-308, 1.0e308),
+        (1.0e308, 1.0e-308),
+    ] {
+        // √r/(1 + r), with r = new/old. The reference ratio can overflow.
+        let smaller = old.min(new);
+        let larger = old.max(new);
+        let expected = (smaller.sqrt() / larger.sqrt()) / (1.0 + smaller / larger);
+        for port in 0..2 {
+            let mut references = [old; 2];
+            references[port] = new;
+            let changed = network::renormalize_s(&scattering, &[old; 2], &references).unwrap();
+            for (row, column) in [(0, 1), (1, 0)] {
+                let actual = changed[(row, column)];
+                assert!(
+                    (actual / expected - real(1.0)).norm() < TOLERANCE,
+                    "S[{row},{column}] changing port {port} from {old:e} to {new:e} Ω: {actual}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn renormalization_depends_on_reference_ratios_across_ports() {
     let references = [1.0e-8, 1.0e8];
     let matched = ComplexMatrix::zeros(2, 2);

@@ -818,12 +818,12 @@ pub fn renormalize_s(
             .fold(diagonal.im.abs(), f64::max);
         // Choose the binary unit from the waves that actually occur. For an
         // ideal open or short one entire term can vanish even at extreme Z0.
-        let exponent = [(peak.max(v.abs()), old_e), (peak.max(i.abs()), new_e)]
-            .into_iter()
-            .filter(|(p, _)| *p != 0.0)
-            .map(|(p, e)| frexp(p).1 + e)
-            .max()
-            .unwrap();
+        let wave_exponent = |magnitude: f64, reference_exponent| {
+            (magnitude != 0.0).then(|| frexp(magnitude).1 + reference_exponent)
+        };
+        let voltage_exponent = wave_exponent(peak.max(v.abs()), old_e);
+        let current_exponent = wave_exponent(peak.max(i.abs()), new_e);
+        let exponent = voltage_exponent.max(current_exponent).unwrap();
         let voltage = |x| scalbn(x, old_e - exponent);
         let current = |x| scalbn(x, new_e - exponent);
         // Keep the rounding residual of the current product as well as the low
@@ -848,19 +848,58 @@ pub fn renormalize_s(
         }
         outgoing[(row, row)].re = reflected;
         incoming[(row, row)].re = incident;
-        // Undo the row's binary unit while applying its physical wave factor.
+
+        // If one reference and its diagonal wave both dominate, the incident
+        // and reflected rows nearly agree up to sign. Solve for the small
+        // correction explicitly: N − D = −2I_wave or N + D = 2V_wave.
+        // When the diagonal waves are comparable, keep their compensated
+        // difference to retain small reflections near a match.
+        let voltage_diagonal = (voltage(v) * old_m).abs();
+        let current_diagonal = current_high.abs();
+        let correction = if old_e > new_e + 1 && voltage_diagonal > 2.0 * current_diagonal {
+            Some((1.0, i, i_low, new_m, new_e, current_exponent))
+        } else if new_e > old_e + 1 && current_diagonal > 2.0 * voltage_diagonal {
+            Some((-1.0, v, v_low, old_m, old_e, voltage_exponent))
+        } else {
+            None
+        };
+        let (offset, outgoing_exponent) =
+            if let Some((sign, high, low, m, e, wave_exp)) = correction {
+                let outgoing_exponent = wave_exp.unwrap_or(exponent);
+                let shift = e - outgoing_exponent;
+                let factor = 2.0 * m;
+                for column in 0..ports {
+                    outgoing[(row, column)] = scale_pow2(scattering[(row, column)], shift) * factor;
+                }
+                outgoing[(row, row)].re =
+                    -sign * scalbn(high, shift).mul_add(factor, scalbn(low, shift) * factor);
+                (sign, outgoing_exponent)
+            } else {
+                (0.0, exponent)
+            };
+
+        // The correction can have a much smaller binary unit than the
+        // incident wave. Restore both units along with the physical factors.
         let (unit, unit_exp) = geometric_mean(old, new);
-        row_scales.push((unit.recip(), exponent - unit_exp));
+        row_scales.push((
+            unit.recip(),
+            exponent - unit_exp,
+            outgoing_exponent - unit_exp,
+            offset,
+        ));
     }
     right_solve(
         outgoing,
         incoming,
         ConversionStep::Renormalization,
         |r, c, value, exp| {
-            scale_pow2(
-                value * (row_scales[r].0 / row_scales[c].0),
-                exp + row_scales[r].1 - row_scales[c].1,
-            )
+            let (outgoing_unit, _, outgoing_exponent, offset) = row_scales[r];
+            let (incoming_unit, incoming_exponent, _, _) = row_scales[c];
+            let correction = scale_pow2(
+                value * (outgoing_unit / incoming_unit),
+                exp + outgoing_exponent - incoming_exponent,
+            );
+            correction + if r == c { offset } else { 0.0 }
         },
     )
 }
