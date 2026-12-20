@@ -550,7 +550,8 @@ EOF
         'licence-field: crate-a/src/lib.rs:1:'
 
     dir="$(new_case compound-field-in-spec)"
-    write_spec "${dir}/docs/specs/measurement.md" "MIT AND ${identifier:-GPL-2.0-or-later}"
+    write_spec "${dir}/docs/specs/measurement.md" 'MIT AND GPL-2.0-or-later'
+    sgit "$dir" add -- docs/specs/measurement.md
     check_notice_case "$dir" 'a compound copyleft licence in spec-route source metadata is accepted'
 
     dir="$(new_case field-then-prose)"
