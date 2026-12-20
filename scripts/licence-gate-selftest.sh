@@ -933,8 +933,10 @@ EOF2
     check_notice_case "$dir" 'a modifier before a negated modal does not declare a distribution licence'
 
     while IFS= read -r clause; do
-        printf 'This source file is part of the test harness and uses Qucs%s\n' "$clause" > "${dir}/docs/specs/oracle.md"
-        check_notice_case "$dir" "a second verb keeps the licence with the tool in 'uses Qucs${clause}'"
+        for verb in uses runs; do
+            printf 'This source file is part of the test harness and %s Qucs%s\n' "$verb" "$clause" > "${dir}/docs/specs/oracle.md"
+            check_notice_case "$dir" "a second verb keeps the licence with the tool in '${verb} Qucs${clause}'"
+        done
     done <<EOF2
 , which is licensed under the GPL.
  (which is licensed under the GPL).
@@ -943,6 +945,12 @@ EOF2
 , and it is licensed under the GPL.
 , a simulator licensed under the GPL.
 EOF2
+
+    printf 'This file is part of Foo, which has not been %s under the GPL.\n' released > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a negated perfect-tense predicate does not declare a licence'
+
+    printf 'This source file is part of the harness but calls Qucs; it was %s under the GPL.\n' released > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a tool introduced by a contrasting action can have a past-tense licence'
 
     printf 'This source file is part of Foo and Qucs is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a coordinated clause with a new subject stays a tool attribution without a comma'
@@ -1053,6 +1061,16 @@ EOF2
     done <<'EOF'
 Foo and may be distributed
 Foo and is therefore licensed
+Foo and was released
+Foo and has been released
+Foo, which has been released
+Foo; it has been released
+Foo; the file has been released
+Foo, which had also been released
+Foo; it may also have been released
+the integration tests, which were released
+Research and Development, which has been released
+a free and open source project, which was released
 Foo, which may be distributed
 Foo: licensed
 Foo: it is licensed

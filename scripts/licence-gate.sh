@@ -288,31 +288,28 @@ scan_declarations() (
                 (?! (?:that|which|who|whom|whose|where|when|is|are|was|were)\b )
                 [^\s,.!?;:]+(?:\.[^\s,.!?;:]+)*
             }ix;
-            # A description ends before a tool modifier, even when its noun
-            # is capitalized ("a GUI for Qucs"). A name can span a preposition
-            # in "Git for Windows" and "the Git for Windows project". A second verb
-            # ("and uses Qucs") introduces an external tool, not the parent.
+            # End a parent description at a tool modifier ("a GUI for Qucs")
+            # or a coordinated action ("the harness and runs Qucs"). Keep
+            # conjunctions within the modifier "free and open source" and
+            # within names such as "Research and Development".
+            my $open_source = qr/open(?:-|$gap)source\b/i;
+            my $free_and_open = qr/free $gap and $gap $open_source/ix;
             my $parent_word = qr{
-                (?! (?:for|around|uses?|using|with|via|against|(?:built|based)$gap on)\b ) $membership_word
+                $free_and_open
+                | (?! (?:and|but|or|nor|for|around|uses?|using|with|via|against|(?:built|based)$gap on)\b ) $membership_word
             }ix;
             my $description = qr/$parent_word(?:$gap$parent_word)*?/;
             my $project_word = qr/(?=[A-Z])$parent_word/;
             my $name_words = qr/$project_word(?:$gap$project_word)*/;
             my $joined_name = qr{
-                (?! (?:an?|the)\b ) $name_words (?:$gap(?:for|around)$gap$name_words)+
+                (?! (?:an?|the)\b ) $name_words (?:$gap(?:for|around|(?-i:and|or))$gap$name_words)+
             }ix;
             my $parent = qr{
                 $description | $joined_name (?:$gap$description)?
                 | the$gap $joined_name $gap (?:project|library|package)\b
             }ix;
-            # Direct and relative descriptions stop at a conjunction or
-            # negation. "Free and open source" is a single modifier here.
-            my $open_source = qr/open(?:-|$gap)source\b/i;
-            my $free_and_open = qr/free $gap and $gap $open_source/ix;
-            my $descriptor = qr{
-                $free_and_open
-                | (?! (?:and|but|or|nor|not|never|no|neither|without)\b ) $parent_word
-            }ix;
+            # A negated description cannot introduce an affirmative licence.
+            my $descriptor = qr/(?! (?:not|never|no|neither|without)\b ) $parent_word/ix;
             my $affirmative_description = qr/$descriptor(?:$gap$descriptor)*?/;
             my $direct_parent = qr{
                 $affirmative_description | $joined_name (?:$gap$affirmative_description)?
@@ -329,9 +326,14 @@ scan_declarations() (
             # phrase even when that phrase includes a tool modifier.
             my $membership = qr/$membership_word(?:$gap$membership_word)*?/;
             my $conjunction = qr/(?:and|but)/i;
-            # Within a membership declaration, an affirmative predicate may
-            # qualify the licence with a modal or an adverb.
-            my $copula = qr/(?:is|(?:may|can|must|shall|should|will|could|would|might)$gap$modifiers be)\b/ix;
+            # The file or parent can declare its licence in the present,
+            # past or perfect tense, with affirmative modifiers between auxiliaries.
+            my $been = qr/$gap${modifiers}been/i;
+            my $copula = qr{
+                (?: is | are | was | were | (?:has|have|had)$been
+                    | (?:may|can|must|shall|should|will|could|would|might)$gap$modifiers (?:be|have$been)
+                )\b
+            }ix;
             my $member_predicate = qr/$gap$copula$gap$modifiers/i;
             my $coordinated = qr/$conjunction(?:$member_predicate|$gap$modifiers)/;
             my $relative = qr{
