@@ -191,9 +191,12 @@ scan_declarations() (
             # A copyright notice can introduce a definite file or source-code
             # subject. A subject such as "the program" may name an external tool.
             my $file_noun = qr/(?:source${gap})?(?:file|code)(?:${gap}itself)?/i;
-            my $licence_adverb = qr/(?:(?:hereby|also)${gap})?/i;
-            my $predicate = qr/${gap}is${gap}$licence_adverb/i;
+            # Positive modifiers may be combined, as in "is itself separately
+            # licensed". Negation and changes of subject end the predicate.
+            my $modifiers = qr/(?:(?:hereby|also|therefore|itself|separately|independently)${gap})*/i;
+            my $predicate = qr/${gap}is${gap}$modifiers/i;
             my $bare_noun = qr/(?:file|program|software|library|package|code|work|document)/i;
+            my $bare_subject = qr/\bthis${gap}$bare_noun${gap}is${gap}/i;
             my $artifact = qr{
                 \bthis${gap}(?:source${gap})?(?:$bare_noun|module|script)\b
             }ix;
@@ -203,16 +206,15 @@ scan_declarations() (
             my $subject = qr{
                 (?: $clause_start (?:use${gap}of${gap})? $artifact
                     | $copyright (?: $artifact | \bthe${gap}$file_noun )
-                    | \bthis${gap}$bare_noun\b
                 ) $predicate
-                | $clause_start (?:the$gap)? contents${gap}of${gap}$artifact ${gap}are${gap}$licence_adverb
+                | $clause_start (?:the$gap)? contents${gap}of${gap}$artifact ${gap}are${gap}$modifiers
             }ix;
-            # A tool can generate or process the file. The artifact is then
+            # A tool can generate or read the file. The artifact is then
             # the object of a relative clause or infinitive, even across lines.
             my $tool_object = qr{
                 \b(?:that|which|who|to) $gap (?: (?:has|had) $gap )? (?:[\w-]+ly $gap)*
                 (?: (?:generat|produc|creat)(?:e[ds]?|ing) | emit(?:s|ted|ting)? | writ(?:es?|ing) | wrote
-                    | process(?:es|ed|ing)? )
+                    | process(?:es|ed|ing)? | read(?:s|ing)? )
                 $gap $artifact
             }ix;
             my $verb_prefix = qr{
@@ -240,7 +242,7 @@ scan_declarations() (
                 (?: $gap (?: for $gap $artifact | (?:used $gap)? $tool_object ) )?
             }ix;
             my $tool_attribution = qr{
-                (?: $clause_start $tool_phrase $gap (?:is|are|was|were) $gap $licence_adverb
+                (?: $clause_start $tool_phrase $gap (?:is|are|was|were) $gap $modifiers
                     | \b(?:uses?|using)$gap $tool_phrase $gap
                 ) $terms
             }ix;
@@ -290,7 +292,7 @@ scan_declarations() (
             # is capitalized ("a GUI for Qucs"). A name can span a preposition
             # in "Git for Windows" and "the Git for Windows project".
             my $parent_word = qr{
-                (?! (?:for|around|using|with|via|(?:built|based)$gap on)\b ) $membership_word
+                (?! (?:for|around|using|with|via|against|(?:built|based)$gap on)\b ) $membership_word
             }ix;
             my $description = qr/$parent_word(?:$gap$parent_word)*?/;
             my $project_word = qr/(?=[A-Z])$parent_word/;
@@ -329,8 +331,8 @@ scan_declarations() (
             # Within a membership declaration, an affirmative predicate may
             # qualify the licence with a modal or an adverb.
             my $copula = qr/(?:is|(?:may|can|must|shall|should|will|could|would|might)$gap be)\b/ix;
-            my $member_predicate = qr/$gap$copula$gap(?:therefore$gap)?$licence_adverb/i;
-            my $coordinated = qr/$conjunction(?:$member_predicate|$gap$licence_adverb)/;
+            my $member_predicate = qr/$gap$copula$gap$modifiers/i;
+            my $coordinated = qr/$conjunction(?:$member_predicate|$gap$modifiers)/;
             my $relative = qr{
                 (?:which|that) (?:
                     $member_predicate (?:
@@ -350,27 +352,28 @@ scan_declarations() (
             }imx;
             my $declaration = qr{
                 (?: $tool_attribution | $tool_object ) (*SKIP)(*FAIL)
-                | $subject (?:
-                    $licence
-                    | part${gap}of${gap}(?:
-                        $parent (?:
-                            ,?$gap $relative $licence
-                            | (?:$gap)? \( (?:$gap)? $relative (?:
-                                $licence | $licence_adjective \h* \)
-                            )
+                | $subject $licence
+                # Preserve the original simple predicate in running prose.
+                # Compound verbs and modifiers require a declaration context.
+                | $bare_subject $basic_terms
+                | (?: $subject | $bare_subject ) part${gap}of${gap}(?:
+                    $parent (?:
+                        ,?$gap $relative $licence
+                        | (?:$gap)? \( (?:$gap)? (?: $relative | it $member_predicate ) (?:
+                            $licence | $licence_adjective \h* \)
                         )
-                        | $direct_parent (?:
-                            $gap | , $gap (?: $appositive ,? $gap )?
-                        ) $terms
-                        | $membership ,? $gap $coordinated $licence
-                        # After a direct parent, a pronoun refers to the
-                        # file or its parent. A tool modifier introduces
-                        # another possible antecedent.
-                        | $parent (?: [:;] | ,? $gap $conjunction ) $gap it $member_predicate $licence
-                        # A colon or semicolon can resume the declaration
-                        # with an implicit or explicit file subject.
-                        | [^.!?;\r\n]+? [:;] $gap (?:(?:the|this)${gap}$file_noun$member_predicate)? $licence
                     )
+                    | $direct_parent (?:
+                        $gap | , $gap (?: $appositive ,? $gap )?
+                    ) $terms
+                    | $membership ,? $gap $coordinated $licence
+                    # After a direct parent, a pronoun refers to the
+                    # file or its parent. A tool modifier introduces
+                    # another possible antecedent.
+                    | $parent (?: [:;] | ,? $gap $conjunction ) $gap it $member_predicate $licence
+                    # A colon or semicolon can resume the declaration
+                    # with an implicit or explicit file subject.
+                    | [^.!?;\r\n]+? [:;] $gap (?:(?:the|this)${gap}$file_noun$member_predicate)? $licence
                 )
                 | (?: $implicit_start (?:$verb_prefix)? | $mark ) $basic_terms $licence_end
                 | (?: $copyright | $paragraph_start ) $adjective

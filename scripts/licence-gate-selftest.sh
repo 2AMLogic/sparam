@@ -763,6 +763,15 @@ EOF
     printf 'The build system that processes\nthis script is\n%s under the %s.\n' licensed GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a second wrap before the licence verb still describes the build system'
 
+    printf 'The tool that reads this file is %s under MIT or %s.\n' dual-licensed GPL-3.0 > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a dual licence can describe the tool that reads the file'
+
+    printf 'The tool that reads\nthis script is %s under the %s.\n' licensed GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'wrapping before the script object preserves the reader attribution'
+
+    printf 'The tool bundled with this file is %s under MIT or %s.\n' dual-licensed GPL-3.0 > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a dual licence requires the file phrase to begin a clause'
+
     printf 'The compiler for this module is %s under the %s. This module is %s under the %s.\n' \
         licensed MIT licensed GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a new sentence can declare the module licence after a compiler attribution' \
@@ -850,6 +859,15 @@ EOF
     printf 'This source file is part of the test harness using Qucs, a simulator %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'an appositive clause about a tool used by the harness is accepted'
 
+    printf 'This source file is part of the integration tests against Qucs, which is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a relative clause can describe the external tool tested against'
+
+    printf 'This source file is part of the integration tests against Qucs, a simulator %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'an appositive can describe the external tool tested against'
+
+    printf 'This source file is part of the integration tests against Qucs (it is %s under the GPL).\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a parenthesised pronoun can refer to the external tool tested against'
+
     for modifier in with via; do
         printf 'This source file is part of the test harness %s Qucs, which is %s under the GPL.\n' "$modifier" licensed > "${dir}/docs/specs/oracle.md"
         check_notice_case "$dir" "a tool attribution introduced by ${modifier} is accepted"
@@ -896,6 +914,9 @@ EOF
 
     printf 'This file is part of Foo and may not be %s under the %s.\n' distributed GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a negated modal does not declare a distribution licence'
+
+    printf 'This file is part of Foo and is not separately %s under the %s.\n' licensed GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a negated separate licence does not declare the file licence'
 
     printf 'This source file is part of Foo and Qucs is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a coordinated clause with a new subject stays a tool attribution without a comma'
@@ -1010,6 +1031,26 @@ Foo, which may be distributed
 Foo: licensed
 Foo: it is licensed
 EOF
+
+    printf '// This file is part of an MIT-licensed project but is separately %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a coordinated predicate can declare a separate file licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo and is itself %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'an intensifier can identify the file in a coordinated licence declaration' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo; the file itself is separately %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'an explicit subject after a semicolon can declare a separate file licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo (it is %s under the %s).\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a parenthesised pronoun can declare a file or direct parent licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of the integration tests against Qucs and is itself separately %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a coordinated declaration can return to the file after mentioning an external tool' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
     printf '// This file is part of Foo, and is made available under the %s.\n' GPL > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a coordinated predicate with made available declares the file licence' \
