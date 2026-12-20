@@ -633,6 +633,79 @@ EOF
     check_notice_case "$dir" 'a declaration that a file is governed by the terms of a copyleft licence is rejected' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
+    dir="$(new_case source-code-declaration)"
+    printf '// Use of this %s is %s the terms of the %s, v. 2.0.\n' 'source code' 'governed by' 'Mozilla Public License' > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a source code header governed by the terms of a copyleft licence is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// Use of this %s is %s the %s licence that can be found in the LICENSE file.\n' 'source code' 'governed by' MPL-2.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a source code header governed by a copyleft licence identifier is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case dual-licence-declaration)"
+    printf '// This file is %s under MIT or %s.\n' dual-licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a dual licence declaration with a hyphen and a copyleft alternative is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is %s under either MIT or %s.\n' 'dual licensed' GPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a dual licence declaration with a copyleft alternative is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is %s under MIT or %s.\n' dual-licensed Apache-2.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a dual licence declaration naming permissive licences only is accepted'
+
+    dir="$(new_case file-subject-after-copyright)"
+    printf '// Copyright 2020 X. The file is %s under the %s.\n' licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a file named as the subject after a copyright notice is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// Copyright 2020 X. The source file is %s under the %s.\n' licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a source file named as the subject after a copyright notice is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case tool-subject)"
+    printf '// Copyright 2020 X. %s is licensed under the %s.\n' Qucs GPL > "${dir}/CONTRIBUTING.md"
+    check_notice_case "$dir" 'an external tool named as the subject after a copyright notice is accepted'
+
+    printf '// Copyright 2020 X. The program is %s under the %s, as an external oracle.\n' licensed GPL > "${dir}/CONTRIBUTING.md"
+    check_notice_case "$dir" 'a program named as the subject after a copyright notice may describe an external tool'
+
+    printf '%s is licensed under the %s.\n' Qucs GPL > "${dir}/CONTRIBUTING.md"
+    check_notice_case "$dir" 'an external tool named as the subject of a licence sentence is accepted'
+
+    dir="$(new_case part-of-declaration)"
+    printf '// This %s is part of Foo, which is %s under the %s, version 3.\n' 'source file' licensed 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a source file declared part of a project licensed under a copyleft licence is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case declaration-after-copyright-comma)"
+    printf '// Copyright 2020 X, %s under the %s, version 3.\n' Licensed 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a licence declaration after a copyright notice and a comma is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// Copyright 2020 X \xe2\x80\x94 %s under the %s, version 3.\n' Licensed 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a licence declaration after a copyright notice and a dash is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case licence-adjective-after-copyright)"
+    printf '// Copyright 2020 X. %s-licensed.\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a copyleft licence used as a postpositive adjective after a copyright notice is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case hereby-declaration)"
+    printf '// Copyright 2020 X. This file is %s %s under the %s.\n' hereby licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a declaration introduced by hereby is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    dir="$(new_case lesser-licence-after-copyright)"
+    printf '// Copyright 2020 X. This file is %s under the %s, version 3.\n' licensed 'GNU Lesser General Public License' > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a file declared under the GNU Lesser General Public License is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// These files are made available under the terms of the Eclipse %s %s.\n' Public 'License 2.0' > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'the Eclipse Public License availability sentence is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
     dir="$(new_case alternative-licences)"
     printf '// This file is part of a library licensed under either MIT or %s.\n' OSL-3.0 > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a copyleft alternative in an explicit source declaration is rejected' \
