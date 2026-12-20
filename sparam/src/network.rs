@@ -81,8 +81,10 @@
 //! extreme normalized entries, and Z/Y inversion with widely separated
 //! components use an exact rational solve to retain terms that could disappear
 //! during scaling or cancellation.
-//! In that solve only a zero pivot counts as singular. A singular inversion is
-//! reported as [`NetworkError::Singular`], a result outside the finite `f64`
+//! Independent ports are renormalized with scalar rational quotients to
+//! preserve the exact open/short endpoints without slowing the coupled solve.
+//! In the rational solve only a zero pivot counts as singular. A singular
+//! inversion is reported as [`NetworkError::Singular`], a result outside the finite `f64`
 //! range as [`NetworkError::NonFiniteResult`]. No conversion panics or returns
 //! non-finite data.
 //!
@@ -588,7 +590,11 @@ fn scattering_to_physical(
 ) -> Result<ComplexMatrix, NetworkError> {
     let ports = validate_matrix(scattering)?;
     validate_references(references, ports)?;
-    if extreme_scattering(scattering) {
+    if tiny_scattering_components(scattering)
+        || scattering
+            .iter()
+            .any(|&s| max_component(s) > MAX_FAST_MAGNITUDE)
+    {
         return scattering_to_physical_exact(scattering, references, step);
     }
     let identity = ComplexMatrix::identity(ports, ports);
@@ -709,6 +715,11 @@ fn physical_to_scattering(
     let mut offsets = vec![0.0; ports];
     for (i, &(_, unit)) in units.iter().enumerate() {
         let entry = incoming[(i, i)].re;
+        let row_peak = incoming
+            .row(i)
+            .iter()
+            .map(|&v| max_component(v))
+            .fold(0.0, f64::max);
         let shift = if impedance {
             incoming[(i, i)].re = entry + unit;
             outgoing[(i, i)].re = entry - unit;
@@ -726,6 +737,12 @@ fn physical_to_scattering(
             outgoing.row_mut(i).fill(ZERO);
             outgoing[(i, i)].re = -2.0 * shift;
             offsets[i] = 1.0;
+        } else if row_peak <= 0.5 * shift {
+            // Near a short (Z) or open (Y), preserve the small physical
+            // load by solving N = 2M − D as 2M first, then subtracting I.
+            outgoing[(i, i)].re = entry;
+            outgoing.row_mut(i).scale_mut(2.0);
+            offsets[i] = -1.0;
         }
     }
     let sign = if impedance { 1.0 } else { -1.0 };
@@ -794,14 +811,13 @@ fn exact_geometric_mean(a: f64, b: f64) -> BigRational {
 // Limit the amplification of cancellation in the floating-point quotient.
 const MAX_FAST_MAGNITUDE: f64 = 32.0;
 
-fn extreme_scattering(matrix: &ComplexMatrix) -> bool {
+fn tiny_scattering_components(matrix: &ComplexMatrix) -> bool {
     // Compare small components to the implicit unit incident wave too.
     let min_component = scalbn(1.0, -500);
-    matrix.iter().any(|&s| {
-        max_component(s) > MAX_FAST_MAGNITUDE
-            || [s.re, s.im]
-                .iter()
-                .any(|&part| part != 0.0 && part.abs() < min_component)
+    matrix.iter().any(|s| {
+        [s.re, s.im]
+            .iter()
+            .any(|&part| part != 0.0 && part.abs() < min_component)
     })
 }
 
@@ -1042,6 +1058,47 @@ pub fn renormalize_s(
     if references == new_references {
         return Ok(scattering.clone());
     }
+    // An independent port has a scalar wave quotient. Evaluate it exactly
+    // to preserve opens, shorts and near matches without making the coupled
+    // ports pay for rational elimination.
+    let (coupled, independent): (Vec<_>, Vec<_>) = (0..ports).partition(|&i| {
+        (0..ports).any(|j| j != i && (scattering[(i, j)] != ZERO || scattering[(j, i)] != ZERO))
+    });
+    if independent.is_empty() {
+        return renormalize_block(scattering, references, new_references);
+    }
+
+    let mut result = scattering.clone();
+    for port in independent {
+        if references[port] != new_references[port] {
+            let scalar = ComplexMatrix::from_element(1, 1, scattering[(port, port)]);
+            result[(port, port)] =
+                renormalize_exact(&scalar, &[references[port]], &[new_references[port]])?[(0, 0)];
+        }
+    }
+    if !coupled.is_empty() {
+        let n = coupled.len();
+        let block = ComplexMatrix::from_fn(n, n, |i, j| scattering[(coupled[i], coupled[j])]);
+        let old: Vec<_> = coupled.iter().map(|&i| references[i]).collect();
+        let new: Vec<_> = coupled.iter().map(|&i| new_references[i]).collect();
+        let changed = renormalize_block(&block, &old, &new)?;
+        for (i, &row) in coupled.iter().enumerate() {
+            for (j, &col) in coupled.iter().enumerate() {
+                result[(row, col)] = changed[(i, j)];
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn renormalize_block(
+    scattering: &ComplexMatrix,
+    references: &[f64],
+    new_references: &[f64],
+) -> Result<ComplexMatrix, NetworkError> {
+    if references == new_references {
+        return Ok(scattering.clone());
+    }
     if let Some(changed) = renormalize_f64(scattering, references, new_references) {
         return Ok(changed);
     }
@@ -1054,7 +1111,10 @@ fn renormalize_f64(
     references: &[f64],
     new_references: &[f64],
 ) -> Option<ComplexMatrix> {
-    if extreme_scattering(scattering) {
+    // Retain components that might disappear during equilibration. Large
+    // gain alone does not require exact arithmetic: the condition of the
+    // incident wave matrix below determines the amplification of roundoff.
+    if tiny_scattering_components(scattering) || wide_component_range(scattering) {
         return None;
     }
     let ports = scattering.nrows();
@@ -1119,7 +1179,7 @@ fn renormalize_f64(
             result[(row, col)] = value;
         }
     }
-    Some(result)
+    result.iter().all(|v| v.is_finite()).then_some(result)
 }
 
 impl Network {
@@ -1258,12 +1318,16 @@ impl YParameters {
 mod tests {
     use super::*;
 
-    #[test]
-    fn dense_reference_change_stays_on_the_floating_point_solve() {
-        let s = ComplexMatrix::from_fn(16, 16, |row, col| {
+    fn dense_sample() -> ComplexMatrix {
+        ComplexMatrix::from_fn(16, 16, |row, col| {
             let k = (1 + row + 16 * col) as f64;
             Complex::new((1.7 * k).sin(), (2.3 * k).cos()) * 0.01
-        });
+        })
+    }
+
+    #[test]
+    fn dense_reference_change_stays_on_the_floating_point_solve() {
+        let s = dense_sample();
         let intermediate = renormalize_s(&s, &[50.0; 16], &[10.0; 16]).unwrap();
         for reference in [1.5625, 1.5] {
             let direct = renormalize_f64(&s, &[50.0; 16], &[reference; 16])
@@ -1272,6 +1336,53 @@ mod tests {
             for (a, b) in direct.iter().zip(via.iter()) {
                 assert!((a - b).norm() <= 1e-12);
             }
+        }
+    }
+
+    #[test]
+    fn well_conditioned_dense_gain_uses_the_floating_point_solve() {
+        let mut s = dense_sample();
+        let gamma = -1.0 / 101.0;
+        let identity = ComplexMatrix::identity(16, 16);
+        for gain in [32.0, 32.1] {
+            s[(1, 0)] = Complex::new(gain, 0.0);
+            let expected =
+                (&s + identity.scale(gamma)) * (&identity + s.scale(gamma)).try_inverse().unwrap();
+            let fast = renormalize_f64(&s, &[50.0; 16], &[51.0; 16])
+                .expect("well-conditioned gain should use the floating-point solve");
+            let start = std::time::Instant::now();
+            let actual = renormalize_s(&s, &[50.0; 16], &[51.0; 16]).unwrap();
+            eprintln!("gain {gain}: {:?}", start.elapsed());
+            assert_eq!(actual, fast);
+            for (a, b) in actual.iter().zip(expected.iter()) {
+                assert!((a - b).norm() <= 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn independent_near_match_keeps_the_coupled_ports_on_the_fast_solve() {
+        let mut s = dense_sample();
+        s.row_mut(0).fill(ZERO);
+        s.column_mut(0).fill(ZERO);
+        let coupled = s.view((1, 1), (15, 15)).into_owned();
+        let fast = renormalize_f64(&coupled, &[50.0; 15], &[75.0; 15])
+            .expect("the coupled block should use the floating-point solve");
+        for reflection in [0.21_f64, 0.2] {
+            s[(0, 0)] = Complex::new(reflection, 0.0);
+            let start = std::time::Instant::now();
+            let actual = renormalize_s(&s, &[50.0; 16], &[75.0; 16]).unwrap();
+            eprintln!("independent reflection {reflection}: {:?}", start.elapsed());
+            // S' = (5S − 1)/(5 − S). FMA retains the residual of an almost
+            // matched load, including the stored float's rounding error.
+            let expected = reflection.mul_add(5.0, -1.0) / (5.0 - reflection);
+            assert!((actual[(0, 0)].re / expected - 1.0).abs() <= 1e-12);
+            assert_eq!(actual[(0, 0)].im, 0.0);
+            for i in 1..16 {
+                assert_eq!(actual[(0, i)], ZERO);
+                assert_eq!(actual[(i, 0)], ZERO);
+            }
+            assert_eq!(actual.view((1, 1), (15, 15)), fast);
         }
     }
 }

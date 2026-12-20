@@ -421,22 +421,77 @@ fn renormalization_reports_a_singular_new_reference() {
 
 #[test]
 fn renormalization_keeps_opens_and_shorts() {
-    // With S = I (or −I) the impedance matrix does not exist, yet b = ±a in any reference.
+    // With S = I (or −I) the terminal voltage or current is zero in any reference.
     let open = make_network(&REFERENCES, vec![ComplexMatrix::identity(2, 2); 2]);
     let renormalized = open.renormalize(&[75.0, 50.0]).unwrap();
-    assert_close(
-        &renormalized.matrices()[0],
-        &ComplexMatrix::identity(2, 2),
-        "an open stays an open",
-    );
+    assert_eq!(renormalized.matrices()[0], ComplexMatrix::identity(2, 2));
+    assert!(matches!(
+        renormalized.to_impedance(),
+        Err(NetworkError::Singular {
+            step: ConversionStep::ScatteringToImpedance,
+            sample: Some(0)
+        })
+    ));
 
     let short = make_network(&REFERENCES, diagonal([real(-1.0), real(-1.0)]));
     let renormalized = short.renormalize(&[75.0, 50.0]).unwrap();
-    assert_close(
-        &renormalized.matrices()[0],
-        &minus_identity(),
-        "a short stays a short",
-    );
+    assert_eq!(renormalized.matrices()[0], minus_identity());
+    assert!(matches!(
+        renormalized.to_admittance(),
+        Err(NetworkError::Singular {
+            step: ConversionStep::ScatteringToAdmittance,
+            sample: Some(0)
+        })
+    ));
+}
+
+#[test]
+fn renormalization_keeps_adjacent_finite_loads_distinct_from_opens_and_shorts() {
+    let near_open = 1.0 - 2.0_f64.powi(-53);
+    for sign in [1.0, -1.0] {
+        let endpoint = from_rows(&[[real(sign)]]);
+        let adjacent = from_rows(&[[real(sign * near_open)]]);
+        assert_eq!(
+            network::renormalize_s(&endpoint, &[50.0], &[75.0]).unwrap(),
+            endpoint
+        );
+        let changed = network::renormalize_s(&adjacent, &[50.0], &[75.0]).unwrap();
+        // The scalar wave quotient rounds to the same adjacent float in both cases.
+        assert_eq!(changed, adjacent);
+        let physical = if sign > 0.0 {
+            network::s_to_z(&changed, &[75.0])
+        } else {
+            network::s_to_y(&changed, &[75.0])
+        }
+        .unwrap();
+        assert!(physical[(0, 0)].re > 0.0 && physical[(0, 0)].re.is_finite());
+    }
+}
+
+#[test]
+fn tiny_physical_loads_remain_distinct_from_ideal_opens_and_shorts() {
+    let tiny = 2.0_f64.powi(-54);
+    let near_open = 1.0 - 2.0_f64.powi(-53);
+    for load in [
+        from_rows(&[[real(tiny)]]),
+        from_rows(&[[real(tiny), real(tiny)], [real(0.0), real(tiny)]]),
+    ] {
+        let references = vec![1.0; load.nrows()];
+        let z_scattering = network::z_to_s(&load, &references).unwrap();
+        let y_scattering = network::y_to_s(&load, &references).unwrap();
+        for port in 0..load.nrows() {
+            assert_eq!(z_scattering[(port, port)], real(-near_open));
+            assert_eq!(y_scattering[(port, port)], real(near_open));
+        }
+        for back in [
+            network::s_to_z(&z_scattering, &references).unwrap(),
+            network::s_to_y(&y_scattering, &references).unwrap(),
+        ] {
+            for (actual, expected) in back.iter().zip(load.iter()) {
+                assert!(((actual - expected) / tiny).norm() < TOLERANCE);
+            }
+        }
+    }
 }
 
 #[test]
