@@ -732,6 +732,21 @@ EOF
     printf 'This source file is part of the test harness using Qucs, and Qucs is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a coordinated clause with an external tool subject is accepted'
 
+    printf 'This source file is part of the test harness for an external simulator that runs on Linux and is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'coordinated predicates in a relative clause describe the external simulator'
+
+    printf 'This source file is part of the test harness for a simulator which runs on Linux\nand is %s-licensed.\n' GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a wrapped coordinated licence adjective in a relative clause describes the external simulator'
+
+    printf 'This source file is part of Foo, which is a test harness for tools %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a descriptive parent clause can introduce tools with their own licence'
+
+    printf 'This source file is part of the test harness for Qucs; it is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a pronoun after a tool modifier can refer to the external tool'
+
+    printf 'This source file is part of Foo and Qucs is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a coordinated clause with a new subject stays a tool attribution without a comma'
+
     printf '%s-licensed\ntools generate the reference data.\n' GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a licence adjective at the start of a paragraph can modify a noun on the next line'
 
@@ -749,6 +764,26 @@ EOF
 
     printf '// This file is part of GNU Emacs, which is %s under the %s.\n' licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a relative clause declaring a multi-word parent project licence is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo, which is free software %s under the %s.\n' licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a descriptive relative clause still declares the parent licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo which is a library\n// %s under the %s.\n' distributed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a restrictive relative clause still declares the parent licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo, which is free software, and is %s-licensed.\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a coordinated licence adjective still declares the parent licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo, which is free software, %s under the %s.\n' licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a licence clause following a parent description and comma is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo that runs on Linux and is %s under the %s.\n' licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'coordinated predicates in a relative clause can declare a direct parent licence' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
     printf '// This file is part of GNU\n// Emacs, which is %s-licensed.\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
@@ -777,6 +812,14 @@ EOF
 
     printf '// This file is part of Foo; the file itself is %s under the %s.\n' licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'an explicit file subject after a semicolon declares the file licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo; it is %s under the %s.\n' licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a pronoun after a semicolon resumes the file declaration' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo; it is %s-licensed.\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a pronoun can introduce a licence adjective after a semicolon' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
     printf '// This file is part of the test harness for Qucs; the source code is %s-licensed.\n' GPLv3 > "${dir}/crate-a/src/lib.rs"

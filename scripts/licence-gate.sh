@@ -242,14 +242,20 @@ scan_declarations() (
                 (?:\h*\([^()\r\n]+\))?
                 $notice_end
             }imx;
-            # Read the parent as a noun phrase. Modifiers introducing a tool
-            # or a subordinate clause can refer to a different project.
-            my $membership_word = qr/[^\s,.!?;:]+(?:\.[^\s,.!?;:]+)*/;
-            my $parent_word = qr/(?! (?:for|that|which|using|with|via)\b) $membership_word/ix;
+            # A membership noun phrase ends at a relative clause or a new
+            # finite copula. Coordination inside a relative clause can
+            # describe its own subject, such as a simulator used by a harness.
+            my $membership_word = qr{
+                (?! (?:that|which|who|whom|whose|where|when|is|are|was|were)\b )
+                [^\s,.!?;:]+(?:\.[^\s,.!?;:]+)*
+            }ix;
+            # A parent project may also have a descriptive noun phrase.
+            # Modifiers introducing a tool can refer to a different project.
+            my $parent_word = qr/(?! (?:for|using|with|via)\b) $membership_word/ix;
             my $parent = qr/$parent_word(?:$gap$parent_word)*?/;
             my $licence = qr/(?:$terms|$adjective)/;
-            # A coordinated predicate resumes the file subject even if the
-            # membership clause includes a modifier naming another project.
+            # A coordinated file predicate can follow a membership noun
+            # phrase even when that phrase includes a tool modifier.
             my $membership = qr/$membership_word(?:$gap$membership_word)*?/;
             my $coordinated = qr/(?:and|but)${gap}(?:is${gap}(?:hereby${gap})?)?/i;
             my $declaration = qr{
@@ -257,12 +263,19 @@ scan_declarations() (
                     $licence
                     | part${gap}of${gap}(?:
                         $parent (?:
-                            ,${gap}which $predicate $licence
+                            ,?${gap}(?:which|that) (?:
+                                $predicate (?:$parent ,? $gap (?:$coordinated)?)? $licence
+                                | $gap $membership ,? $gap $coordinated $licence
+                            )
                             | (?: $gap | ,${gap}(?:(?:an?|the)${gap}$parent$gap)? ) $terms
                         )
                         | $membership ,? $gap $coordinated $licence
+                        # After a direct parent, a pronoun refers to the
+                        # file or its parent. A tool modifier introduces
+                        # another possible antecedent.
+                        | $parent ; $gap it $predicate $licence
                         # A semicolon can resume the file declaration with
-                        # either an implicit or an explicit file subject.
+                        # an implicit or an explicit file subject.
                         | [^.!?;\r\n]++; ${gap} (?:(?:the|this)${gap}$file_noun$predicate)? $licence
                     )
                 )
