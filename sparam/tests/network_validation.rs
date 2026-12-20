@@ -769,6 +769,36 @@ fn physical_reference_shifts_preserve_singular_loads() {
 }
 
 #[test]
+fn coupled_singular_loads_with_unequal_references_have_no_scattering_matrix() {
+    // Z + diag(Z0) = [[5, 9], [15, 27]]. For the admittance case,
+    // I + Y·diag(Z0) = [[−2, 1], [−6, 3]]. Both have rank one.
+    // Scaling the couplings inversely leaves each determinant unchanged.
+    for scale in [1.0, 2.0_f64.powi(256), 2.0_f64.powi(-256)] {
+        let z = from_rows(&[
+            [real(-45.0), real(9.0 * scale)],
+            [real(15.0 / scale), real(-48.0)],
+        ]);
+        let y = from_rows(&[[real(-1.0), real(scale)], [real(-2.0 / scale), real(2.0)]])
+            .scale(1.0 / 16.0);
+        for (result, step) in [
+            (
+                network::z_to_s(&z, &[50.0, 75.0]),
+                ConversionStep::ImpedanceToScattering,
+            ),
+            (
+                network::y_to_s(&y, &[48.0, 16.0]),
+                ConversionStep::AdmittanceToScattering,
+            ),
+        ] {
+            assert_eq!(
+                result.unwrap_err(),
+                NetworkError::Singular { step, sample: None }
+            );
+        }
+    }
+}
+
+#[test]
 fn finite_loads_next_to_an_open_or_short_keep_the_small_wave() {
     let near_open = 1.0 - 2.0_f64.powi(-53);
     let large = 2.0_f64.powi(54);
