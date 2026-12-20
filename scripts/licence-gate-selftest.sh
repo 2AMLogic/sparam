@@ -530,7 +530,19 @@ EOF
         printf '// The contents of this file are\n// %s the %s.\n' "$clause" GPL > "${dir}/crate-a/src/lib.rs"
         check_notice_case "$dir" "the wrapped '${clause}' declaration applies to the file contents" \
             'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+        printf '// Portions of this file are\n// %s the %s.\n' "$clause" GPL > "${dir}/crate-a/src/lib.rs"
+        check_notice_case "$dir" "the wrapped '${clause}' notice applies to portions of the file" \
+            'copyleft-boilerplate: crate-a/src/lib.rs:2:'
     done
+
+    printf '// All files in this directory are\n// %s under the %s.\n' distributed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a wrapped directory-wide licence is reported on the licence line' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:2:'
+
+    printf '// Generator\n// Licensed under the %s.\n' GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a tool heading can precede a standalone file licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:2:'
 
     printf '// This module is\n// %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a wrapped declaration about this module is rejected' \
@@ -726,6 +738,26 @@ dual-licensed|MIT or GPL-3.0
 tri-licensed|MIT or GPL-3.0
 made available|the GPL
 EOF
+
+    for subject in 'this module' 'this script' 'this source file' 'this source code'; do
+        printf 'The compiler for %s is %s under the %s.\n' "$subject" licensed GPL > "${dir}/docs/specs/oracle.md"
+        check_notice_case "$dir" "the compiler for ${subject} can declare its licence"
+
+        printf '%s is %s under the %s.\n' "${subject^}" licensed GPL > "${dir}/docs/specs/oracle.md"
+        check_notice_case "$dir" "a direct declaration about ${subject} is rejected" \
+            'copyleft-boilerplate: docs/specs/oracle.md:1:'
+    done
+
+    printf 'The compiler for\nthis module is\n%s under the %s.\n' licensed GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'wrapping the compiler attribution preserves its subject'
+
+    printf 'The build system that processes this script is %s under the %s.\n' licensed GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a script used as a verb object does not declare its licence'
+
+    printf 'The compiler for this module is %s under the %s. This module is %s under the %s.\n' \
+        licensed MIT licensed GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a new sentence can declare the module licence after a compiler attribution' \
+        'copyleft-boilerplate: docs/specs/oracle.md:1:'
 
     for subject in 'this source file' 'this source code'; do
         printf 'The simulator that generated %s is %s under the %s.\n' "$subject" licensed GPL > "${dir}/docs/specs/oracle.md"

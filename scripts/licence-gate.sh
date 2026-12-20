@@ -193,12 +193,19 @@ scan_declarations() (
             my $file_noun = qr/(?:source${gap})?(?:file|code)(?:${gap}itself)?/i;
             my $licence_adverb = qr/(?:(?:hereby|also)${gap})?/i;
             my $predicate = qr/${gap}is${gap}$licence_adverb/i;
+            my $bare_noun = qr/(?:file|program|software|library|package|code|work|document)/i;
             my $artifact = qr{
-                \bthis${gap}(?:source${gap})?(?:file|module|script|program|software|library|package|code|work|document)\b
+                \bthis${gap}(?:source${gap})?(?:$bare_noun|module|script)\b
             }ix;
+            # A new subject can start a line or a clause. In running prose
+            # "this module" may instead be the object of a verb or preposition.
+            my $clause_start = qr{ $mark | (?<=[.,;:!?])\h+ | \b(?:and|but)$gap }imx;
             my $subject = qr{
-                (?: $artifact | $copyright \bthe${gap}$file_noun ) $predicate
-                | \bcontents${gap}of${gap}$artifact ${gap}are${gap}$licence_adverb
+                (?: $clause_start (?:use${gap}of${gap})? $artifact
+                    | $copyright (?: $artifact | \bthe${gap}$file_noun )
+                    | \bthis${gap}$bare_noun\b
+                ) $predicate
+                | $clause_start (?:the$gap)? contents${gap}of${gap}$artifact ${gap}are${gap}$licence_adverb
             }ix;
             # In a generator attribution the file can be the object of a
             # relative clause ("that generated this file") or an infinitive
@@ -224,6 +231,19 @@ scan_declarations() (
                 (?:(?:the|a)${gap})? (?:GNU${gap})? $name
             }ix;
             my $terms = qr/(?:$verb_prefix)?$basic_terms/;
+            # Keep a tool and its licence together across a soft wrap. A
+            # copula alone cannot identify the subject of the following line.
+            my $tool_phrase = qr{
+                (?: (?:an?|the)$gap )? (?:(?:external|reference)$gap)*
+                (?:compiler|generator|simulator|tool)s?\b
+                (?: \h+ (?-i:[A-Z][\w-]*) )?
+                (?: $gap (?: for $gap $artifact | (?:used $gap)? $generated_object ) )?
+            }ix;
+            my $tool_attribution = qr{
+                (?: $clause_start $tool_phrase $gap (?:is|are|was|were) $gap $licence_adverb
+                    | \b(?:uses?|using)$gap $tool_phrase $gap
+                ) $terms
+            }ix;
             # A comma can introduce the subject of an external-tool sentence.
             # Match only notice clauses that qualify the implicit declaration.
             my $continuation = qr{
@@ -325,7 +345,7 @@ scan_declarations() (
                 | (?<![ei]\.[ge]\.) (?<=[.!?]) (?:\h+ | \h*\r?\n\K$mark)
             }imx;
             my $declaration = qr{
-                $generated_object (*SKIP)(*FAIL)
+                (?: $tool_attribution | $generated_object ) (*SKIP)(*FAIL)
                 | $subject (?:
                     $licence
                     | part${gap}of${gap}(?:
@@ -350,11 +370,6 @@ scan_declarations() (
                 )
                 | (?: $implicit_start (?:$verb_prefix)? | $mark ) $basic_terms $licence_end
                 | (?: $copyright | $paragraph_start ) $adjective
-                # An explicit file declaration matches above from its subject.
-                # Consume other predicates as a unit so a wrap inside one
-                # cannot restart the implicit match at "licensed" or "available".
-                | \b(?: (?:is|are|was|were) $gap $licence_adverb | $verb_prefix )
-                    $basic_terms (*SKIP)(*FAIL)
             }imx;
             while (defined(my $path = <STDIN>)) {
                 chomp $path;
