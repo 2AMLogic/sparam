@@ -222,6 +222,12 @@ scan_declarations() (
             my $verb_prefix = qr{
                 (?:dual|tri)(?:[-\h]+|-?$gap)(?=licen[cs]ed\b) | made$gap(?=available\b)
             }ix;
+            # In "GPL-compatible MIT or LGPL", MIT is the first option.
+            # A version or SPDX suffix may precede "-compatible".
+            my $compatibility_suffix = qr/[\w.+-]*-compatible\b/i;
+            my $option_prefix = qr{
+                (?:(?:the|a)$gap)? (?:(?:GNU$gap)? $name $compatibility_suffix $gap)?
+            }ix;
             my $basic_terms = qr{
                 (?:
                     (?:licen[cs]ed|distributed|released|available)${gap}under
@@ -231,8 +237,8 @@ scan_declarations() (
                 (?:the${gap})? (?:terms${gap}(?:and${gap}conditions${gap})?of${gap})?
                 (?:version${gap}\d+(?:\.\d+)*${gap}of${gap})?
                 (?:(?:either|both)${gap})?
-                (?: [\w+-]+(?:\.[\w+-]+)* (?:${gap}Licen[cs]e)? ${gap}(?:or|and)${gap} )*
-                (?:(?:the|a)${gap})? (?:GNU${gap})? $name
+                (?: $option_prefix [\w+-]+(?:\.[\w+-]+)* (?:${gap}Licen[cs]e)? ${gap}(?:or|and)${gap} )*
+                $option_prefix (?:GNU${gap})? $name (?!$compatibility_suffix)
             }ix;
             my $terms = qr/(?:$verb_prefix)?$basic_terms/;
             # Keep a tool and its licence together across a soft wrap. A
@@ -373,9 +379,10 @@ scan_declarations() (
             }ix;
             # Count nouns normally take an article in an appositive. The
             # mass noun "software" can describe the named parent without one.
+            my $software = qr/(?: (?:free|$free_and_open|$open_source) $gap )? software\b/ix;
             my $appositive = qr{
                 (?=(?:an?|the)$gap) $direct_parent
-                | (?: (?:free|$free_and_open|$open_source) $gap )? software\b
+                | $software
             }ix;
             my $licence = qr/(?:$terms|$adjective)/;
             # A coordinated file predicate can follow a membership noun
@@ -383,7 +390,7 @@ scan_declarations() (
             my $membership = qr/$membership_word(?:$gap$membership_word)*?/;
             my $conjunction = qr/(?:and|but)/i;
             my $member_predicate = qr/$gap$copula$gap$modifiers/i;
-            my $coordinated = qr/$conjunction(?:$member_predicate|$gap$modifiers)/;
+            my $coordinated = qr/$conjunction(?:$member_predicate(?:$software,?$gap)?|$gap$modifiers)/;
             my $relative = qr{
                 (?:which|that) (?:
                     $member_predicate (?:

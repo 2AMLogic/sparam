@@ -684,6 +684,18 @@ EOF
     printf '// This file is %s under MIT or %s.\n' dual-licensed Apache-2.0 > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a dual licence declaration naming permissive licences only is accepted'
 
+    for subject in 'This source file is licensed' 'This file is dual-licensed' 'Copyright 2020 X. The file is licensed'; do
+        printf '// %s under the %s MIT license.\n' "$subject" GPL-compatible > "${dir}/crate-a/src/lib.rs"
+        check_notice_case "$dir" "a compatibility adjective in '${subject}' qualifies the MIT licence"
+    done
+
+    printf '// This file is %s under Apache-2.0 or the %s MIT license.\n' dual-licensed GPL-3.0-compatible > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a versioned compatibility adjective on the second permissive alternative is accepted'
+
+    printf '// This file is %s under the %s MIT license or the %s.\n' dual-licensed GPL-compatible LGPL-3.0 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a compatibility adjective on MIT preserves a later copyleft alternative' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
     dir="$(new_case file-subject-after-copyright)"
     printf '// Copyright 2020 X. The file is %s under the %s.\n' licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a file named as the subject after a copyright notice is rejected' \
@@ -1129,6 +1141,8 @@ EOF
             'copyleft-boilerplate: crate-a/src/lib.rs:1:'
     done <<'EOF'
 Foo and may be distributed
+Foo and is free software distributed
+Foo and is free and open source software released
 Foo and is therefore licensed
 Foo and was released
 Foo and has been released
