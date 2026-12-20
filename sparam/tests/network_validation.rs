@@ -671,3 +671,79 @@ fn errors_are_displayable_standard_errors() {
         "a network needs at least one frequency sample"
     );
 }
+
+#[test]
+fn renormalization_reports_a_cancelling_load_at_a_non_dyadic_ratio() {
+    // S = −2 at 75 Ω is z = 75·(1 − 2)/(1 + 2) = −25 Ω, which has no S at 25 Ω.
+    // The ratio 25/75 is not representable, so the cancellation must not go
+    // through it.
+    let singular = NetworkError::Singular {
+        step: ConversionStep::Renormalization,
+        sample: None,
+    };
+    assert_eq!(
+        network::renormalize_s(&from_rows(&[[real(-2.0)]]), &[75.0], &[25.0]).unwrap_err(),
+        singular
+    );
+    let network = make_network(&[75.0], one_port(real(-2.0)));
+    assert_eq!(
+        network.renormalize(&[25.0]).unwrap_err(),
+        NetworkError::Singular {
+            step: ConversionStep::Renormalization,
+            sample: Some(0)
+        }
+    );
+    let second_sample = make_network(
+        &[75.0],
+        vec![from_rows(&[[real(0.5)]]), from_rows(&[[real(-2.0)]])],
+    );
+    assert_eq!(
+        second_sample.renormalize(&[25.0]).unwrap_err(),
+        NetworkError::Singular {
+            step: ConversionStep::Renormalization,
+            sample: Some(1)
+        }
+    );
+}
+
+#[test]
+fn extreme_references_keep_coupling_and_identity() {
+    let coupled = from_rows(&[[real(1.0), real(1.0)], [real(0.0), real(1.0)]]);
+    for reference in [1.0e200, 1.0e-200] {
+        let references = [reference, reference];
+        let scaled = coupled.map(|value| value * reference);
+        let scattering = network::z_to_s(&scaled, &references).unwrap();
+        // Normalized Ẑ = [[1, 1], [0, 1]] gives S12 = 0.5.
+        assert!(
+            (scattering[(0, 1)] - real(0.5)).norm() <= TOLERANCE,
+            "S12 at {reference:e} Ω: {}",
+            scattering[(0, 1)]
+        );
+        let back = network::s_to_z(&scattering, &references).unwrap();
+        assert!(
+            (back[(0, 1)] / reference - real(1.0)).norm() <= TOLERANCE,
+            "Z12 at {reference:e} Ω: {}",
+            back[(0, 1)]
+        );
+        let identity =
+            network::renormalize_s(&from_rows(&[[real(0.5)]]), &[reference], &[reference]).unwrap();
+        assert_close(
+            &identity,
+            &from_rows(&[[real(0.5)]]),
+            "identical references",
+        );
+    }
+}
+
+#[test]
+fn representable_complex_reciprocals_survive_extreme_magnitudes() {
+    let impedance = from_rows(&[[c(1.0e308, 1.0e308)]]);
+    let admittance = network::z_to_y(&impedance).unwrap();
+    let expected = c(5.0e-309, -5.0e-309);
+    let relative = (admittance[(0, 0)] - expected).norm() / expected.norm();
+    assert!(relative <= 1e-3, "Y = {}", admittance[(0, 0)]);
+    let swapped = network::z_to_y(&from_rows(&[[c(1.0e308, -1.0e308)]])).unwrap();
+    assert!(swapped[(0, 0)].im > 0.0 && swapped[(0, 0)].re > 0.0);
+    let tall = network::z_to_y(&from_rows(&[[c(1.0e307, 1.0e308)]])).unwrap();
+    assert!(tall[(0, 0)].re > 0.0 && tall[(0, 0)].im < 0.0);
+}

@@ -491,13 +491,17 @@ fn first_non_finite(matrix: &ComplexMatrix) -> Option<(usize, usize)> {
 }
 
 /// √(Z0_i·Z0_j), the geometric mean scaling the `(i, j)` entry between
-/// physical and normalized matrices. The diagonal uses Z0_i itself so that a
-/// normalized diagonal entry is exact.
+/// physical and normalized matrices. Equal references return that reference
+/// exactly, so a normalized diagonal entry is exact. Otherwise the two square
+/// roots are multiplied instead of forming the product, which would overflow or
+/// underflow for references near the ends of the `f64` range even when the
+/// geometric mean is representable.
 fn reference_product(references: &[f64], row: usize, column: usize) -> f64 {
-    if row == column {
-        references[row]
+    let (first, second) = (references[row], references[column]);
+    if first == second {
+        first
     } else {
-        (references[row] * references[column]).sqrt()
+        first.sqrt() * second.sqrt()
     }
 }
 
@@ -514,21 +518,24 @@ fn checked(
 }
 
 /// Smith's complex division: scaling by the larger component keeps `|b|²`
-/// from overflowing or vanishing for extreme denominators.
+/// from overflowing or vanishing for extreme denominators. The divisor
+/// `re·(1 + ratio²)` is applied as a division by `re` followed by a division by
+/// `1 + ratio²` (at most 2), so it never overflows when the quotient is
+/// representable.
 fn divide(numerator: Complex<f64>, denominator: Complex<f64>) -> Complex<f64> {
     if denominator.re.abs() >= denominator.im.abs() {
         let ratio = denominator.im / denominator.re;
-        let scale = denominator.re + ratio * denominator.im;
+        let correction = 1.0 + ratio * ratio;
         Complex::new(
-            (numerator.re + numerator.im * ratio) / scale,
-            (numerator.im - numerator.re * ratio) / scale,
+            (numerator.re / denominator.re + (numerator.im / denominator.re) * ratio) / correction,
+            (numerator.im / denominator.re - (numerator.re / denominator.re) * ratio) / correction,
         )
     } else {
         let ratio = denominator.re / denominator.im;
-        let scale = denominator.im + ratio * denominator.re;
+        let correction = 1.0 + ratio * ratio;
         Complex::new(
-            (numerator.re * ratio + numerator.im) / scale,
-            (numerator.im * ratio - numerator.re) / scale,
+            ((numerator.re / denominator.im) * ratio + numerator.im / denominator.im) / correction,
+            ((numerator.im / denominator.im) * ratio - numerator.re / denominator.im) / correction,
         )
     }
 }
@@ -715,6 +722,13 @@ pub fn y_to_z(admittance: &ComplexMatrix) -> Result<ComplexMatrix, NetworkError>
 /// `r = Z0′/Z0`, `A = diag((1 + r)/2)`, `B = diag((1 − r)/2)` and
 /// `G = diag(1/√r)`. Fails with [`NetworkError::Singular`] when `B·S + A` is
 /// singular.
+///
+/// The evaluation never forms `r`. Multiplying row `i` of `B·S + A` and of
+/// `A·S + B` by `2·Z0_i` gives `P = diag(Z0 + Z0′)·S + diag(Z0 − Z0′)` and
+/// `M = diag(Z0 − Z0′)·S + diag(Z0 + Z0′)`, whose entries are exact when the
+/// references are, so a load that cancels exactly (such as −25 Ω renormalized
+/// to 25 Ω) leaves an exactly zero pivot instead of a rounding residual. The
+/// row scalings cancel to `S′ = H⁻¹·P·M⁻¹·H` with `H = diag(√Z0·√Z0′)`.
 pub fn renormalize_s(
     scattering: &ComplexMatrix,
     references: &[f64],
@@ -723,35 +737,42 @@ pub fn renormalize_s(
     let ports = validate_matrix(scattering)?;
     validate_references(references, ports)?;
     validate_references(new_references, ports)?;
-    let ratios: Vec<f64> = references
+    let step = ConversionStep::Renormalization;
+    let sums: Vec<f64> = references
         .iter()
         .zip(new_references)
-        .map(|(reference, new)| new / reference)
+        .map(|(a, b)| a + b)
         .collect();
-    let step = ConversionStep::Renormalization;
+    let differences: Vec<f64> = references
+        .iter()
+        .zip(new_references)
+        .map(|(a, b)| a - b)
+        .collect();
     let numerator = ComplexMatrix::from_fn(ports, ports, |row, column| {
-        scattering[(row, column)] * ((1.0 + ratios[row]) / 2.0)
+        scattering[(row, column)] * sums[row]
             + if row == column {
-                Complex::new((1.0 - ratios[row]) / 2.0, 0.0)
+                Complex::new(differences[row], 0.0)
             } else {
                 ZERO
             }
     });
     let denominator = ComplexMatrix::from_fn(ports, ports, |row, column| {
-        scattering[(row, column)] * ((1.0 - ratios[row]) / 2.0)
+        scattering[(row, column)] * differences[row]
             + if row == column {
-                Complex::new((1.0 + ratios[row]) / 2.0, 0.0)
+                Complex::new(sums[row], 0.0)
             } else {
                 ZERO
             }
     });
     let inverse = invert(&denominator, step, None)?;
     let product = &numerator * &inverse;
+    let geometric: Vec<f64> = references
+        .iter()
+        .zip(new_references)
+        .map(|(old, new)| old.sqrt() * new.sqrt())
+        .collect();
     let renormalized = ComplexMatrix::from_fn(ports, ports, |row, column| {
-        product[(row, column)]
-            * ((references[row] * new_references[column])
-                / (new_references[row] * references[column]))
-                .sqrt()
+        product[(row, column)] * (geometric[column] / geometric[row])
     });
     checked(renormalized, step, None)
 }
