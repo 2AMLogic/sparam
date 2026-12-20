@@ -685,8 +685,29 @@ EOF
     printf 'Qucs ships a reference data file (copyright 2020 the Qucs team). The file is licensed under the %s.\n' GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a parenthesised external file copyright attribution before a file subject is accepted'
 
+    printf 'Copyright 2020 X; tests use Qucs, licensed under the %s.\n' GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a tool licence in a separate clause after a copyright notice is accepted'
+
+    printf 'Copyright 2020 X; Qucs ships a reference data file. The file is licensed under the %s.\n' GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a file subject introduced by an external tool after a copyright notice is accepted'
+
     printf 'This file is part of the test harness for %s-licensed tools.\n' GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a licence adjective describing external tools used by the test harness is accepted'
+
+    printf 'This file is part of the test harness for %s-licensed\ntools.\n' GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'wrapping before the external tool noun preserves its attribution'
+
+    printf 'The external reference tool Qucs is\n%s-licensed.\n' GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'wrapping after the external tool subject preserves its attribution'
+
+    printf 'This file is part of the test harness; Qucs is %s-licensed.\n' GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a change of subject ends the declaration about the file'
+
+    printf 'This file is part of the test harness for Qucs, which is %s-licensed.\n' GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a relative clause about an external tool used by the harness is accepted'
+
+    printf '%s-licensed\ntools generate the reference data.\n' GPL > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a licence adjective at the start of a paragraph can modify a noun on the next line'
 
     printf 'This file is part of the test harness for %s-licensed and MIT-licensed tools.\n' GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'coordinated licence adjectives describing external tools are accepted'
@@ -694,6 +715,10 @@ EOF
     dir="$(new_case part-of-declaration)"
     printf '// This %s is part of Foo, which is %s under the %s, version 3.\n' 'source file' licensed 'GNU General Public License' > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a source file declared part of a project licensed under a copyleft licence is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of Foo, which is %s-licensed.\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a licence adjective declaring the named parent project licence is rejected' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
     dir="$(new_case declaration-after-copyright-comma)"
@@ -710,9 +735,21 @@ EOF
     check_notice_case "$dir" 'a copyleft licence used as a postpositive adjective after a copyright notice is rejected' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
+    printf '// Copyright 2019, 2020 X.\n// %s-licensed.\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a standalone licence adjective below a copyright line is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:2:'
+
     printf '// This file is %s-licensed.\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a copyleft licence adjective declaring the file licence is rejected' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is\n// %s-licensed.\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a wrapped licence adjective still declares the file licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '/*\n * %s-licensed\n */\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a standalone licence adjective in a comment header is rejected' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:2:'
 
     dir="$(new_case hereby-declaration)"
     printf '// Copyright 2020 X. This file is %s %s under the %s.\n' hereby licensed GPL-3.0 > "${dir}/crate-a/src/lib.rs"

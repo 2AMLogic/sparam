@@ -180,7 +180,14 @@ scan_declarations() (
             # In-line copyright attributions may describe external tools.
             # The dashes are the UTF-8 em and en dashes. Bounded gaps keep
             # a long line mentioning a copyright year from being rescanned.
-            my $copyright = qr/${mark}\bcopyright\b[^.!?\r\n]{0,12}?\d{4}[^.!?\r\n]{0,80}?(?:[.,;:-]|\xE2\x80[\x93\x94])\h+/im;
+            my $separator = qr/[.,;:]|(?:-|\xE2\x80[\x93\x94])(?=\h)/;
+            # Stop at the first clause boundary, even if a later clause
+            # contains another separator and a licence. Keep hyphenated names.
+            my $copyright_char = qr/(?!$separator)[^.!?\r\n]/;
+            my $copyright = qr{
+                ${mark}\bcopyright\b ${copyright_char}{0,12}? \d{4}(?:,\h*\d{4})* ${copyright_char}{0,80}?
+                (?: $separator\h+ | $separator?\h*\r?\n\K$mark )
+            }imx;
             # The definite article counts only for a file or source code after a
             # copyright notice: elsewhere a subject such as "the program" may
             # name an external tool.
@@ -215,10 +222,16 @@ scan_declarations() (
                     | see
                 )\b
             }ix;
-            my $notice_end = qr{\h*(?:[.!?](?!\w) | ; | ,(?:$gap)?$continuation | (?:\*/|-->)?\h*\r?$)}imx;
-            # A postpositive licence adjective must end a declaration clause.
-            # A licence adjective followed by a noun can describe a tool.
-            my $adjective = qr/$name(?:v\.?\d+(?:\.\d+)*)?(?:[-.]\w+)*[-\h]+licen[cs]ed$notice_end/i;
+            my $clause_end = qr{[.!?](?!\w) | ; | ,(?:$gap)?$continuation}ix;
+            my $notice_end = qr{\h*(?:$clause_end | (?:\*/|-->)?\h*\r?$)}mx;
+            # Without an explicit subject or copyright, an adjective must
+            # start a paragraph. A soft wrap can put its subject on the
+            # preceding line or the noun it modifies on the following line.
+            my $paragraph_start = qr/(?:\A|$mark\r?\n)\K$mark/m;
+            my $adjective = qr{
+                $name(?:v\.?\d+(?:\.\d+)*)?(?:[-.]\w+)*[-\h]+licen[cs]ed
+                \h*(?:$clause_end | (?:\*/|-->)\h*\r?$ | (?=\r?\n$mark\r?$) | (?:\r?\n)?\z)
+            }imx;
             my $licence_end = qr{
                 (?:[-.]\w+)* \+?   # rest of an SPDX identifier
                 (?:\h+licen[cs]e)?
@@ -229,8 +242,12 @@ scan_declarations() (
                 $notice_end
             }imx;
             my $declaration = qr{
-                $subject (?:part${gap}of${gap}[^.!?\r\n]*?\h+)? (?: $terms | $adjective )
-                | (?: $mark | (?<![ei]\.[ge]\.) (?<=[.!?])\h+ | $copyright ) (?: $terms $licence_end | $adjective )
+                $subject (?:
+                    (?:part${gap}of${gap}[^.!?;\r\n]*?\h+)? $terms
+                    | (?:part${gap}of${gap}[\w.+-]+,${gap}which${gap}is${gap})? $adjective
+                )
+                | (?: $mark | (?<![ei]\.[ge]\.) (?<=[.!?])\h+ | $copyright ) $terms $licence_end
+                | (?: $copyright | $paragraph_start ) $adjective
             }imx;
             while (defined(my $path = <STDIN>)) {
                 chomp $path;
