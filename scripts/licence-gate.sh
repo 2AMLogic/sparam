@@ -303,14 +303,39 @@ scan_declarations() (
             my $action_object = qr{
                 (?-i:[A-Z]) | (?:an?|the|this|that|these|those|it|them)\b | $tool_phrase
             }ix;
+            # Recognise tool-use predicates explicitly. A word ending in
+            # "s" or "ed" can be a noun or modifier in a project description
+            # ("desktop and embedded Linux project"). Command objects can
+            # start with either case, including bare names such as gcc.
+            my $tool_action = qr{
+                (?-i: runs | ran | calls | called | invokes | invoked
+                    | executes | executed | launches | launched | uses | used
+                    | starts | started | wraps | wrapped | loads | loaded
+                )
+                | (?-i:depends|depended|relies|relied) $gap on
+                | $modal $gap $modifiers (?:
+                    (?-i:run|call|invoke|execute|launch|use|start|wrap|load)
+                    | (?-i:depend|rely) $gap on
+                )
+            }ix;
+            # A bare lower-case command can precede its licence clause.
+            # Ordinary parent head nouns ("tests and runs module") and
+            # longer noun phrases are still part of the parent description.
+            my $command_object = qr{
+                $action_object | [\w-]+ $gap $tool_phrase
+                | (?! (?:$bare_noun|module|project|suite|system|subsystem|harness|script)\b )
+                    (?-i:[a-z][\w.+/-]*)
+                    (?= \h* [,;:(] | $gap (?:
+                        (?:which|that|who|whom|whose|where|when|licen[cs]ed|distributed
+                            |released|available|subject|governed|made|dual|tri|[\w.-]+-licen[cs]ed)\b
+                    ) )
+            }ix;
             my $coordinated_action = qr{
                 (?:and|but|or|nor) $gap (?:[\w-]+ly $gap)* (?:
-                    (?: (?-i:[a-z][a-z-]*(?:s|ed)) | ran | $modal$gap${modifiers}[\w-]+ )
-                    $gap (?:(?:on|to|from|through|into)$gap)? $action_object
+                    $tool_action $gap $command_object
+                    | $modal $gap $modifiers [\w-]+ $gap
+                        (?:(?:on|to|from|through|into)$gap)? $action_object
                     | (?:not|never) $gap $action_object
-                    # Command verbs also take lower-case tool names.
-                    | (?-i:invokes|executes) $gap
-                    | (?:runs|ran|calls|called) $gap [\w-]+ $gap $tool_phrase
                 )
             }ix;
             my $open_source = qr/open(?:-|$gap)source\b/i;

@@ -947,10 +947,15 @@ EOF2
 EOF2
 
     for action in 'and runs Qucs' 'and can run Qucs' 'and launched Qucs' 'and depends on Qucs' \
-        'or runs an external tool' 'and invokes ngspice' 'but not Qucs'; do
+        'or runs an external tool' 'and invokes ngspice' 'and runs gcc' 'and runs ngspice' \
+        'and called gcc' 'and can run ngspice' 'and depends on gcc' 'and wraps Qucs' \
+        'and loads Qucs' 'but not Qucs'; do
         printf 'This source file is part of the build and test suite %s, which is %s under the GPL.\n' "$action" licensed > "${dir}/docs/specs/oracle.md"
         check_notice_case "$dir" "a compound parent can be followed by a tool attribution after '${action}'"
     done
+
+    printf 'This source file is part of the test harness and runs gcc, which is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a lowercase command name retains its own licence attribution'
 
     printf 'This source file is part of the test harness and runs embedded simulators, which are %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a coordinated action can introduce a described group of tools'
@@ -996,6 +1001,14 @@ the build and test suite, licensed under the GPL.
 the inputs and outputs module, which is licensed under the GPL.
 the build or test suite, a project licensed under the GPL.
 the small but comprehensive test suite, which is licensed under the GPL.
+the desktop and embedded Linux project, which is licensed under the GPL.
+the desktop and embedded Linux project (it is licensed under the GPL).
+the desktop and embedded Linux project, licensed under the GPL.
+the desktop and distributed Linux project, which is licensed under the GPL.
+the drivers and utilities Linux project, which is licensed under the GPL.
+the tests and runs module, which is licensed under the GPL.
+the API and calls subsystem, which is licensed under the GPL.
+the new and used equipment library, which is licensed under the GPL.
 EOF
 
     printf '// This file is part of Foo (which is %s-licensed).\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
