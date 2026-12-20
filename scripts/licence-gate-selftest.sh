@@ -918,6 +918,32 @@ EOF
     printf 'This file is part of Foo and is not separately %s under the %s.\n' licensed GPL > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a negated separate licence does not declare the file licence'
 
+    while IFS= read -r clause; do
+        printf '// This file is part of %s under the %s.\n' "$clause" GPL > "${dir}/crate-a/src/lib.rs"
+        check_notice_case "$dir" "an affirmative modifier before 'be' in '${clause}' still declares a licence" \
+            'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+    done <<EOF2
+Foo and may also be distributed
+Foo, which may also be distributed
+Foo; it may also be distributed
+Foo; the file may also be distributed
+EOF2
+
+    printf '// This file is part of Foo and may also not be %s under the %s.\n' distributed GPL > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'a modifier before a negated modal does not declare a distribution licence'
+
+    while IFS= read -r clause; do
+        printf 'This source file is part of the test harness and uses Qucs%s\n' "$clause" > "${dir}/docs/specs/oracle.md"
+        check_notice_case "$dir" "a second verb keeps the licence with the tool in 'uses Qucs${clause}'"
+    done <<EOF2
+, which is licensed under the GPL.
+ (which is licensed under the GPL).
+ (it is licensed under the GPL).
+; it is licensed under the GPL.
+, and it is licensed under the GPL.
+, a simulator licensed under the GPL.
+EOF2
+
     printf 'This source file is part of Foo and Qucs is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a coordinated clause with a new subject stays a tool attribution without a comma'
 

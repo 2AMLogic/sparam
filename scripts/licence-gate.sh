@@ -290,9 +290,10 @@ scan_declarations() (
             }ix;
             # A description ends before a tool modifier, even when its noun
             # is capitalized ("a GUI for Qucs"). A name can span a preposition
-            # in "Git for Windows" and "the Git for Windows project".
+            # in "Git for Windows" and "the Git for Windows project". A second verb
+            # ("and uses Qucs") introduces an external tool, not the parent.
             my $parent_word = qr{
-                (?! (?:for|around|using|with|via|against|(?:built|based)$gap on)\b ) $membership_word
+                (?! (?:for|around|uses?|using|with|via|against|(?:built|based)$gap on)\b ) $membership_word
             }ix;
             my $description = qr/$parent_word(?:$gap$parent_word)*?/;
             my $project_word = qr/(?=[A-Z])$parent_word/;
@@ -330,7 +331,7 @@ scan_declarations() (
             my $conjunction = qr/(?:and|but)/i;
             # Within a membership declaration, an affirmative predicate may
             # qualify the licence with a modal or an adverb.
-            my $copula = qr/(?:is|(?:may|can|must|shall|should|will|could|would|might)$gap be)\b/ix;
+            my $copula = qr/(?:is|(?:may|can|must|shall|should|will|could|would|might)$gap$modifiers be)\b/ix;
             my $member_predicate = qr/$gap$copula$gap$modifiers/i;
             my $coordinated = qr/$conjunction(?:$member_predicate|$gap$modifiers)/;
             my $relative = qr{
