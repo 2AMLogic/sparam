@@ -256,7 +256,9 @@ scan_declarations() (
             # A description ends before a tool modifier, even when its noun
             # is capitalized ("a GUI for Qucs"). A name can span a preposition
             # in "Git for Windows" and "the Git for Windows project".
-            my $parent_word = qr/(?! (?:for|around|using|with|via)\b) $membership_word/ix;
+            my $parent_word = qr{
+                (?! (?:for|around|using|with|via|(?:built|based)$gap on)\b ) $membership_word
+            }ix;
             my $description = qr/$parent_word(?:$gap$parent_word)*?/;
             my $project_word = qr/(?=[A-Z])$parent_word/;
             my $name_words = qr/$project_word(?:$gap$project_word)*/;
@@ -267,14 +269,15 @@ scan_declarations() (
                 $description | $joined_name (?:$gap$description)?
                 | the$gap $joined_name $gap (?:project|library|package)\b
             }ix;
-            # A direct parent description stops at a conjunction or a
-            # negation, so it cannot reach the licence of a tool or a
-            # negated one. Relative clauses handle those words themselves.
-            my $stop_word = qr/(?:and|but|or|nor|not|never|no|neither|without)\b/i;
-            my $direct_word = qr/(?!$stop_word)$parent_word/;
-            my $direct_description = qr/$direct_word(?:$gap$direct_word)*?/;
+            # Direct and relative descriptions stop at a conjunction or
+            # negation. "Free and open source" is a single modifier here.
+            my $descriptor = qr{
+                free $gap and $gap open (?:-|$gap) source\b
+                | (?! (?:and|but|or|nor|not|never|no|neither|without)\b ) $parent_word
+            }ix;
+            my $affirmative_description = qr/$descriptor(?:$gap$descriptor)*?/;
             my $direct_parent = qr{
-                $direct_description | $joined_name (?:$gap$direct_description)?
+                $affirmative_description | $joined_name (?:$gap$affirmative_description)?
                 | the$gap $joined_name $gap (?:project|library|package)\b
             }ix;
             my $licence = qr/(?:$terms|$adjective)/;
@@ -283,18 +286,10 @@ scan_declarations() (
             my $membership = qr/$membership_word(?:$gap$membership_word)*?/;
             my $conjunction = qr/(?:and|but)/i;
             my $coordinated = qr/$conjunction(?:$predicate|$gap$licence_adverb)/;
-            # After "which is", stop the description at a conjunction or
-            # negation. A conjunction may then introduce a licence predicate
-            # of the parent, or a different verb such as "uses a tool".
-            my $descriptor = qr{
-                free $gap and $gap open (?:-|$gap) source\b
-                | (?! (?:and|but|or|nor|not|never|no|neither|without)\b ) $parent_word
-            }ix;
-            my $relative_description = qr/$descriptor(?:$gap$descriptor)*?/;
             my $relative = qr{
                 (?:which|that) (?:
                     $predicate (?:
-                        $relative_description ,? $gap (?:$coordinated)?
+                        $affirmative_description ,? $gap (?:$coordinated)?
                         # An explicit second copula starts an affirmative
                         # predicate even after a negated first predicate.
                         | $parent ,? $gap $conjunction $predicate
@@ -312,7 +307,9 @@ scan_declarations() (
                                 $licence | $licence_adjective \h* \)
                             )
                         )
-                        | $direct_parent (?: $gap | ,${gap}(?:(?=(?:an?|the)$gap)$parent$gap)? ) $terms
+                        | $direct_parent (?:
+                            $gap | , $gap (?: (?=(?:an?|the)$gap) $direct_parent $gap )?
+                        ) $terms
                         | $membership ,? $gap $coordinated $licence
                         # After a direct parent, a pronoun refers to the
                         # file or its parent. A tool modifier introduces

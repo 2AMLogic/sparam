@@ -730,6 +730,16 @@ EOF
     printf 'This source file is part of Foo, a GUI for Qucs %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'an appositive describing the parent can introduce a separately licensed tool'
 
+    printf 'This source file is part of Foo, an MIT-licensed project built on a simulator %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a simulator used by the parent project can carry its own licence'
+
+    printf 'This source file is part of Foo, a project not %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a negated licence in an appositive is accepted'
+
+    printf 'This source file is part of Foo, a project %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'an affirmative licence in the same appositive is rejected' \
+        'copyleft-boilerplate: docs/specs/oracle.md:1:'
+
     printf 'This source file is part of a wrapper around Qucs, which is %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a relative clause describing the tool wrapped by the parent is accepted'
 
@@ -832,6 +842,10 @@ EOF
 
     printf '// This file is part of Foo, which is free and open source software %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'free and open source describes the parent carrying the licence' \
+        'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    printf '// This file is part of a free and open source project %s under the GPL.\n' licensed > "${dir}/crate-a/src/lib.rs"
+    check_notice_case "$dir" 'free and open source also describes a directly licensed parent' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
 
     printf '// This file is part of Foo, which is not MIT-licensed but is %s under the %s.\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
