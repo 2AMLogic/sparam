@@ -946,6 +946,18 @@ EOF2
 , a simulator licensed under the GPL.
 EOF2
 
+    for action in 'and runs Qucs' 'and can run Qucs' 'and launched Qucs' 'and depends on Qucs' \
+        'or runs an external tool' 'and invokes ngspice' 'but not Qucs'; do
+        printf 'This source file is part of the build and test suite %s, which is %s under the GPL.\n' "$action" licensed > "${dir}/docs/specs/oracle.md"
+        check_notice_case "$dir" "a compound parent can be followed by a tool attribution after '${action}'"
+    done
+
+    printf 'This source file is part of the test harness and runs embedded simulators, which are %s under the GPL.\n' licensed > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a coordinated action can introduce a described group of tools'
+
+    printf 'This source file is part of Foo and Qucs has been %s under the GPL.\n' released > "${dir}/docs/specs/oracle.md"
+    check_notice_case "$dir" 'a new subject can have a separate perfect-tense licence'
+
     printf 'This file is part of Foo, which has not been %s under the GPL.\n' released > "${dir}/docs/specs/oracle.md"
     check_notice_case "$dir" 'a negated perfect-tense predicate does not declare a licence'
 
@@ -969,6 +981,22 @@ EOF2
     printf '// This file is part of Foo (which is %s under the %s).\n' licensed GPL > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a parenthesised relative clause declares the parent licence' \
         'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+
+    while IFS= read -r clause; do
+        printf '// This file is part of %s\n' "$clause" > "${dir}/crate-a/src/lib.rs"
+        check_notice_case "$dir" "a compound parent retains its licence in '${clause}'" \
+            'copyleft-boilerplate: crate-a/src/lib.rs:1:'
+    done <<'EOF'
+the build and test suite, which is licensed under the GPL.
+the build and test suite (which is licensed under the GPL).
+the build and test suite (it is licensed under the GPL).
+the build and test suite; it is licensed under the GPL.
+the build and test suite, and it is licensed under the GPL.
+the build and test suite, licensed under the GPL.
+the inputs and outputs module, which is licensed under the GPL.
+the build or test suite, a project licensed under the GPL.
+the small but comprehensive test suite, which is licensed under the GPL.
+EOF
 
     printf '// This file is part of Foo (which is %s-licensed).\n' GPLv3 > "${dir}/crate-a/src/lib.rs"
     check_notice_case "$dir" 'a licence adjective can end a parenthesised relative clause' \

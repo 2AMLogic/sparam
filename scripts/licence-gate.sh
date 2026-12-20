@@ -288,21 +288,43 @@ scan_declarations() (
                 (?! (?:that|which|who|whom|whose|where|when|is|are|was|were)\b )
                 [^\s,.!?;:]+(?:\.[^\s,.!?;:]+)*
             }ix;
-            # End a parent description at a tool modifier ("a GUI for Qucs")
-            # or a coordinated action ("the harness and runs Qucs"). Keep
-            # conjunctions within the modifier "free and open source" and
-            # within names such as "Research and Development".
+            # The file or parent can declare its licence in the present,
+            # past or perfect tense, with affirmative modifiers between auxiliaries.
+            my $modal = qr/(?:may|can|must|shall|should|will|could|would|might)/i;
+            my $been = qr/$gap${modifiers}been/i;
+            my $copula = qr{
+                (?: is | are | was | were | (?:has|have|had)$been
+                    | $modal$gap$modifiers (?:be|have$been)
+                )\b
+            }ix;
+            # Conjunctions can join noun modifiers ("build and test suite").
+            # A coordinated verb or an exclusion can introduce a different
+            # licence subject ("and runs Qucs", "but not Qucs").
+            my $action_object = qr{
+                (?-i:[A-Z]) | (?:an?|the|this|that|these|those|it|them)\b | $tool_phrase
+            }ix;
+            my $coordinated_action = qr{
+                (?:and|but|or|nor) $gap (?:[\w-]+ly $gap)* (?:
+                    (?: (?-i:[a-z][a-z-]*(?:s|ed)) | ran | $modal$gap${modifiers}[\w-]+ )
+                    $gap (?:(?:on|to|from|through|into)$gap)? $action_object
+                    | (?:not|never) $gap $action_object
+                    # Command verbs also take lower-case tool names.
+                    | (?-i:invokes|executes) $gap
+                    | (?:runs|ran|calls|called) $gap [\w-]+ $gap $tool_phrase
+                )
+            }ix;
             my $open_source = qr/open(?:-|$gap)source\b/i;
             my $free_and_open = qr/free $gap and $gap $open_source/ix;
             my $parent_word = qr{
-                $free_and_open
-                | (?! (?:and|but|or|nor|for|around|uses?|using|with|via|against|(?:built|based)$gap on)\b ) $membership_word
+                (?! (?:for|around|uses?|using|with|via|against|(?:built|based)$gap on)\b
+                    | $coordinated_action | $copula
+                ) $membership_word
             }ix;
             my $description = qr/$parent_word(?:$gap$parent_word)*?/;
             my $project_word = qr/(?=[A-Z])$parent_word/;
             my $name_words = qr/$project_word(?:$gap$project_word)*/;
             my $joined_name = qr{
-                (?! (?:an?|the)\b ) $name_words (?:$gap(?:for|around|(?-i:and|or))$gap$name_words)+
+                (?! (?:an?|the)\b ) $name_words (?:$gap(?:for|around)$gap$name_words)+
             }ix;
             my $parent = qr{
                 $description | $joined_name (?:$gap$description)?
@@ -326,14 +348,6 @@ scan_declarations() (
             # phrase even when that phrase includes a tool modifier.
             my $membership = qr/$membership_word(?:$gap$membership_word)*?/;
             my $conjunction = qr/(?:and|but)/i;
-            # The file or parent can declare its licence in the present,
-            # past or perfect tense, with affirmative modifiers between auxiliaries.
-            my $been = qr/$gap${modifiers}been/i;
-            my $copula = qr{
-                (?: is | are | was | were | (?:has|have|had)$been
-                    | (?:may|can|must|shall|should|will|could|would|might)$gap$modifiers (?:be|have$been)
-                )\b
-            }ix;
             my $member_predicate = qr/$gap$copula$gap$modifiers/i;
             my $coordinated = qr/$conjunction(?:$member_predicate|$gap$modifiers)/;
             my $relative = qr{
