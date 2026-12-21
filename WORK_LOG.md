@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #24**: fix: recognise more copyleft declaration forms in the licence gate
+- **Issue #21** (closed): Licence gate still accepts several copyleft header forms
 - **PR #22**: fix: detect copyleft declarations after a copyright notice
 - **PR #18**: test: stage the in-spec compound licence fixture in the gate selftest
 - **Issue #16** (closed): Licence gate accepts a copyleft declaration preceded by a copyright notice
