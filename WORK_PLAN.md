@@ -7,12 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T00:43:54Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T09:58:35Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#31**: Bump Repo Skills 0.29.27 -> 0.29.29 *(held: `loom:blocked`)*
 
 ## Very Important
 
@@ -24,7 +24,7 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-- **#16**: Licence gate accepts a copyleft declaration preceded by a copyright notice
+_None._
 
 ## Ready
 
@@ -43,28 +43,25 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#5**: Implement N-port network model, S/Y/Z conversions and reference renormalization
-- **#16**: Licence gate accepts a copyleft declaration preceded by a copyright notice
-- **#17**: Licence gate self-test: compound-field-in-spec case asserts nothing
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#18**: test: stage the in-spec compound licence fixture in the gate selftest
+_None._
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **#20**: feat: add N-port network model with S, Z and Y conversions
+- **#31**: Bump Repo Skills 0.29.27 -> 0.29.29 *(held: `loom:blocked`)*
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
 - **#5**: Implement N-port network model, S/Y/Z conversions and reference renormalization *(curated)*
-- **#16**: Licence gate accepts a copyleft declaration preceded by a copyright notice *(curated)*
-- **#17**: Licence gate self-test: compound-field-in-spec case asserts nothing *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -78,15 +75,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
-| Important | 1 |
+| Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 3 |
-| Held, no other bucket | 12 |
-| PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 0 |
-| Curated | 3 |
+| In Progress (`loom:building`) | 1 |
+| Held, no other bucket | 18 |
+| PRs awaiting review | 0 |
+| Approved PRs awaiting merge | 2 |
+| Curated | 1 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
