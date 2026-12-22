@@ -7,24 +7,25 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T09:58:35Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T10:53:35Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#31**: Bump Repo Skills 0.29.27 -> 0.29.29 *(held: `loom:blocked`)*
+_None._
 
 ## Very Important
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-_None._
+- **#6**: Implement Touchstone v1.1 N-port reader and writer including noise data *(held)*
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-_None._
+- **#7**: Add two-port cascade and composition, port reduction and mixed-mode transforms *(held)*
+- **#8**: Extend Touchstone reader and writer to v2.0 with per-port references *(held)*
 
 ## Ready
 
@@ -54,8 +55,7 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#20**: feat: add N-port network model with S, Z and Y conversions
-- **#31**: Bump Repo Skills 0.29.27 -> 0.29.29 *(held: `loom:blocked`)*
+- **#20**: feat: add N-port network model with S, Z and Y conversions — closes #5
 
 ## Proposed
 
@@ -75,14 +75,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 1 |
-| Very important | 0 |
-| Important | 0 |
+| Operator merge-risk holds | 0 |
+| Very important | 1 |
+| Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 1 |
-| Held, no other bucket | 18 |
+| Held, no other bucket | 15 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 2 |
+| Approved PRs awaiting merge | 1 |
 | Curated | 1 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
