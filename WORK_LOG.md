@@ -10,6 +10,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #31**: Bump Repo Skills 0.29.27 -> 0.29.29
+
+### 2026-12-21
+
+- **PR #33**: docs: write the roadmap
+
 ### 2026-12-20
 
 - **PR #24**: fix: recognise more copyleft declaration forms in the licence gate
