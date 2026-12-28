@@ -29,7 +29,7 @@ oracle source code.
 `scikit-rf` 2.3.0 as a separate process and compares the S/Z/Y conversions,
 reference renormalization (1 to 4 ports, real references), four-port network
 connections and the rational admittance fit with it. CI requires it on
-`ubuntu-24.04`. The `ngspice` checks are not written yet. With Python 3.12 or
+`ubuntu-24.04`. With Python 3.12 or
 later, from the repository root:
 
 ```sh
@@ -41,6 +41,27 @@ SPARAM_REQUIRE_SKRF=1 SPARAM_ORACLE_PYTHON="$PWD/target/oracle-venv/bin/python" 
 
 Without `SPARAM_REQUIRE_SKRF=1` these tests pass when `scikit-rf` is not
 available and print `SKIPPED` on stderr.
+
+### The SPICE subcircuit check
+
+`sparam::spice::emit_subcircuit` writes a verified passive admittance model as
+a `.SUBCKT` of `R`, `C` and `G` elements; the module documentation states the
+supported models, the pin order and the realization.
+[`sparam/tests/spice_synthesis.rs`](sparam/tests/spice_synthesis.rs) solves the
+emitted text by nodal analysis, and runs AC and terminated-step decks in
+`ngspice` when it is installed. The terminations, time windows, bounds and
+tolerances are in the header of that file.
+
+```sh
+SPARAM_REQUIRE_NGSPICE=1 cargo test -p sparam --test spice_synthesis
+```
+
+`SPARAM_NGSPICE` names another `ngspice` executable. Without
+`SPARAM_REQUIRE_NGSPICE` the run is skipped with a `SKIPPED` message when
+`ngspice` is missing; CI does not install it. `capsaicin` does not simulate
+decks yet. `SPARAM_CAPSAICIN` is a hook for when it does: it names an
+executable that accepts `-b -r <raw> <deck>` and writes an ASCII raw file, and
+it gets the same decks and checks.
 
 ## Licence
 
