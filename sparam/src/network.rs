@@ -107,7 +107,9 @@
 //! [`Network::inner_connect`] wires two ports of the same network.
 //! [`twoport`] covers ABCD and T parameters and cascade, series and parallel
 //! composition. [`termination`] reduces loaded ports and [`mixed_mode`]
-//! transforms a single-ended 4-port to differential and common modes.
+//! transforms a single-ended 4-port to differential and common modes. Every
+//! composition needs exactly equal frequency axes; [`resample`] brings
+//! networks onto one axis first.
 //!
 //! # References
 //!
@@ -123,6 +125,7 @@
 
 mod connection;
 pub mod mixed_mode;
+pub mod resample;
 pub mod termination;
 pub mod twoport;
 
@@ -179,6 +182,8 @@ pub enum ConversionStep {
     Termination,
     /// Single-ended to mixed-mode transform; inverts nothing.
     MixedMode,
+    /// Frequency resampling; interpolates between samples and inverts nothing.
+    Resampling,
 }
 
 impl ConversionStep {
@@ -202,6 +207,7 @@ impl ConversionStep {
             Self::LoadReflection => "load reflection coefficient",
             Self::Termination => "port termination",
             Self::MixedMode => "mixed-mode transform",
+            Self::Resampling => "frequency resampling",
         }
     }
 
@@ -219,8 +225,11 @@ impl ConversionStep {
             Self::TransferToScattering => "T22",
             Self::Cascade | Self::Connection | Self::Termination => "I − S_tt·Γ",
             Self::LoadReflection => "Z_L + Z0",
-            // These only add, so they never report a singular matrix.
-            Self::SeriesComposition | Self::ParallelComposition | Self::MixedMode => "none",
+            // These only add or blend, so they never report a singular matrix.
+            Self::SeriesComposition
+            | Self::ParallelComposition
+            | Self::MixedMode
+            | Self::Resampling => "none",
         }
     }
 }
@@ -319,6 +328,31 @@ pub enum NetworkError {
         /// 0-based index of the first sample that differs, or that only one
         /// of the two networks has.
         sample: usize,
+    },
+    /// A frequency axis is not strictly increasing.
+    FrequencyOrder {
+        /// 0-based index of the first sample that is not above the one
+        /// before it.
+        sample: usize,
+    },
+    /// A requested frequency lies outside the sampled range.
+    FrequencyRange {
+        /// 0-based index of the offending request.
+        sample: usize,
+        /// The requested frequency in hertz.
+        value: f64,
+        /// Lowest sampled frequency in hertz.
+        lowest: f64,
+        /// Highest sampled frequency in hertz.
+        highest: f64,
+    },
+    /// Two networks have no frequency in common.
+    NoOverlap {
+        /// The lowest and the highest sampled frequency of the first network,
+        /// in hertz.
+        first: (f64, f64),
+        /// Those of the second network.
+        second: (f64, f64),
     },
     /// A load is not finite.
     LoadValue {
@@ -428,6 +462,25 @@ impl fmt::Display for NetworkError {
             Self::FrequencyAxis { sample } => {
                 write!(f, "frequency axes differ at frequency sample {sample}")
             }
+            Self::FrequencyOrder { sample } => write!(
+                f,
+                "frequencies must be strictly increasing: frequency sample {sample} is not above frequency sample {}",
+                sample - 1
+            ),
+            Self::FrequencyRange {
+                sample,
+                value,
+                lowest,
+                highest,
+            } => write!(
+                f,
+                "requested frequency sample {sample} ({value} Hz) is outside the sampled range {lowest} to {highest} Hz; nothing is extrapolated"
+            ),
+            Self::NoOverlap { first, second } => write!(
+                f,
+                "the networks share no frequency: {} to {} Hz and {} to {} Hz",
+                first.0, first.1, second.0, second.1
+            ),
             Self::LoadValue { port } => write!(f, "the load of port {port} is not finite"),
             Self::PairReference { pair, positive, negative } => write!(
                 f,

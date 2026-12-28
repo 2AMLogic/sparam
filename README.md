@@ -28,7 +28,8 @@ oracle source code.
 [`sparam/tests/scikit_rf_oracle.rs`](sparam/tests/scikit_rf_oracle.rs) runs
 `scikit-rf` 2.3.0 as a separate process and compares the S/Z/Y conversions,
 reference renormalization (1 to 4 ports, real references), four-port network
-connections and the rational admittance fit with it. CI requires it on
+connections, linear frequency resampling (3 and 4 ports) and the rational
+admittance fit with it. CI requires it on
 `ubuntu-24.04`. The `ngspice` checks are not written yet. With Python 3.12 or
 later, from the repository root:
 
