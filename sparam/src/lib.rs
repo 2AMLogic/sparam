@@ -3,9 +3,10 @@
 //! [`network`] holds the N-port network model and its S, Z and Y conversions.
 //! [`touchstone`] reads and writes Touchstone 1.x files. [`vecfit`] fits
 //! rational admittance macromodels, which [`passivity`] verifies at every
-//! frequency; [`causality`] reports the Kramers-Kronig residual of sampled
-//! data. RF figure extraction and macromodel synthesis follow the workspace
-//! plan in the repository README.
+//! frequency and, when they violate, repairs by perturbing their residues;
+//! [`causality`] reports the Kramers-Kronig residual of sampled data. RF
+//! figure extraction and macromodel synthesis follow the workspace plan in
+//! the repository README.
 
 pub mod causality;
 pub mod network;

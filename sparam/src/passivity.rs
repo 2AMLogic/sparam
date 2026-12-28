@@ -70,6 +70,16 @@
 //! uniformly spaced frequencies from 0 Hz to ten times the supplied maximum
 //! sample frequency, both included: a spacing of `f_max/200`. It can miss
 //! narrow violations and never by itself gives a positive verdict.
+//!
+//! # Enforcement
+//!
+//! [`enforce_passivity`] repairs a violating model by perturbing its
+//! residues; see [`enforcement`] for the method.
+
+pub mod enforcement;
+pub use enforcement::{
+    enforce_passivity, EnforcementError, EnforcementResult, EnforcementSettings,
+};
 
 use std::fmt;
 
@@ -198,6 +208,11 @@ fn min_eigenvalue(matrix: &RealMatrix) -> f64 {
     matrix.clone().symmetric_eigenvalues().min()
 }
 
+/// Bound on the rounding error of a matrix of Frobenius norm `magnitude`.
+fn rounding_bound(magnitude: f64) -> f64 {
+    64.0 * f64::EPSILON * magnitude
+}
+
 /// The model in the frequency unit `unit` (rad/s), split into real and
 /// imaginary parts where that is needed.
 struct Scaled<'a> {
@@ -240,7 +255,7 @@ impl Scaled<'_> {
                 magnitude += residue.norm() / self.unit / distance;
             }
         }
-        64.0 * f64::EPSILON * magnitude
+        rounding_bound(magnitude)
     }
 
     fn violates(&self, omega: f64, tolerance: f64) -> bool {
