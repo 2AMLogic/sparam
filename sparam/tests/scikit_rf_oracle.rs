@@ -1,0 +1,444 @@
+//! Differential checks of `sparam` against `scikit-rf`, run as a separate
+//! process through `tests/oracle/scikit_rf_oracle.py`.
+//!
+//! * `SPARAM_ORACLE_PYTHON` names the interpreter (default `python3`).
+//! * `SPARAM_REQUIRE_SKRF=1` makes a missing oracle a failure. Without it the
+//!   tests pass and say on stderr that they were skipped.
+//!
+//! An oracle that is installed but fails always fails the test. The pinned
+//! versions are in `tests/oracle/requirements.txt`.
+//!
+//! # Wave convention
+//!
+//! The oracle is called with `s_def="power"` (Kurokawa power waves) and one
+//! real, positive reference per port, matrices indexed (response, excitation),
+//! as documented in `sparam::network`. For real references the other `s_def`
+//! choices of `scikit-rf` give the same numbers, so they cannot tell a wrong
+//! convention apart; the negative case instead transposes the port indexing and
+//! applies one scalar reference to unequal ports.
+
+mod common;
+
+use std::fmt::Write as _;
+use std::io::{ErrorKind, Write as _};
+use std::process::{Command, Stdio};
+
+use common::{c, max_abs_error};
+use sparam::network::{Complex, ComplexMatrix, Network, YParameters, ZParameters};
+use sparam::vecfit::{fit_admittance, FitSettings};
+
+/// Largest entry error of a conversion, relative to the largest entry of the
+/// oracle's matrix.
+const CONVERSION_TOLERANCE: f64 = 1e-11;
+
+/// Largest entry error of a fitted admittance at a sample, relative to the
+/// largest entry of the matrix it is compared with. Applies to each fit against
+/// the known response and to the two fits against each other.
+const FIT_TOLERANCE: f64 = 1e-10;
+
+const ORACLE_DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/oracle");
+
+fn required() -> bool {
+    std::env::var_os("SPARAM_REQUIRE_SKRF").is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+fn python() -> Command {
+    let interpreter = std::env::var_os("SPARAM_ORACLE_PYTHON").unwrap_or("python3".into());
+    let mut command = Command::new(interpreter);
+    command.current_dir(ORACLE_DIRECTORY);
+    command
+}
+
+/// Whether the interpreter exists and can find `skrf`. Anything else that goes
+/// wrong is a failure, not an absence.
+fn installed() -> bool {
+    const PROBE: &str =
+        "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('skrf') else 3)";
+    match python().args(["-c", PROBE]).status() {
+        Ok(status) if status.success() => true,
+        Ok(status) if status.code() == Some(3) => false,
+        Ok(status) => panic!("the oracle interpreter failed while looking for skrf: {status}"),
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => panic!("cannot run the oracle interpreter: {error}"),
+    }
+}
+
+/// `true` if the test `name` has to be skipped.
+fn skipped(name: &str) -> bool {
+    if installed() {
+        return false;
+    }
+    assert!(
+        !required(),
+        "SPARAM_REQUIRE_SKRF is set but scikit-rf is not available"
+    );
+    // Written to the handle directly: libtest captures `eprintln!` of passing
+    // tests, and a skip has to be visible.
+    #[allow(clippy::explicit_write)]
+    writeln!(
+        std::io::stderr(),
+        "SKIPPED {name}: scikit-rf is not available (see README.md, Correctness)"
+    )
+    .unwrap();
+    true
+}
+
+/// Runs the oracle script and returns the numbers it printed.
+fn oracle(mode: &str, request: &str) -> Vec<f64> {
+    let mut child = python()
+        .args(["scikit_rf_oracle.py", mode])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("cannot start the oracle");
+    // A script that dies early closes the pipe; its status and stderr say why.
+    let sent = child.stdin.take().unwrap().write_all(request.as_bytes());
+    let output = child
+        .wait_with_output()
+        .expect("cannot wait for the oracle");
+    assert!(
+        output.status.success(),
+        "the scikit-rf oracle failed: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    sent.expect("cannot send the request to the oracle");
+    String::from_utf8(output.stdout)
+        .expect("oracle output is not UTF-8")
+        .split_whitespace()
+        .map(|token| token.parse().expect("oracle output is not a number"))
+        .collect()
+}
+
+fn push_numbers(request: &mut String, values: &[f64]) {
+    for value in values {
+        // `{:?}` of an f64 is the shortest text that reads back exactly.
+        write!(request, "{value:?} ").unwrap();
+    }
+    request.push('\n');
+}
+
+fn push_matrices(request: &mut String, matrices: &[ComplexMatrix]) {
+    for matrix in matrices {
+        for row in 0..matrix.nrows() {
+            for column in 0..matrix.ncols() {
+                let value = matrix[(row, column)];
+                push_numbers(request, &[value.re, value.im]);
+            }
+        }
+    }
+}
+
+fn read_matrices(
+    numbers: &mut impl Iterator<Item = f64>,
+    samples: usize,
+    ports: usize,
+) -> Vec<ComplexMatrix> {
+    (0..samples)
+        .map(|_| {
+            let values: Vec<_> = (0..ports * ports)
+                .map(|_| {
+                    let re = numbers.next().expect("oracle output is too short");
+                    let im = numbers.next().expect("oracle output is too short");
+                    c(re, im)
+                })
+                .collect();
+            ComplexMatrix::from_row_slice(ports, ports, &values)
+        })
+        .collect()
+}
+
+fn relative_error(actual: &ComplexMatrix, expected: &ComplexMatrix) -> f64 {
+    max_abs_error(actual, expected) / expected.iter().map(|v| v.norm()).fold(0.0, f64::max)
+}
+
+/// One comparison: what `sparam` computed and what the oracle is asked for.
+struct Case {
+    label: String,
+    operation: &'static str,
+    references: Vec<f64>,
+    new_references: Vec<f64>,
+    input: Vec<ComplexMatrix>,
+    ours: Vec<ComplexMatrix>,
+}
+
+/// The oracle's result matrices, one list per case, from a single process.
+fn ask(cases: &[Case]) -> Vec<Vec<ComplexMatrix>> {
+    let mut request = String::new();
+    for case in cases {
+        let ports = case.references.len();
+        writeln!(request, "{} {ports} {}", case.operation, case.input.len()).unwrap();
+        push_numbers(&mut request, &case.references);
+        push_numbers(&mut request, &case.new_references);
+        push_matrices(&mut request, &case.input);
+    }
+    let mut numbers = oracle("convert", &request).into_iter();
+    let results = cases
+        .iter()
+        .map(|case| read_matrices(&mut numbers, case.input.len(), case.references.len()))
+        .collect();
+    assert_eq!(numbers.next(), None, "oracle output is too long");
+    results
+}
+
+/// A fixed pseudo-random sequence in `[-1, 1)` (Knuth's MMIX multiplier).
+struct Sequence(u64);
+
+impl Sequence {
+    fn next(&mut self) -> f64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+    }
+
+    fn matrix(&mut self, ports: usize, scale: f64) -> ComplexMatrix {
+        ComplexMatrix::from_fn(ports, ports, |_, _| c(self.next(), self.next()) * scale)
+    }
+}
+
+const SAMPLES: usize = 3;
+
+/// The five conversions of non-reciprocal networks for one choice of port
+/// count and references.
+fn conversion_cases(
+    random: &mut Sequence,
+    references: &[f64],
+    new_references: &[f64],
+) -> Vec<Case> {
+    let ports = references.len();
+    let frequencies = vec![1.0e9, 2.0e9, 3.0e9];
+    // Every row of |S| sums to less than 0.85, so I ± S are well conditioned.
+    let scattering: Vec<_> = (0..SAMPLES)
+        .map(|_| random.matrix(ports, 0.6 / ports as f64))
+        .collect();
+    // Diagonally dominant with a positive real diagonal, not symmetric.
+    let mut dominant = |diagonal: f64| -> Vec<ComplexMatrix> {
+        (0..SAMPLES)
+            .map(|_| {
+                let mut matrix = random.matrix(ports, 0.4 * diagonal / ports as f64);
+                for port in 0..ports {
+                    matrix[(port, port)] += c(diagonal, 0.0);
+                }
+                matrix
+            })
+            .collect()
+    };
+    let impedance = dominant(60.0);
+    let admittance = dominant(0.02);
+    if ports > 1 {
+        for matrix in scattering.iter().chain(&impedance).chain(&admittance) {
+            assert!(max_abs_error(matrix, &matrix.transpose()) > 0.0);
+        }
+    }
+
+    let network =
+        Network::new(frequencies.clone(), references.to_vec(), scattering.clone()).unwrap();
+    let z = ZParameters::new(frequencies.clone(), impedance.clone()).unwrap();
+    let y = YParameters::new(frequencies, admittance.clone()).unwrap();
+
+    let results = [
+        (
+            "s2z",
+            &scattering,
+            network.to_impedance().unwrap().matrices().to_vec(),
+        ),
+        (
+            "s2y",
+            &scattering,
+            network.to_admittance().unwrap().matrices().to_vec(),
+        ),
+        (
+            "z2s",
+            &impedance,
+            z.to_scattering(references).unwrap().matrices().to_vec(),
+        ),
+        (
+            "y2s",
+            &admittance,
+            y.to_scattering(references).unwrap().matrices().to_vec(),
+        ),
+        (
+            "renorm",
+            &scattering,
+            network
+                .renormalize(new_references)
+                .unwrap()
+                .matrices()
+                .to_vec(),
+        ),
+    ];
+    results
+        .into_iter()
+        .map(|(operation, input, ours)| Case {
+            label: format!("{operation}, Z0 = {references:?} (renorm to {new_references:?})"),
+            operation,
+            references: references.to_vec(),
+            new_references: new_references.to_vec(),
+            input: input.clone(),
+            ours,
+        })
+        .collect()
+}
+
+#[test]
+fn conversions_agree_with_scikit_rf() {
+    if skipped("conversions_agree_with_scikit_rf") {
+        return;
+    }
+    const EQUAL: [f64; 4] = [50.0; 4];
+    const NEW_EQUAL: [f64; 4] = [75.0; 4];
+    const UNEQUAL: [f64; 4] = [25.0, 75.0, 100.0, 10.0];
+    const NEW_UNEQUAL: [f64; 4] = [90.0, 30.0, 45.0, 120.0];
+
+    let mut random = Sequence(39);
+    let mut cases = Vec::new();
+    for ports in 1..=4 {
+        for (references, new_references) in [
+            (EQUAL, NEW_EQUAL),
+            (EQUAL, NEW_UNEQUAL),
+            (UNEQUAL, NEW_UNEQUAL),
+            (UNEQUAL, EQUAL),
+        ] {
+            let (references, new_references) = (&references[..ports], &new_references[..ports]);
+            assert!(references.iter().zip(new_references).all(|(a, b)| a != b));
+            cases.extend(conversion_cases(&mut random, references, new_references));
+        }
+    }
+
+    for (case, theirs) in cases.iter().zip(ask(&cases)) {
+        for (sample, (ours, theirs)) in case.ours.iter().zip(&theirs).enumerate() {
+            let error = relative_error(ours, theirs);
+            assert!(
+                error <= CONVERSION_TOLERANCE,
+                "{}, sample {sample}: relative error {error:e}\nsparam:\n{ours}\nscikit-rf:\n{theirs}",
+                case.label
+            );
+        }
+    }
+}
+
+#[test]
+fn a_wrong_convention_on_the_oracle_side_is_rejected() {
+    if skipped("a_wrong_convention_on_the_oracle_side_is_rejected") {
+        return;
+    }
+    let references = [25.0, 75.0, 100.0];
+    let new_references = [90.0, 30.0, 45.0];
+    let right = conversion_cases(&mut Sequence(39), &references, &new_references);
+
+    let mut wrong = Vec::new();
+    for case in &right {
+        // Ports indexed (excitation, response).
+        wrong.push(Case {
+            label: format!("transposed ports: {}", case.label),
+            input: case.input.iter().map(|m| m.transpose()).collect(),
+            references: case.references.clone(),
+            new_references: case.new_references.clone(),
+            ours: case.ours.clone(),
+            operation: case.operation,
+        });
+        // The reference of port 0 used for every port.
+        wrong.push(Case {
+            label: format!("one scalar reference: {}", case.label),
+            input: case.input.clone(),
+            references: vec![case.references[0]; references.len()],
+            new_references: vec![case.new_references[0]; references.len()],
+            ours: case.ours.clone(),
+            operation: case.operation,
+        });
+    }
+
+    for (case, theirs) in wrong.iter().zip(ask(&wrong)) {
+        for (ours, theirs) in case.ours.iter().zip(&theirs) {
+            let error = relative_error(ours, theirs);
+            assert!(
+                error > 1e6 * CONVERSION_TOLERANCE,
+                "{} was not rejected: relative error {error:e}",
+                case.label
+            );
+        }
+    }
+}
+
+/// The known response: a reciprocal two-port Π network. Port 1 has a series
+/// R-L-C to ground in parallel with a capacitor, port 2 a series R-L-C in
+/// parallel with a conductance, and a series R-L joins the ports. It has two
+/// conjugate pole pairs, one real pole, and both a direct and a proportional
+/// term.
+fn known_admittance(frequency: f64) -> ComplexMatrix {
+    let s = c(0.0, 2.0 * std::f64::consts::PI * frequency);
+    let series_rlc = |r: f64, l: f64, capacitance: f64| -> Complex<f64> {
+        (r + s * l + 1.0 / (s * capacitance)).inv()
+    };
+    let coupling = (20.0 + s * 4.0e-9).inv();
+    let port1 = series_rlc(8.0, 6.0e-9, 1.5e-12) + s * 0.3e-12;
+    let port2 = series_rlc(12.0, 3.0e-9, 0.4e-12) + 2.0e-3;
+    ComplexMatrix::from_row_slice(
+        2,
+        2,
+        &[port1 + coupling, -coupling, -coupling, port2 + coupling],
+    )
+}
+
+#[test]
+fn rational_fits_agree_with_the_known_response_and_each_other() {
+    if skipped("rational_fits_agree_with_the_known_response_and_each_other") {
+        return;
+    }
+    // 100 MHz to 10 GHz, 80 logarithmically spaced samples; order 5.
+    let frequencies: Vec<f64> = (0..80)
+        .map(|index| 1.0e8 * 100.0_f64.powf(f64::from(index) / 79.0))
+        .collect();
+    let exact: Vec<_> = frequencies.iter().map(|&f| known_admittance(f)).collect();
+    let settings = FitSettings {
+        real_poles: 1,
+        conjugate_pairs: 2,
+        max_iterations: 40,
+        tolerance: 1.0e-6,
+        reciprocity_tolerance: 1.0e-9,
+    };
+    let samples = YParameters::new(frequencies.clone(), exact.clone()).unwrap();
+    let fit = fit_admittance(&samples, &settings).unwrap();
+    let ours = fit.model().to_admittance(&frequencies).unwrap();
+
+    let mut request = format!(
+        "2 {} {} {}\n",
+        frequencies.len(),
+        settings.real_poles,
+        settings.conjugate_pairs
+    );
+    push_numbers(&mut request, &[50.0, 50.0]);
+    push_numbers(&mut request, &frequencies);
+    push_matrices(&mut request, &exact);
+    let mut numbers = oracle("fit", &request).into_iter();
+    let theirs = read_matrices(&mut numbers, frequencies.len(), 2);
+    assert_eq!(numbers.next(), None, "oracle output is too long");
+
+    let mut worst = [0.0_f64; 3];
+    for ((ours, theirs), exact) in ours.matrices().iter().zip(&theirs).zip(&exact) {
+        let errors = [
+            relative_error(ours, exact),
+            relative_error(theirs, exact),
+            relative_error(ours, theirs),
+        ];
+        for (worst, error) in worst.iter_mut().zip(errors) {
+            // `f64::max` would drop a NaN.
+            assert!(error.is_finite());
+            *worst = worst.max(error);
+        }
+    }
+    eprintln!(
+        "worst relative errors: sparam {:e}, scikit-rf {:e}, between them {:e}",
+        worst[0], worst[1], worst[2]
+    );
+    assert!(worst[0] <= FIT_TOLERANCE, "sparam fit: {:e}", worst[0]);
+    assert!(worst[1] <= FIT_TOLERANCE, "scikit-rf fit: {:e}", worst[1]);
+    assert!(
+        worst[2] <= FIT_TOLERANCE,
+        "between the fits: {:e}",
+        worst[2]
+    );
+}

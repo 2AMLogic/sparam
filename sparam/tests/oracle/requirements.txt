@@ -1,0 +1,9 @@
+# Versions of the external scikit-rf oracle used by CI (BSD-3-Clause; run as a
+# separate process, never linked or copied). See README.md §Correctness.
+scikit-rf==2.3.0
+numpy==2.5.5
+scipy==1.18.1
+pandas==3.1.2
+python-dateutil==4.0.0
+typing-extensions==4.16.0
+tzdata==2026.6
