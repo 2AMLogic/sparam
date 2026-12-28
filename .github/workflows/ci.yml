@@ -51,6 +51,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
+      # One runner requires the scikit-rf oracle; on the others the
+      # differential tests skip themselves with a message.
+      - name: Install the scikit-rf oracle
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          venv="${RUNNER_TEMP}/oracle-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --only-binary=:all: -r sparam/tests/oracle/requirements.txt
+          echo "SPARAM_ORACLE_PYTHON=${venv}/bin/python" >> "$GITHUB_ENV"
+          echo "SPARAM_REQUIRE_SKRF=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace
 
   licence:

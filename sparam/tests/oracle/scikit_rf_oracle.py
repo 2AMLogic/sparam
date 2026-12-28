@@ -1,0 +1,118 @@
+"""Run scikit-rf as an external oracle for the tests of sparam.
+
+Usage: scikit_rf_oracle.py {convert|fit} < request > response
+
+Requests and responses are whitespace-separated text. A matrix is N*N
+"real imaginary" pairs in row-major order, rows being response ports.
+
+convert: any number of records
+    OP N SAMPLES  z0[N]  new_z0[N]  matrix[SAMPLES]
+with OP one of s2z, s2y, z2s, y2s, renorm (new_z0 is read by renorm only).
+The response holds the SAMPLES result matrices of every record in order.
+
+fit: one record of admittance samples
+    N SAMPLES REAL_POLES POLE_PAIRS  z0[N]  frequency_hz[SAMPLES]  matrix[SAMPLES]
+The response holds the fitted admittance matrix at every sample frequency.
+
+The wave convention is s_def="power" (Kurokawa power waves) with one real
+reference impedance per port.
+"""
+
+import sys
+
+import numpy as np
+import skrf
+from skrf.network import renormalize_s, s2y, s2z, y2s, z2s
+from skrf.vectorFitting import VectorFitting
+
+S_DEF = "power"
+
+
+class Tokens:
+    def __init__(self, text):
+        self.items = text.split()
+        self.next = 0
+
+    def done(self):
+        return self.next == len(self.items)
+
+    def take(self, count):
+        if self.next + count > len(self.items):
+            raise ValueError("truncated request")
+        items = self.items[self.next : self.next + count]
+        self.next += count
+        return items
+
+    def integers(self, count):
+        return [int(item) for item in self.take(count)]
+
+    def reals(self, count):
+        return np.array([float(item) for item in self.take(count)])
+
+    def matrices(self, samples, ports):
+        pairs = self.reals(2 * samples * ports * ports).reshape(-1, 2)
+        return (pairs[:, 0] + 1j * pairs[:, 1]).reshape(samples, ports, ports)
+
+
+def write(matrices):
+    for value in np.asarray(matrices).ravel():
+        print(repr(float(value.real)), repr(float(value.imag)))
+
+
+def convert(tokens):
+    while not tokens.done():
+        operation = tokens.take(1)[0]
+        ports, samples = tokens.integers(2)
+        z0 = tokens.reals(ports)
+        new_z0 = tokens.reals(ports)
+        matrix = tokens.matrices(samples, ports)
+        if operation == "s2z":
+            write(s2z(matrix, z0, s_def=S_DEF))
+        elif operation == "s2y":
+            write(s2y(matrix, z0, s_def=S_DEF))
+        elif operation == "z2s":
+            write(z2s(matrix, z0, s_def=S_DEF))
+        elif operation == "y2s":
+            write(y2s(matrix, z0, s_def=S_DEF))
+        elif operation == "renorm":
+            write(renormalize_s(matrix, z0, new_z0, s_def=S_DEF))
+        else:
+            raise ValueError(f"unknown operation {operation!r}")
+
+
+def fit(tokens):
+    ports, samples, real_poles, pole_pairs = tokens.integers(4)
+    z0 = tokens.reals(ports)
+    frequencies = tokens.reals(samples)
+    admittance = tokens.matrices(samples, ports)
+    if not tokens.done():
+        raise ValueError("trailing data in request")
+    network = skrf.Network(
+        f=frequencies,
+        f_unit="hz",
+        s=y2s(admittance, z0, s_def=S_DEF),
+        z0=z0,
+        s_def=S_DEF,
+    )
+    fitting = VectorFitting(network)
+    # Fit Y, as sparam does. The samples carry no DC point to enforce.
+    fitting.vector_fit(
+        n_poles_real=real_poles,
+        n_poles_cmplx=pole_pairs,
+        init_pole_spacing="log",
+        parameter_type="y",
+        fit_constant=True,
+        fit_proportional=True,
+        enforce_dc=False,
+    )
+    response = np.empty((samples, ports, ports), dtype=complex)
+    for row in range(ports):
+        for column in range(ports):
+            response[:, row, column] = fitting.get_model_response(
+                row, column, frequencies
+            )
+    write(response)
+
+
+if __name__ == "__main__":
+    {"convert": convert, "fit": fit}[sys.argv[1]](Tokens(sys.stdin.read()))
