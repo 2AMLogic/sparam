@@ -341,7 +341,8 @@ pub enum NetworkError {
         port: usize,
     },
     /// The mode references of a pair are not those of equal single-ended
-    /// references: the differential one is not 4 × the common one.
+    /// references: the differential one is not 4 × the common one. The forward
+    /// transform reports it when rounding prevents that ratio.
     ModeReference {
         /// 0-based index of the offending pair.
         pair: usize,

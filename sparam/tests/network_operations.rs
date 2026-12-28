@@ -733,6 +733,41 @@ fn the_inverse_rejects_references_the_transform_cannot_produce() {
 }
 
 #[test]
+fn the_mode_ratio_is_enforced_on_subnormal_references() {
+    let pairs = port_pairs(&[(0, 1)]);
+    let zero = ComplexMatrix::zeros(2, 2);
+    // The smallest positive f64.
+    let u = f64::from_bits(1);
+    for scale in [1.0, u] {
+        let (differential, common) = (6.0 * scale, 2.0 * scale);
+        assert_eq!(
+            single_ended_s(&zero, &[differential, common], &pairs, &[]).unwrap_err(),
+            NetworkError::ModeReference {
+                pair: 0,
+                differential,
+                common
+            }
+        );
+    }
+    // Half of 3u rounds to 2u, so the forward references would be 3:1.
+    assert_eq!(
+        mixed_mode_n_s(&zero, &[3.0 * u; 2], &pairs, &[]).unwrap_err(),
+        NetworkError::ModeReference {
+            pair: 0,
+            differential: 6.0 * u,
+            common: 2.0 * u
+        }
+    );
+    // Exactly representable extremes come back.
+    for reference in [2.0 * u, f64::MAX / 2.0] {
+        let (mixed, modes) = mixed_mode_n_s(&zero, &[reference; 2], &pairs, &[]).unwrap();
+        assert_eq!(modes, [2.0 * reference, 0.5 * reference]);
+        let (_, references) = single_ended_s(&mixed, &modes, &pairs, &[]).unwrap();
+        assert_eq!(references, [reference; 2]);
+    }
+}
+
+#[test]
 fn invalid_matrices_and_extreme_references_are_errors() {
     let pairs = port_pairs(&[(0, 1)]);
     let zero = ComplexMatrix::zeros(2, 2);

@@ -63,6 +63,10 @@
 //! [`Network::renormalize`] on the mixed-mode network to change its references
 //! first.
 //!
+//! The forward transform holds its own output to the same ratio. A subnormal
+//! pair reference whose half is not representable that closely is also a
+//! [`NetworkError::ModeReference`].
+//!
 //! # References
 //!
 //! * D. E. Bockelman and W. R. Eisenstadt, "Combined differential and
@@ -112,6 +116,21 @@ fn validate_assignment(
     }
 }
 
+/// Checks that `differential` is 4 × `common`, to a relative error of 16
+/// machine epsilons. The quotient is formed from the references as they are:
+/// scaling either one first can round a subnormal and hide a mismatch.
+fn check_mode_ratio(pair: usize, differential: f64, common: f64) -> Result<(), NetworkError> {
+    if (differential / common - 4.0).abs() <= 4.0 * 16.0 * f64::EPSILON {
+        Ok(())
+    } else {
+        Err(NetworkError::ModeReference {
+            pair,
+            differential,
+            common,
+        })
+    }
+}
+
 /// Checks the assignment and the single-ended `references`, and returns the
 /// references of modes `[d…, c…, s…]`.
 fn mode_references(
@@ -137,6 +156,10 @@ fn mode_references(
         .collect();
     // Extreme single-ended references can leave the positive finite range.
     validate_references(&modes, references.len())?;
+    // Halving a subnormal reference can round, which breaks the 4:1 ratio.
+    for pair in 0..pairs.len() {
+        check_mode_ratio(pair, modes[pair], modes[pairs.len() + pair])?;
+    }
     Ok(modes)
 }
 
@@ -148,19 +171,11 @@ fn single_ended_references(
     single_ended: &[usize],
 ) -> Result<Vec<f64>, NetworkError> {
     validate_assignment(modes.len(), pairs, single_ended)?;
-    let close = |a: f64, b: f64| (a - b).abs() <= 16.0 * f64::EPSILON * b;
     let mut references = vec![0.0; modes.len()];
     for (pair, ports) in pairs.iter().enumerate() {
         let (differential, common) = (modes[pair], modes[pairs.len() + pair]);
+        check_mode_ratio(pair, differential, common)?;
         let reference = 0.5 * differential;
-        // Compare with what the forward transform makes of `reference`.
-        if !close(2.0 * reference, differential) || !close(0.5 * reference, common) {
-            return Err(NetworkError::ModeReference {
-                pair,
-                differential,
-                common,
-            });
-        }
         references[ports.positive] = reference;
         references[ports.negative] = reference;
     }
