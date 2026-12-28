@@ -1,0 +1,4 @@
+! Non-reciprocal two-port in DB. Order per line: S11 S21 S12 S22.
+# MHz S DB R 50
+100 -20 0   -6.020599913279624 90   -40 180   0 -90
+200  0 180   20 0   -20 90   -6.020599913279624 0
