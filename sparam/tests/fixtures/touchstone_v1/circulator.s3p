@@ -1,0 +1,8 @@
+! Three-port in MA with asymmetric transmission, one matrix row per line.
+# kHz S MA R 75
+10 0.1 0    0.2 90   0.9 180
+   0.8 0    0.1 -90  0.3 0
+   0.4 90   0.7 180  0.5 -90
+20 0.5 180  0 0      1 90
+   1 0      0.25 0   0 45
+   0 0      1 -180   0.75 90

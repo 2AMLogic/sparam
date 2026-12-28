@@ -1,0 +1,4 @@
+! z = Z/10: 3 at the first point, -20 dB (0.1) at the second.
+# kHz Z DB R 10
+1 9.542425094393248 0
+2 -20 0

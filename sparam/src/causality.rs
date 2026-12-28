@@ -18,11 +18,16 @@
 //! residual is
 //!
 //! ```text
-//! r(ω) = H(ω) − L(ω) − (Π(ω)/jπ) · PV∫ G(ω')/(ω − ω') dω'
+//! r(ω) = H(ω) − L(ω)
+//!        − (Π(ω)/jπ) · [ PV∫_{|ω'|≤ω_max} G(ω')/(ω − ω') dω'
+//!                        − ∫_{|ω'|>ω_max} L(ω')/(Π(ω')·(ω − ω')) dω' ]
 //! ```
 //!
-//! The integral is taken over the sampled band only, so `r` of causal data is
-//! not zero: it holds the contribution of the band above the highest sample.
+//! `ω_max` is the highest sample. The first integral covers the sampled band.
+//! The second is the part of the integral above the band that involves only the
+//! known polynomial `L`; it is evaluated in closed form. The part that involves
+//! `H` above `ω_max` is unknown and left out, so `r` of causal data need not be
+//! zero.
 //!
 //! The subtraction frequencies are the samples nearest to the Chebyshev points
 //! of the band, as the paper recommends. The division by `Π` makes the integral
@@ -34,8 +39,7 @@
 //! exceeds their sum ([`CausalityResidual::estimate`]).
 //!
 //! * **Truncation.** The samples stop at `ω_max`. The part of the integral that
-//!   involves the known polynomial `L` is evaluated in closed form. The part
-//!   that involves the unknown `H` above `ω_max` is bounded under one
+//!   involves the unknown `H` above `ω_max` is bounded under one
 //!   assumption: **`|H(ω)| ≤ M` for every `|ω| > ω_max`**. `M` is
 //!   [`CausalityOptions::magnitude_bound`] (1 by default, which holds for every
 //!   entry of a passive network), raised to the largest sampled magnitude of
@@ -63,6 +67,10 @@
 //!   of the input.
 //! * **Repeated frequencies** are an error
 //!   ([`CausalityError::RepeatedFrequency`]).
+//! * **Nearly repeated frequencies**, closer than [`MIN_RELATIVE_SPACING`]
+//!   times the larger of the two, are an error
+//!   ([`CausalityError::UnresolvedFrequencies`]): the arithmetic cannot resolve
+//!   the interval between them.
 //! * **No 0 Hz sample** is accepted. The interpolants cross the gap from
 //!   `H(ω_min)*` to `H(ω_min)`, so a wide gap relative to the variation of `H`
 //!   raises the discretization term. The same resolution assumption applies.
@@ -74,7 +82,9 @@
 //! [`CausalityReport::residual`] is `None` at a subtraction frequency, where
 //! `r` is zero by construction, and at the highest frequency, where the
 //! truncation bound diverges. To test those, run again with a different number
-//! of subtractions or a wider band.
+//! of subtractions or a wider band. These are the only exclusions: a residual
+//! or estimate that is not a finite number is an error
+//! ([`CausalityError::NotFinite`]).
 //!
 //! # Cost
 //!
@@ -107,6 +117,10 @@ const ZERO: Complex<f64> = Complex::new(0.0, 0.0);
 
 /// Largest accepted [`CausalityOptions::subtractions`].
 pub const MAX_SUBTRACTIONS: usize = 16;
+
+/// Smallest accepted gap between two sample frequencies, relative to the larger
+/// of the two.
+pub const MIN_RELATIVE_SPACING: f64 = 1e-9;
 
 /// Rounding allowance relative to the magnitude bound and the interpolation
 /// gain of `L`.
@@ -160,6 +174,23 @@ pub enum CausalityError {
         /// 0-based index of the second.
         second: usize,
     },
+    /// Two samples are closer than [`MIN_RELATIVE_SPACING`] allows.
+    UnresolvedFrequencies {
+        /// 0-based index of the first of the two samples.
+        first: usize,
+        /// 0-based index of the second.
+        second: usize,
+    },
+    /// The arithmetic gave a residual or estimate that is not finite, e.g.
+    /// through overflow on extreme sample values or magnitude bounds.
+    NotFinite {
+        /// 0-based index of the sample.
+        sample: usize,
+        /// 0-based row of the entry.
+        row: usize,
+        /// 0-based column of the entry.
+        column: usize,
+    },
     /// [`CausalityOptions::subtractions`] is odd or out of range.
     Subtractions {
         /// The offending value.
@@ -182,6 +213,18 @@ impl fmt::Display for CausalityError {
             Self::RepeatedFrequency { first, second } => {
                 write!(f, "frequency samples {first} and {second} are equal")
             }
+            Self::UnresolvedFrequencies { first, second } => write!(
+                f,
+                "frequency samples {first} and {second} are too close to resolve"
+            ),
+            Self::NotFinite {
+                sample,
+                row,
+                column,
+            } => write!(
+                f,
+                "the causality residual of entry ({row}, {column}) at sample {sample} is not finite"
+            ),
             Self::Subtractions { value } => write!(
                 f,
                 "the number of subtractions must be even, from 2 to {MAX_SUBTRACTIONS}: {value}"
@@ -329,6 +372,16 @@ pub fn kramers_kronig_residual(
     // The relation does not depend on the frequency unit: the band is [−1, 1].
     let top = frequencies[order[samples - 1]];
     let x: Vec<f64> = order.iter().map(|&i| frequencies[i] / top).collect();
+    // Checked after scaling, which can itself merge neighbouring frequencies.
+    // The gap across 0 Hz to the mirrored samples is never relatively small.
+    for (pair, scaled) in order.windows(2).zip(x.windows(2)) {
+        if scaled[1] - scaled[0] <= MIN_RELATIVE_SPACING * scaled[1] {
+            return Err(CausalityError::UnresolvedFrequencies {
+                first: pair[0].min(pair[1]),
+                second: pair[0].max(pair[1]),
+            });
+        }
+    }
     let nodes = subtraction_nodes(&x, q / 2);
     let grid = Grid::new(&x);
 
@@ -348,10 +401,19 @@ pub fn kramers_kronig_residual(
             let magnitude = values.iter().map(|v| v.norm()).fold(bound, f64::max);
             let entry = Entry::new(&grid, &x, &nodes, &values);
             for point in &tested {
-                if let Some(residual) = entry.residual(&grid, point, magnitude) {
-                    let sample = order[point.index];
-                    residuals[(sample * ports + row) * ports + column] = Some(residual);
+                let residual = entry.residual(&grid, point, magnitude);
+                let sample = order[point.index];
+                if !(residual.residual.re.is_finite()
+                    && residual.residual.im.is_finite()
+                    && residual.estimate().is_finite())
+                {
+                    return Err(CausalityError::NotFinite {
+                        sample,
+                        row,
+                        column,
+                    });
                 }
+                residuals[(sample * ports + row) * ports + column] = Some(residual);
             }
         }
     }
@@ -553,7 +615,7 @@ impl<'a> Entry<'a> {
         }
     }
 
-    fn residual(&self, grid: &Grid, point: &Tested, magnitude: f64) -> Option<CausalityResidual> {
+    fn residual(&self, grid: &Grid, point: &Tested, magnitude: f64) -> CausalityResidual {
         let at = point.at;
         let (mut interpolant, mut gain) = (ZERO, 0.0);
         for (&(_, value), &(plus, minus)) in self.nodes.iter().zip(&point.basis) {
@@ -585,15 +647,11 @@ impl<'a> Entry<'a> {
         let residual = difference - (cubic - outside) * scale;
         let truncation = magnitude * point.tail;
         let discretization = spread * scale.norm() + ROUNDING * magnitude * (1.0 + gain);
-        (residual.re.is_finite()
-            && residual.im.is_finite()
-            && truncation.is_finite()
-            && discretization.is_finite())
-        .then_some(CausalityResidual {
+        CausalityResidual {
             residual,
             truncation,
             discretization,
-        })
+        }
     }
 }
 

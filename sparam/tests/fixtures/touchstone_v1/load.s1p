@@ -1,0 +1,7 @@
+! One-port reflection, hertz, real-imaginary, default 50 ohm reference.
+! Unit and parameter order on the option line is free.
+# ri Hz s
+1000000 0.25 -0.5    ! comment after data
+
+2500000 -0.125 0.0625
+4000000 0 0

@@ -8,6 +8,7 @@ use std::f64::consts::TAU;
 use common::{c, from_rows, real};
 use sparam::causality::{
     kramers_kronig_residual, CausalityError, CausalityOptions, CausalityReport,
+    MIN_RELATIVE_SPACING,
 };
 use sparam::network::{Complex, ComplexMatrix, Network};
 
@@ -348,4 +349,70 @@ fn two_subtractions_still_need_three_samples() {
     let report = kramers_kronig_residual(&network(&[0.0, 1e9, 2e9], rc), &options).unwrap();
     assert_eq!(report.subtraction_samples(), [1]);
     assert!(report.residual(0, 0, 0).is_some());
+}
+
+fn advanced(f: f64) -> ComplexMatrix {
+    one_port(delay_by(f, -1e-10))
+}
+
+#[test]
+fn unresolvably_close_frequencies_are_a_typed_error() {
+    // The first pair merges when scaled by the top frequency. The second stays
+    // distinct, but its interval is too narrow to hold quadrature points.
+    for (frequency, first) in [(11_100_000_000.0_f64, 111), (16_600_000_000.0, 166)] {
+        let mut grid = uniform();
+        grid.push(frequency.next_up());
+        assert_eq!(
+            kramers_kronig_residual(&network(&grid, advanced), &CausalityOptions::default()),
+            Err(CausalityError::UnresolvedFrequencies { first, second: 201 }),
+            "{frequency}"
+        );
+    }
+}
+
+#[test]
+fn the_closest_accepted_frequencies_give_usable_residuals() {
+    // Just above the limit: beside an ordinary sample, a subtraction node and
+    // the top sample.
+    let smooth: [(Response, bool); 2] = [(advanced, false), (delayed_one_port, true)];
+    for frequency in [5e7, 1e8, 11.1e9, 16.6e9, 18.5e9, 20e9] {
+        let mut grid = uniform();
+        if frequency == 5e7 {
+            grid.push(frequency);
+        }
+        let factor = 1.0 - 2.0 * MIN_RELATIVE_SPACING;
+        grid.push(frequency * factor);
+        for (response, causal) in smooth {
+            let report = check(&network(&grid, response));
+            let tested = (0..grid.len())
+                .filter(|&i| report.residual(i, 0, 0).is_some())
+                .count();
+            // Four subtraction samples and the top one are not testable.
+            assert_eq!(tested, grid.len() - 5, "{frequency}");
+            let flagged = report.significant_count();
+            if causal {
+                assert_eq!(flagged, 0, "{frequency}");
+            } else {
+                assert!(flagged > tested / 2, "{frequency}: {flagged}");
+            }
+        }
+    }
+}
+
+fn delayed_one_port(f: f64) -> ComplexMatrix {
+    one_port(delay_by(f, 2e-10))
+}
+
+#[test]
+fn a_non_finite_result_is_a_typed_error() {
+    // Finite samples whose interpolation overflows.
+    let net = network(&uniform(), |_| one_port(real(f64::MAX)));
+    assert!(matches!(
+        kramers_kronig_residual(&net, &CausalityOptions::default()),
+        Err(CausalityError::NotFinite {
+            row: 0,
+            column: 0,
+            ..
+        })
+    ));
 }
