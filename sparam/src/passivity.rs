@@ -79,6 +79,7 @@
 pub mod enforcement;
 pub use enforcement::{
     enforce_passivity, EnforcementError, EnforcementResult, EnforcementSettings,
+    MAX_WORKING_SET_BYTES,
 };
 
 use std::fmt;

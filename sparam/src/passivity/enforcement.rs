@@ -54,6 +54,15 @@
 //! the solve anticipate it. The fixed point is the same, since the term
 //! vanishes at the solution.
 //!
+//! # Size limit
+//!
+//! The program is dense: with `n` unknowns and `m` constraints it holds
+//! `m·n` row entries and several `n × n` matrices. Their size is estimated
+//! before they are allocated, and a repair that would need more than
+//! [`MAX_WORKING_SET_BYTES`] is [`EnforcementError::TooLarge`]. This is
+//! narrower than the [`MAX_STATES`] of the verification: many ports make many
+//! unknowns and constraints per state.
+//!
 //! # Constraint frequencies
 //!
 //! Constraints are placed at the frequencies of the diagnostic sweep of the
@@ -104,6 +113,12 @@ use crate::network::{y_to_s, ComplexMatrix, Network, NetworkError};
 use crate::vecfit::{Complex, ModelError, RationalAdmittance, RealMatrix};
 
 const TAU: f64 = 2.0 * std::f64::consts::PI;
+/// Largest estimated size, in bytes, of the dense matrices of a repair.
+pub const MAX_WORKING_SET_BYTES: u64 = 1 << 30;
+/// Dense `unknowns × unknowns` matrices alive at once, an upper estimate over
+/// the normal matrix, the objective, its curvature and factorizations, and
+/// the active set of the solve.
+const SQUARE_MATRICES: u64 = 12;
 /// Tikhonov term added to the unit diagonal of the equilibrated normal
 /// matrix, which keeps it positive definite when the unknowns are dependent.
 const REGULARIZATION: f64 = 1e-10;
@@ -205,6 +220,16 @@ pub enum EnforcementError {
         /// `λ_min(E)` in farad.
         min_eigenvalue: f64,
     },
+    /// The repair needs more than [`MAX_WORKING_SET_BYTES`] of memory.
+    TooLarge {
+        /// Residue unknowns.
+        unknowns: usize,
+        /// Linearized constraints, frequencies times ports.
+        constraints: usize,
+    },
+    /// The S-parameter error against the samples is outside the finite `f64`
+    /// range.
+    ErrorOutOfRange,
     /// `max_iterations` is zero.
     IterationLimit {
         /// The offending limit.
@@ -261,6 +286,17 @@ impl fmt::Display for EnforcementError {
             Self::ProportionalTerm { min_eigenvalue } => write!(
                 f,
                 "the proportional term E is not positive semidefinite (λ_min = {min_eigenvalue:e} F); a residue perturbation cannot repair it"
+            ),
+            Self::TooLarge {
+                unknowns,
+                constraints,
+            } => write!(
+                f,
+                "a repair with {unknowns} unknowns and {constraints} constraints needs more than the {MAX_WORKING_SET_BYTES} bytes that enforcement supports"
+            ),
+            Self::ErrorOutOfRange => write!(
+                f,
+                "the S-parameter error against the samples is outside the finite f64 range"
             ),
             Self::IterationLimit { limit } => {
                 write!(f, "max_iterations must be at least one, got {limit}")
@@ -405,15 +441,53 @@ fn rms_scattering_error(
         .to_admittance(samples.frequencies())
         .and_then(|admittance| admittance.to_scattering(samples.reference_impedances()))
         .map_err(EnforcementError::Scattering)?;
-    let ports = samples.port_count();
-    let sum: f64 = scattering
+    let deviations: Vec<f64> = scattering
         .matrices()
         .iter()
         .zip(samples.matrices())
         .flat_map(|(fitted, sample)| fitted.iter().zip(sample.iter()))
-        .map(|(a, b)| (a - b).norm_sqr())
-        .sum();
-    Ok((sum / (samples.sample_count() * ports * ports) as f64).sqrt())
+        .map(|(a, b)| (a - b).norm())
+        .collect();
+    root_mean_square(&deviations).ok_or(EnforcementError::ErrorOutOfRange)
+}
+
+/// The root mean square of non-negative values, scaled by the largest so that
+/// no square overflows or underflows; `None` when it is not finite.
+fn root_mean_square(values: &[f64]) -> Option<f64> {
+    if !values.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let largest = values.iter().copied().fold(0.0, f64::max);
+    if largest == 0.0 {
+        return Some(0.0);
+    }
+    let sum: f64 = values.iter().map(|value| (value / largest).powi(2)).sum();
+    Some(largest * (sum / values.len() as f64).sqrt())
+}
+
+/// Rejects a repair whose dense matrices would exceed
+/// [`MAX_WORKING_SET_BYTES`], for `frequencies` constraint frequencies.
+fn check_working_set(
+    unknowns: usize,
+    ports: usize,
+    frequencies: usize,
+) -> Result<(), EnforcementError> {
+    let constraints = frequencies.saturating_mul(ports);
+    let (n, p, m) = (unknowns as u64, ports as u64, constraints as u64);
+    // The rows of the constraints, their eigenvectors and those coupled to
+    // the smallest one, the square matrices and the Jacobian of a sample.
+    let bytes = m
+        .saturating_mul(n.saturating_add(p.saturating_mul(2)))
+        .saturating_add(SQUARE_MATRICES.saturating_mul(n.saturating_mul(n)))
+        .saturating_add(p.saturating_mul(p).saturating_mul(n).saturating_mul(2))
+        .saturating_mul(8);
+    if bytes > MAX_WORKING_SET_BYTES {
+        return Err(EnforcementError::TooLarge {
+            unknowns,
+            constraints,
+        });
+    }
+    Ok(())
 }
 
 /// The normal matrix `Jᵀ J` of the differential of the scattering parameters
@@ -652,6 +726,22 @@ fn lagrangian_curvature(
         }
     }
     curvature
+}
+
+/// The minimizer `d₀` of the objective with the curvature `K` of the previous
+/// solve at `point`: `½ uᵀ H u + ½ (u − point)ᵀ K (u − point)` is
+/// `½ (u − d₀)ᵀ (H + K) (u − d₀)` up to a constant, with
+/// `(H + K) d₀ = K·point`. `program` is `H + K`; the quadratic program is
+/// solved for `u − d₀`. `None` when `program` has no Cholesky factor.
+fn objective_center(
+    program: &RealMatrix,
+    curvature: &RealMatrix,
+    point: &DVector<f64>,
+) -> Option<DVector<f64>> {
+    if curvature.abs().max() == 0.0 {
+        return Some(DVector::zeros(point.len()));
+    }
+    Some(program.clone().cholesky()?.solve(&(curvature * point)))
 }
 
 /// Why a quadratic program could not be solved.
@@ -904,7 +994,8 @@ fn fixed_term(
 ///
 /// A model that is already passive is returned unchanged, with zero
 /// iterations. A model whose violation comes from a fixed term, `D` or `E`,
-/// whose verification is not conclusive, or that is still violating after
+/// whose verification is not conclusive, whose repair exceeds
+/// [`MAX_WORKING_SET_BYTES`], or that is still violating after
 /// [`EnforcementSettings::max_iterations`] solves, is an error and no
 /// corrected model is returned.
 ///
@@ -978,12 +1069,22 @@ pub fn enforce_passivity(
         .iter()
         .cloned()
         .fold(f64::NEG_INFINITY, f64::max);
+    let mut report = verify_passivity(model, max_frequency).map_err(EnforcementError::Passivity)?;
+    // Terminal verdicts come before any scoring or solver allocation.
+    fixed_term(&report, model)?;
+    let basis = Basis::new(model);
+    let stop_hz = 10.0 * max_frequency;
+    let size_check = |report: &PassivityReport| {
+        let frequencies = constraint_frequencies(report, stop_hz).len();
+        check_working_set(basis.unknowns.len(), model.ports(), frequencies)
+    };
+    if report.verdict == Verdict::Violating {
+        size_check(&report)?;
+    }
     let original_error = rms_scattering_error(model, samples)?;
     let mut current = model.clone();
-    let mut report = verify_passivity(model, max_frequency).map_err(EnforcementError::Passivity)?;
     let mut iterations = 0;
-    if report.verdict != Verdict::Passive {
-        let basis = Basis::new(model);
+    if report.verdict == Verdict::Violating {
         let normal = normal_matrix(&basis, model, samples).map_err(EnforcementError::Scattering)?;
         let scales: Vec<f64> = (0..basis.unknowns.len())
             .map(|k| {
@@ -1002,7 +1103,6 @@ pub fn enforce_passivity(
         for k in 0..basis.unknowns.len() {
             hessian[(k, k)] += REGULARIZATION;
         }
-        let stop_hz = 10.0 * max_frequency;
         let mut point = DVector::zeros(basis.unknowns.len());
         let mut curvature = RealMatrix::zeros(basis.unknowns.len(), basis.unknowns.len());
         while report.verdict == Verdict::Violating {
@@ -1013,23 +1113,15 @@ pub fn enforce_passivity(
                     iterations: settings.max_iterations,
                 });
             }
+            size_check(&report)?;
             let (constraints, rows, bounds) =
                 linearize(&basis, &current, &report, stop_hz, &point, &scales);
-            // With the curvature of the previous solve, the objective is
-            // ½(u − d₀)ᵀ (H + K) (u − d₀) up to a constant, with
-            // (H + K) d₀ = K·point; the program is solved for u − d₀.
             let program = &hessian + &curvature;
-            let shift = if curvature.abs().max() == 0.0 {
-                DVector::zeros(basis.unknowns.len())
-            } else {
-                let cholesky = program
-                    .clone()
-                    .cholesky()
-                    .ok_or(EnforcementError::SolveFailed {
-                        iteration: iterations,
-                    })?;
-                &point - cholesky.solve(&(&curvature * &point))
-            };
+            let shift = objective_center(&program, &curvature, &point).ok_or(
+                EnforcementError::SolveFailed {
+                    iteration: iterations,
+                },
+            )?;
             let shifted: Vec<f64> = rows
                 .iter()
                 .zip(&bounds)
@@ -1152,6 +1244,37 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].0, 0);
         assert!((active[0].1 - 0.001).abs() < 1e-15);
+    }
+
+    #[test]
+    fn objective_center_is_stationary_for_the_curved_objective() {
+        let hessian = DMatrix::from_row_slice(2, 2, &[2.0, 0.5, 0.5, 1.0]);
+        let curvature = DMatrix::from_row_slice(2, 2, &[3.0, 1.0, 1.0, 0.5]);
+        let point = unit(&[0.7, -0.4]);
+        let program = &hessian + &curvature;
+        let center = objective_center(&program, &curvature, &point).unwrap();
+        // Gradient of ½uᵀHu + ½(u − point)ᵀK(u − point).
+        let gradient = &hessian * &center + &curvature * (&center - &point);
+        assert!(gradient.abs().max() < 1e-14, "{gradient}");
+        let zero = RealMatrix::zeros(2, 2);
+        assert_eq!(
+            objective_center(&hessian, &zero, &point),
+            Some(unit(&[0.0, 0.0]))
+        );
+    }
+
+    #[test]
+    fn working_set_limit_rejects_large_repairs() {
+        // 64 ports and eight real poles are within the verifier's limit.
+        assert_eq!(
+            check_working_set(16_640, 64, SWEEP_POINTS),
+            Err(EnforcementError::TooLarge {
+                unknowns: 16_640,
+                constraints: 64 * SWEEP_POINTS
+            })
+        );
+        assert_eq!(check_working_set(400, 4, SWEEP_POINTS + 64 * 34), Ok(()));
+        assert!(check_working_set(usize::MAX, usize::MAX, usize::MAX).is_err());
     }
 
     #[test]

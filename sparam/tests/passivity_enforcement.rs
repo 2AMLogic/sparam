@@ -528,3 +528,65 @@ fn invalid_inputs_are_errors() {
         ))
     ));
 }
+
+#[test]
+fn curvature_adjusted_solves_converge_on_a_deep_dip() {
+    let physical = asymmetric_two_port(0.0245);
+    let fitted = asymmetric_two_port(0.03);
+    let samples = samples_of(&physical, &[50.0, 5.0]);
+    let settings = EnforcementSettings { max_iterations: 3 };
+    let result = enforce_passivity(&fitted, &samples, &settings).unwrap();
+    assert_repaired(&fitted, &result);
+    assert_errors_match(&result, &fitted, &samples);
+    assert!(result.corrected_rms_error() < 0.006, "{result:?}");
+}
+
+#[test]
+fn terminal_verdicts_precede_scoring() {
+    // `I + Z₀Y` is singular for `D = −1 S` at 1 Ω: there is no S to score.
+    let negative = model(Vec::new(), &[-1.0], &[0.0]);
+    let sample = complex(&[0.0], c(1.0, 0.0));
+    let samples = Network::new(vec![F_MAX], vec![1.0], vec![sample]).unwrap();
+    assert_eq!(
+        enforce_passivity(&negative, &samples, &SETTINGS),
+        Err(EnforcementError::DirectTerm {
+            min_eigenvalue: -1.0
+        })
+    );
+}
+
+#[test]
+fn oversized_repairs_are_an_error() {
+    let ports = 40;
+    let identity = ComplexMatrix::identity(ports, ports);
+    let poles = [1.0e8, 2.0e8].map(|f| c(-TAU * f, 0.0));
+    let fitted = RationalAdmittance::new(
+        poles.to_vec(),
+        poles
+            .map(|pole| identity.map(|value| value * pole * 0.03))
+            .to_vec(),
+        RealMatrix::identity(ports, ports) * 0.02,
+        RealMatrix::zeros(ports, ports),
+    )
+    .unwrap();
+    let samples = Network::new(vec![F_MAX], vec![50.0; ports], vec![identity]).unwrap();
+    let error = enforce_passivity(&fitted, &samples, &SETTINGS).unwrap_err();
+    assert!(
+        matches!(error, EnforcementError::TooLarge { unknowns: 1640, .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("1640 unknowns"));
+}
+
+#[test]
+fn extreme_errors_keep_their_magnitude() {
+    // A matched one-port: the modelled S is zero, so the error is |sample|.
+    let matched = model(Vec::new(), &[1.0], &[0.0]);
+    for magnitude in [1.0e200, 1.0e-200] {
+        let sample = complex(&[magnitude], c(1.0, 0.0));
+        let samples = Network::new(vec![F_MAX], vec![1.0], vec![sample]).unwrap();
+        let result = enforce_passivity(&matched, &samples, &SETTINGS).unwrap();
+        assert_eq!(result.original_rms_error(), magnitude);
+        assert_eq!(result.corrected_rms_error(), magnitude);
+    }
+}
