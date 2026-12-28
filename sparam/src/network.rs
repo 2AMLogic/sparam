@@ -103,11 +103,12 @@
 //!
 //! # Operations on networks
 //!
-//! Each lives in its own submodule, with its conventions documented there:
-//! [`twoport`] (ABCD and T parameters; cascade, series and parallel
-//! composition), [`termination`] (port termination and reduction) and
-//! [`mixed_mode`] (single-ended to differential and common modes and back, for
-//! any number of pairs and single-ended ports).
+//! [`Network::connect`] wires port pairs across two networks.
+//! [`Network::inner_connect`] wires two ports of the same network.
+//! [`twoport`] covers ABCD and T parameters and cascade, series and parallel
+//! composition. [`termination`] reduces loaded ports and [`mixed_mode`]
+//! converts single-ended ports to differential and common modes and back, for
+//! any number of pairs and single-ended ports.
 //!
 //! # References
 //!
@@ -121,6 +122,7 @@
 //!   Techn.*, vol. 42, no. 2, pp. 205–211, 1994. Only the real-reference case is
 //!   implemented.
 
+mod connection;
 pub mod mixed_mode;
 pub mod termination;
 pub mod twoport;
@@ -166,6 +168,8 @@ pub enum ConversionStep {
     TransferToScattering,
     /// Cascade of two 2-ports; inverts `I − S_tt·Γ` over the joined ports.
     Cascade,
+    /// Port connection with a physical wire at each joined pair.
+    Connection,
     /// Sum of the impedance matrices of a series composition; inverts nothing.
     SeriesComposition,
     /// Sum of the admittance matrices of a parallel composition; inverts nothing.
@@ -193,6 +197,7 @@ impl ConversionStep {
             Self::ScatteringToTransfer => "S → T conversion",
             Self::TransferToScattering => "T → S conversion",
             Self::Cascade => "cascade",
+            Self::Connection => "port connection",
             Self::SeriesComposition => "series composition",
             Self::ParallelComposition => "parallel composition",
             Self::LoadReflection => "load reflection coefficient",
@@ -213,7 +218,7 @@ impl ConversionStep {
             Self::ScatteringToAbcd | Self::ScatteringToTransfer => "S21",
             Self::AbcdToScattering => "A·√(Z2/Z1) + B/√(Z1·Z2) + C·√(Z1·Z2) + D·√(Z1/Z2)",
             Self::TransferToScattering => "T22",
-            Self::Cascade | Self::Termination => "I − S_tt·Γ",
+            Self::Cascade | Self::Connection | Self::Termination => "I − S_tt·Γ",
             Self::LoadReflection => "Z_L + Z0",
             // These only add, so they never report a singular matrix.
             Self::SeriesComposition | Self::ParallelComposition | Self::MixedMode => "none",
@@ -1046,6 +1051,8 @@ fn exact_right_solve(
         let pivot = denominator[(k, k)].clone();
         for row in 0..ports {
             denominator[(row, k)] /= pivot.clone();
+        }
+        for row in 0..numerator.nrows() {
             numerator[(row, k)] /= pivot.clone();
         }
         for col in 0..ports {
@@ -1055,8 +1062,10 @@ fn exact_right_solve(
             }
             for row in 0..ports {
                 let d = denominator[(row, k)].clone() * factor.clone();
-                let n = numerator[(row, k)].clone() * factor.clone();
                 denominator[(row, col)] -= d;
+            }
+            for row in 0..numerator.nrows() {
+                let n = numerator[(row, k)].clone() * factor.clone();
                 numerator[(row, col)] -= n;
             }
         }
@@ -1279,6 +1288,16 @@ fn renormalize_block(
     renormalize_exact(scattering, references, new_references)
 }
 
+/// Reflection looking from `from` into `to`, and the power-wave transmission
+/// as a significand and exponent so it can be applied before rounding.
+fn reference_step(from: f64, to: f64) -> (f64, (f64, i32)) {
+    let common = frexp(from.max(to)).1;
+    let a = scalbn(to, -common);
+    let b = scalbn(from, -common);
+    let (unit, exponent) = geometric_mean(to, from);
+    ((a - b) / (a + b), (2.0 * unit / (a + b), exponent - common))
+}
+
 /// Returns None when cancellation or scaling calls for exact arithmetic.
 fn renormalize_f64(
     scattering: &ComplexMatrix,
@@ -1301,13 +1320,9 @@ fn renormalize_f64(
     let mut transmission = Vec::with_capacity(ports);
     let mut incident = scattering.clone();
     for (row, (&old, &new)) in references.iter().zip(new_references).enumerate() {
-        let common = frexp(old.max(new)).1;
-        let a = scalbn(old, -common);
-        let b = scalbn(new, -common);
-        let gamma = (a - b) / (a + b);
-        let (unit, exponent) = geometric_mean(old, new);
+        let (gamma, through) = reference_step(new, old);
         reflection.push(gamma);
-        transmission.push((2.0 * unit / (a + b), exponent - common));
+        transmission.push(through);
         incident.row_mut(row).scale_mut(gamma);
         incident[(row, row)].re = gamma.mul_add(scattering[(row, row)].re, 1.0);
     }
@@ -1384,6 +1399,16 @@ fn renormalize_f64(
 }
 
 impl Network {
+    fn check_frequency_axis(&self, other: &Network) -> Result<(), NetworkError> {
+        let (ours, theirs) = (self.frequencies(), other.frequencies());
+        let differing = ours.iter().zip(theirs).position(|(a, b)| a != b);
+        let shorter = ours.len().min(theirs.len());
+        match differing.or((ours.len() != theirs.len()).then_some(shorter)) {
+            Some(sample) => Err(NetworkError::FrequencyAxis { sample }),
+            None => Ok(()),
+        }
+    }
+
     /// Validates and builds a network from one scattering matrix per frequency.
     ///
     /// `frequencies` are hertz, `references` the per-port reference impedances

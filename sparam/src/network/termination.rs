@@ -26,6 +26,8 @@
 //! load on a port that is already an isolated open, does not affect the result
 //! and is not an error.
 
+use nalgebra::DMatrix;
+
 use super::twoport::{finite, quotient};
 use super::{
     right_solve, scale_pow2, validate_matrix, Complex, ComplexMatrix, ConversionStep, Network,
@@ -78,7 +80,7 @@ impl Load {
 }
 
 /// The ports not listed in `terminated`, after checking that list.
-fn remaining_ports(
+pub(super) fn unused_ports(
     ports: usize,
     terminated: impl Iterator<Item = usize>,
 ) -> Result<Vec<usize>, NetworkError> {
@@ -95,7 +97,14 @@ fn remaining_ports(
             Some(keep) => *keep = false,
         }
     }
-    let kept: Vec<_> = (0..ports).filter(|&port| kept[port]).collect();
+    Ok((0..ports).filter(|&port| kept[port]).collect())
+}
+
+pub(super) fn remaining_ports(
+    ports: usize,
+    terminated: impl Iterator<Item = usize>,
+) -> Result<Vec<usize>, NetworkError> {
+    let kept = unused_ports(ports, terminated)?;
     if kept.is_empty() {
         Err(NetworkError::NoPorts)
     } else {
@@ -125,42 +134,64 @@ pub(super) fn connect(
     gamma: &ComplexMatrix,
     step: ConversionStep,
 ) -> Result<ComplexMatrix, NetworkError> {
+    feedback(
+        scattering,
+        kept,
+        joined,
+        gamma,
+        |m| finite(m, step),
+        |n, d| {
+            right_solve(n, d, step, |_, _, value, exponent| {
+                scale_pow2(value, exponent)
+            })
+        },
+    )
+}
+
+/// Reduce the same feedback equations in floating-point power waves or
+/// rational voltage waves. In either basis, prune ports outside a return path.
+pub(super) fn feedback<T: nalgebra::Scalar + num_traits::NumAssign>(
+    scattering: &DMatrix<T>,
+    kept: &[usize],
+    joined: &[usize],
+    gamma: &DMatrix<T>,
+    check: impl Fn(DMatrix<T>) -> Result<DMatrix<T>, NetworkError>,
+    solve: impl FnOnce(DMatrix<T>, DMatrix<T>) -> Result<DMatrix<T>, NetworkError>,
+) -> Result<DMatrix<T>, NetworkError> {
     let block = |rows: &[usize], columns: &[usize]| {
-        ComplexMatrix::from_fn(rows.len(), columns.len(), |i, j| {
-            scattering[(rows[i], columns[j])]
+        DMatrix::from_fn(rows.len(), columns.len(), |i, j| {
+            scattering[(rows[i], columns[j])].clone()
         })
     };
     let direct = block(kept, kept);
-    let back = finite(block(kept, joined) * gamma, step)?;
-    let around = finite(block(joined, joined) * gamma, step)?;
+    let back = check(block(kept, joined) * gamma)?;
+    let around = check(block(joined, joined) * gamma)?;
     let into = block(joined, kept);
 
     // Only ports that a kept excitation reaches and that reach a kept response
     // contribute. The system is block triangular with respect to the rest.
     let count = joined.len();
     let mut reached: Vec<_> = (0..count)
-        .map(|i| into.row(i).iter().any(|&v| v != ZERO))
+        .map(|i| into.row(i).iter().any(|v| !v.is_zero()))
         .collect();
-    spread(&mut reached, |from, to| around[(to, from)] != ZERO);
+    spread(&mut reached, |from, to| !around[(to, from)].is_zero());
     let mut returns: Vec<_> = (0..count)
-        .map(|i| back.column(i).iter().any(|&v| v != ZERO))
+        .map(|i| back.column(i).iter().any(|v| !v.is_zero()))
         .collect();
-    spread(&mut returns, |to, from| around[(to, from)] != ZERO);
+    spread(&mut returns, |to, from| !around[(to, from)].is_zero());
     let active: Vec<_> = (0..count).filter(|&i| reached[i] && returns[i]).collect();
     if active.is_empty() {
         return Ok(direct);
     }
 
     let n = active.len();
-    let denominator = ComplexMatrix::identity(n, n)
-        - ComplexMatrix::from_fn(n, n, |i, j| around[(active[i], active[j])]);
-    let numerator = ComplexMatrix::from_fn(kept.len(), n, |i, j| back[(i, active[j])]);
+    let denominator = DMatrix::identity(n, n)
+        - DMatrix::from_fn(n, n, |i, j| around[(active[i], active[j])].clone());
+    let numerator = DMatrix::from_fn(kept.len(), n, |i, j| back[(i, active[j])].clone());
     // X·(I − S_tt·Γ) = S_kt·Γ
-    let weights = right_solve(numerator, denominator, step, |_, _, value, exponent| {
-        scale_pow2(value, exponent)
-    })?;
-    let into = ComplexMatrix::from_fn(n, kept.len(), |i, j| into[(active[i], j)]);
-    finite(direct + weights * into, step)
+    let weights = solve(numerator, denominator)?;
+    let into = DMatrix::from_fn(n, kept.len(), |i, j| into[(active[i], j)].clone());
+    check(direct + weights * into)
 }
 
 /// Terminates ports of one scattering matrix with reflection coefficients,

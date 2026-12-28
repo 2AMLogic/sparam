@@ -326,6 +326,68 @@ fn conversions_agree_with_scikit_rf() {
 }
 
 #[test]
+fn port_connections_agree_with_scikit_rf() {
+    if skipped("port_connections_agree_with_scikit_rf") {
+        return;
+    }
+    let mut random = Sequence(48);
+    let mut four_port = |references: &[f64]| {
+        Network::new(
+            vec![1.0e9, 2.0e9, 3.0e9],
+            references.to_vec(),
+            (0..SAMPLES).map(|_| random.matrix(4, 0.15)).collect(),
+        )
+        .unwrap()
+    };
+    let a = four_port(&[25.0, 50.0, 15.0, 35.0]);
+    let b = four_port(&[100.0, 90.0, 65.0, 75.0]);
+    let pairs = [(3, 0), (1, 2)];
+    for (mode, networks, wires, result) in [
+        (
+            "connect",
+            vec![&a, &b],
+            &pairs[..],
+            a.connect(&b, &pairs).unwrap(),
+        ),
+        (
+            "innerconnect",
+            vec![&a],
+            &pairs[..1],
+            a.inner_connect(3, 0).unwrap(),
+        ),
+    ] {
+        let mut request = format!("{SAMPLES}\n");
+        push_numbers(&mut request, a.frequencies());
+        for network in networks {
+            writeln!(request, "{}", network.port_count()).unwrap();
+            push_numbers(&mut request, network.reference_impedances());
+            push_matrices(&mut request, network.matrices());
+        }
+        writeln!(request, "{}", wires.len()).unwrap();
+        for (p, q) in wires {
+            writeln!(request, "{p} {q}").unwrap();
+        }
+        let mut numbers = oracle(mode, &request).into_iter();
+        let ports = result.port_count();
+        let references: Vec<_> = numbers.by_ref().take(ports).collect();
+        assert_eq!(result.reference_impedances(), references);
+        let expected = read_matrices(&mut numbers, SAMPLES, ports);
+        assert_eq!(numbers.next(), None, "oracle output is too long");
+        for (sample, (ours, theirs)) in result.matrices().iter().zip(expected).enumerate() {
+            assert!(
+                theirs.iter().all(|v| v.is_finite()),
+                "{mode} sample {sample}"
+            );
+            let error = relative_error(ours, &theirs);
+            assert!(
+                error <= CONVERSION_TOLERANCE,
+                "{mode} sample {sample}: relative error {error:e}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_wrong_convention_on_the_oracle_side_is_rejected() {
     if skipped("a_wrong_convention_on_the_oracle_side_is_rejected") {
         return;

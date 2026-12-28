@@ -1,6 +1,6 @@
 """Run scikit-rf as an external oracle for the tests of sparam.
 
-Usage: scikit_rf_oracle.py {convert|fit} < request > response
+Usage: scikit_rf_oracle.py {convert|connect|innerconnect|fit} < request > response
 
 Requests and responses are whitespace-separated text. A matrix is N*N
 "real imaginary" pairs in row-major order, rows being response ports.
@@ -11,6 +11,14 @@ with OP one of s2z, s2y, z2s, y2s, renorm, se2gmm. new_z0 is read by renorm,
 and by se2gmm, which takes N // 2 pairs of adjacent ports and fails unless
 new_z0 are the mixed-mode references scikit-rf arrives at.
 The response holds the SAMPLES result matrices of every record in order.
+
+connect or innerconnect: one record
+    SAMPLES  frequency_hz[SAMPLES]
+    one network (innerconnect) or two (connect), each N z0[N] matrix[SAMPLES]
+    PAIRS (port_a port_b)[PAIRS]
+The response gives the remaining references and scattering matrices in input
+port order, A before B. Supply at least one pair (one for innerconnect),
+using original, zero-based indices.
 
 fit: one record of admittance samples
     N SAMPLES REAL_POLES POLE_PAIRS  z0[N]  frequency_hz[SAMPLES]  matrix[SAMPLES]
@@ -94,6 +102,42 @@ def convert(tokens):
             raise ValueError(f"unknown operation {operation!r}")
 
 
+def connection(tokens, inner):
+    samples, = tokens.integers(1)
+    hz = tokens.reals(samples)
+
+    def network(prefix):
+        ports, = tokens.integers(1)
+        z0 = tokens.reals(ports)
+        net = skrf.Network(
+            f=hz, f_unit="hz", s=tokens.matrices(samples, ports), z0=z0, s_def=S_DEF
+        )
+        net.port_names = [f"{prefix}{i}" for i in range(ports)]
+        return net
+
+    a = network("a")
+    b = a if inner else network("b")
+    count, = tokens.integers(1)
+    if count < 1 or (inner and count != 1):
+        raise ValueError("invalid number of port pairs")
+    pairs = [tokens.integers(2) for _ in range(count)]
+    if not tokens.done():
+        raise ValueError("trailing data in request")
+    joined = {name for p, q in pairs for name in (a.port_names[p], b.port_names[q])}
+    original = a.port_names if inner else a.port_names + b.port_names
+    result = a
+    for i, (p, q) in enumerate(pairs):
+        if i == 0 and not inner:
+            result = skrf.network.connect(a, p, b, q)
+        else:
+            left = result.port_names.index(a.port_names[p])
+            right = result.port_names.index(b.port_names[q])
+            result = skrf.network.innerconnect(result, left, right)
+    order = [result.port_names.index(name) for name in original if name not in joined]
+    print(*result.z0[0, order].real)
+    write(result.s[:, order, :][:, :, order])
+
+
 def fit(tokens):
     ports, samples, real_poles, pole_pairs = tokens.integers(4)
     z0 = tokens.reals(ports)
@@ -129,4 +173,9 @@ def fit(tokens):
 
 
 if __name__ == "__main__":
-    {"convert": convert, "fit": fit}[sys.argv[1]](Tokens(sys.stdin.read()))
+    mode = sys.argv[1]
+    tokens = Tokens(sys.stdin.read())
+    if mode in ("connect", "innerconnect"):
+        connection(tokens, inner=(mode == "innerconnect"))
+    else:
+        {"convert": convert, "fit": fit}[mode](tokens)

@@ -1,4 +1,4 @@
-//! Two-port parameters and composition, port termination and mixed-mode
+//! Two-port parameters and composition, N-port connections, termination and mixed-mode
 //! transforms of `sparam::network`.
 //!
 //! Expected values come from circuit analysis written out here (nodal, mesh and
@@ -179,6 +179,13 @@ fn cascade_matches_nodal_analysis_and_the_abcd_product() {
         let first = network(&ra, s_of_y(&a.y(), &ra));
         let second = network(&rb, s_of_y(&b.y(), &rb));
         let chain = first.cascade(&second).unwrap();
+        let connected = first.connect(&second, &[(1, 0)]).unwrap();
+        assert_network(
+            &connected,
+            chain.reference_impedances(),
+            &chain.matrices()[0],
+            "connect vs cascade",
+        );
 
         // Nodes [input, joint, output]; the joint carries no external current.
         let (ya, yb) = (a.y(), b.y());
@@ -280,6 +287,165 @@ fn four_port_z() -> ComplexMatrix {
 }
 
 const REFERENCES: [f64; 4] = [50.0, 75.0, 30.0, 100.0];
+
+/// For external currents I and one loop current J per wire, the original
+/// port currents are E·I + L·J. Voltage continuity gives Lᵀ·Z·(E·I + L·J) = 0.
+fn wired_z(z: &ComplexMatrix, kept: &[usize], pairs: &[(usize, usize)]) -> ComplexMatrix {
+    let mut external = ComplexMatrix::zeros(z.nrows(), kept.len());
+    for (column, &port) in kept.iter().enumerate() {
+        external[(port, column)] = real(1.0);
+    }
+    let mut loops = ComplexMatrix::zeros(z.nrows(), pairs.len());
+    for (column, &(p, q)) in pairs.iter().enumerate() {
+        loops[(p, column)] = real(1.0);
+        loops[(q, column)] = real(-1.0);
+    }
+    let loop_voltages = loops.transpose() * z;
+    let loop_currents = (&loop_voltages * &loops)
+        .lu()
+        .solve(&(loop_voltages * &external))
+        .unwrap();
+    external.transpose() * z * (external - loops * loop_currents)
+}
+
+#[test]
+fn crossed_four_port_connections_match_voltage_and_current_continuity() {
+    let za = four_port_z();
+    let zb = za.transpose().scale(1.5);
+    let a = network(&REFERENCES, s_of_z(&za, &REFERENCES));
+    let mut z = ComplexMatrix::zeros(8, 8);
+    z.view_mut((0, 0), (4, 4)).copy_from(&za);
+    z.view_mut((4, 4), (4, 4)).copy_from(&zb);
+
+    // Join A3 to B0 and A0 to B2. Keep A1, A2, B1, B3.
+    let refs = [75.0, 30.0, 80.0, 20.0];
+    let expected = s_of_z(&wired_z(&z, &[1, 2, 5, 7], &[(3, 4), (0, 6)]), &refs);
+    for rb in [[35.0, 80.0, 60.0, 20.0], [0.1, 80.0, 60.0, 20.0]] {
+        let b = network(&rb, s_of_z(&zb, &rb));
+        for pairs in [[(3, 0), (0, 2)], [(0, 2), (3, 0)]] {
+            assert_network(
+                &a.connect(&b, &pairs).unwrap(),
+                &refs,
+                &expected,
+                "crossed joints",
+            );
+        }
+    }
+}
+
+#[test]
+fn inner_connection_matches_voltage_and_current_continuity() {
+    let z = four_port_z();
+    let whole = network(&REFERENCES, s_of_z(&z, &REFERENCES));
+    let refs = [75.0, 100.0];
+    let expected = s_of_z(&wired_z(&z, &[1, 3], &[(2, 0)]), &refs);
+    for (p, q) in [(2, 0), (0, 2)] {
+        assert_network(
+            &whole.inner_connect(p, q).unwrap(),
+            &refs,
+            &expected,
+            "inner joint",
+        );
+    }
+}
+
+#[test]
+fn an_empty_connection_is_disjoint_and_one_side_can_be_fully_connected() {
+    let z = four_port_z();
+    let s = s_of_z(&z, &REFERENCES);
+    let a = network(&REFERENCES, s.clone());
+    let matched = network(&[30.0], ComplexMatrix::zeros(1, 1));
+    let mut disjoint = ComplexMatrix::zeros(5, 5);
+    disjoint.view_mut((0, 0), (4, 4)).copy_from(&s);
+    assert_network(
+        &a.connect(&matched, &[]).unwrap(),
+        &[50.0, 75.0, 30.0, 100.0, 30.0],
+        &disjoint,
+        "disjoint",
+    );
+    let kept = [0, 1, 3];
+    let expected = ComplexMatrix::from_fn(3, 3, |i, j| s[(kept[i], kept[j])]);
+    for reduced in [
+        a.connect(&matched, &[(2, 0)]),
+        matched.connect(&a, &[(0, 2)]),
+    ] {
+        assert_network(
+            &reduced.unwrap(),
+            &[50.0, 75.0, 100.0],
+            &expected,
+            "matched load",
+        );
+    }
+}
+
+#[test]
+fn an_open_load_reflects_fully_across_a_large_reference_step() {
+    let (o, one) = (real(0.0), real(1.0));
+    let thru = network(&[50.0; 2], from_rows(&[[o, one], [one, o]]));
+    for reference in [1e-20, f64::from_bits(1), f64::MAX] {
+        let open = network(&[reference], diag(&[one]));
+        let both = thru.connect(&open, &[]).unwrap();
+        for result in [
+            thru.connect(&open, &[(1, 0)]),
+            open.connect(&thru, &[(0, 1)]),
+            both.inner_connect(1, 2),
+            both.inner_connect(2, 1),
+        ] {
+            assert_network(
+                &result.unwrap(),
+                &[50.0],
+                &diag(&[one]),
+                "open through a wire",
+            );
+        }
+    }
+}
+
+#[test]
+fn only_feedback_on_a_path_between_surviving_ports_can_be_singular() {
+    let (o, one) = (real(0.0), real(1.0));
+    // The A1–B1 wire closes a floating loop of two open ports. A separate
+    // wire between A0 and B0 still carries power between the external ports.
+    let stage = network(
+        &[50.0; 3],
+        from_rows(&[[o, o, one], [o, one, o], [one, o, o]]),
+    );
+    let thru = from_rows(&[[o, one], [one, o]]);
+    assert_network(
+        &stage.connect(&stage, &[(1, 1), (0, 0)]).unwrap(),
+        &[50.0; 2],
+        &thru,
+        "isolated loop",
+    );
+    let mut s = ComplexMatrix::identity(4, 4);
+    s.view_mut((0, 0), (2, 2)).copy_from(&thru);
+    assert_network(
+        &network(&[50.0; 4], s).inner_connect(3, 2).unwrap(),
+        &[50.0; 2],
+        &thru,
+        "isolated inner loop",
+    );
+
+    let left = network(&[50.0; 2], from_rows(&[[o, one], [one, one]]));
+    for joint_reference in [50.0, 75.0, 1e-20] {
+        let right = Network::new(
+            FREQUENCIES.to_vec(),
+            vec![joint_reference, 50.0],
+            vec![thru.clone(), from_rows(&[[one, one], [one, o]])],
+        )
+        .unwrap();
+        let both = left.connect(&right, &[]).unwrap();
+        for result in [left.connect(&right, &[(1, 0)]), both.inner_connect(1, 2)] {
+            assert_eq!(
+                result.unwrap_err(),
+                NetworkError::Singular {
+                    step: ConversionStep::Connection,
+                    sample: Some(1),
+                }
+            );
+        }
+    }
+}
 
 /// Impedance matrix of the ports `kept` when each port of `loaded` carries an
 /// impedance, so that `V_t = −Z_L·I_t`.
@@ -724,6 +890,7 @@ fn invalid_ports_counts_and_axes_are_errors() {
     let short = Network::new(vec![1.0e9], vec![50.0; 2], matrices[..1].to_vec()).unwrap();
     for other in [shifted, short] {
         for result in [
+            two.connect(&other, &[(0, 1)]),
             two.cascade(&other),
             two.series(&other),
             two.parallel(&other),
@@ -752,6 +919,25 @@ fn invalid_ports_counts_and_axes_are_errors() {
     assert_eq!(
         two.terminate(&[(0, Load::Open), (1, Load::Open)])
             .unwrap_err(),
+        NetworkError::NoPorts
+    );
+    for result in [
+        four.connect(&two, &[(4, 0)]),
+        two.connect(&four, &[(0, 4)]),
+        four.inner_connect(1, 4),
+    ] {
+        assert_eq!(result.unwrap_err(), out_of_range);
+    }
+    for result in [
+        four.connect(&two, &[(1, 0), (1, 1)]),
+        two.connect(&four, &[(0, 1), (1, 1)]),
+        four.inner_connect(1, 1),
+    ] {
+        assert_eq!(result.unwrap_err(), duplicate);
+    }
+    assert_eq!(two.inner_connect(0, 1).unwrap_err(), NetworkError::NoPorts);
+    assert_eq!(
+        two.connect(&two, &[(0, 1), (1, 0)]).unwrap_err(),
         NetworkError::NoPorts
     );
     for load in [
@@ -878,6 +1064,18 @@ fn singular_and_overflowing_operations_are_errors() {
         huge.terminate(&[(1, Load::Reflection(one))]).unwrap_err(),
         NetworkError::NonFiniteResult { .. }
     ));
+    for result in [
+        huge.connect(&huge, &[(1, 0)]),
+        huge.connect(&huge, &[]).unwrap().inner_connect(1, 2),
+    ] {
+        assert_eq!(
+            result.unwrap_err(),
+            NetworkError::NonFiniteResult {
+                step: ConversionStep::Connection,
+                sample: Some(0),
+            }
+        );
+    }
     let message = left.cascade(&right).unwrap_err().to_string();
     assert!(message.contains("cascade") && message.contains("sample 0"));
 }
