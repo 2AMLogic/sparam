@@ -23,6 +23,24 @@ Every module is tested against analytical / synthetic cases with known exact
 answers and differentially checked against `scikit-rf` (BSD-3-Clause) and `ngspice` AC/transient sweeps run as external black-box oracles — sharing zero
 oracle source code.
 
+### The `scikit-rf` check
+
+[`sparam/tests/scikit_rf_oracle.rs`](sparam/tests/scikit_rf_oracle.rs) runs
+`scikit-rf` 2.3.0 as a separate process and compares the S/Z/Y conversions,
+reference renormalization (1 to 4 ports, real references) and the rational
+admittance fit with it. CI requires it on `ubuntu-24.04`; the `ngspice` checks
+are not written yet. With Python 3.12 or later, from the repository root:
+
+```sh
+python3 -m venv target/oracle-venv
+target/oracle-venv/bin/python -m pip install -r sparam/tests/oracle/requirements.txt
+SPARAM_REQUIRE_SKRF=1 SPARAM_ORACLE_PYTHON="$PWD/target/oracle-venv/bin/python" \
+    cargo test -p sparam --test scikit_rf_oracle
+```
+
+Without `SPARAM_REQUIRE_SKRF=1` these tests pass when `scikit-rf` is not
+available and print `SKIPPED` on stderr.
+
 ## Licence
 
 MIT. See [`LICENSE`](LICENSE) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
