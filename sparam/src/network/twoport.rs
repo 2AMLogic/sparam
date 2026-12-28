@@ -247,13 +247,7 @@ impl Network {
                 });
             }
         }
-        let (ours, theirs) = (self.frequencies(), other.frequencies());
-        let differing = ours.iter().zip(theirs).position(|(a, b)| a != b);
-        let shorter = ours.len().min(theirs.len());
-        match differing.or((ours.len() != theirs.len()).then_some(shorter)) {
-            Some(sample) => Err(NetworkError::FrequencyAxis { sample }),
-            None => Ok(()),
-        }
+        self.check_frequency_axis(other)
     }
 
     fn compose(
