@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod oracle;
+
 use sparam::network::{Complex, ComplexMatrix};
 
 pub const TOLERANCE: f64 = 1e-12;

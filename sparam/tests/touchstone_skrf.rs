@@ -1,13 +1,12 @@
-//! Optional differential check against scikit-rf, run as a black box. It is
-//! skipped, with a message, unless the interpreter can import `skrf`. Set
-//! `SPARAM_SKRF_PYTHON` to choose the interpreter (default `python3`).
+//! Differential check against scikit-rf using the repository's
+//! `SPARAM_ORACLE_PYTHON` and `SPARAM_REQUIRE_SKRF` settings.
 
 mod common;
 
 use std::path::PathBuf;
-use std::process::Command;
 
 use common::c;
+use common::oracle::{python, skipped};
 use sparam::touchstone::{read_file, write_file, Format, FrequencyUnit, WriteOptions};
 
 /// Prints `port_count`, then per sample the frequency in hertz and S row-major.
@@ -21,13 +20,7 @@ for f, s in zip(n.f, n.s):
 
 #[test]
 fn scikit_rf_reads_the_same_networks() {
-    let python = std::env::var("SPARAM_SKRF_PYTHON").unwrap_or_else(|_| "python3".into());
-    let available = Command::new(&python)
-        .args(["-I", "-c", "import skrf"])
-        .output()
-        .is_ok_and(|output| output.status.success());
-    if !available {
-        eprintln!("skipped: {python} cannot import skrf");
+    if skipped("scikit_rf_reads_the_same_networks") {
         return;
     }
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/touchstone_v1");
@@ -51,11 +44,7 @@ fn scikit_rf_reads_the_same_networks() {
                 unit: FrequencyUnit::MHz,
             };
             write_file(&path, &ours, options).unwrap();
-            let output = Command::new(&python)
-                .args(["-I", "-c", SCRIPT])
-                .arg(&path)
-                .output()
-                .unwrap();
+            let output = python().args(["-c", SCRIPT]).arg(&path).output().unwrap();
             assert!(
                 output.status.success(),
                 "{name}: {}",

@@ -437,9 +437,15 @@ fn parse_option_line(text: &str, line: usize, ports: usize) -> Result<OptionLine
 }
 
 fn polar(magnitude: f64, degrees: f64) -> Complex<f64> {
-    // Reducing first is exact and keeps large angles accurate.
-    let radians = (degrees % 360.0) * (PI / 180.0);
-    Complex::new(magnitude * radians.cos(), magnitude * radians.sin())
+    // Preserve the exact zeros on each axis. Even a tiny spurious component
+    // can turn a singular Y or Z conversion into a finite result.
+    match degrees % 360.0 {
+        0.0 => Complex::new(magnitude, 0.0),
+        90.0 | -270.0 => Complex::new(0.0, magnitude),
+        180.0 | -180.0 => Complex::new(-magnitude, 0.0),
+        270.0 | -90.0 => Complex::new(0.0, -magnitude),
+        angle => Complex::from_polar(magnitude, angle.to_radians()),
+    }
 }
 
 fn entry(
@@ -773,7 +779,17 @@ fn pair(format: Format, value: Complex<f64>) -> Result<(f64, f64), TouchstoneErr
         Format::Ri => (value.re, value.im),
         Format::Ma => (value.norm(), degrees()),
         Format::Db if value.norm() == 0.0 => (ZERO_DB, 0.0),
-        Format::Db => (20.0 * value.norm().log10(), degrees()),
+        Format::Db => {
+            let db = 20.0 * value.norm().log10();
+            // The nearest dB encoding of MAX can round above the range of
+            // 10^(dB/20). The adjacent lower encoding decodes to a finite value.
+            let db = if db == 20.0 * f64::MAX.log10() {
+                db.next_down()
+            } else {
+                db
+            };
+            (db, degrees())
+        }
     };
     if first.is_finite() && second.is_finite() {
         Ok((first, second))
@@ -795,22 +811,26 @@ pub fn write_string(data: &Touchstone, options: WriteOptions) -> Result<String, 
     let ports = network.port_count();
     let references = network.reference_impedances();
     let WriteOptions { format, unit } = options;
-    let frequencies = file_frequencies(network.frequencies().iter().copied(), unit, "network")?;
-    let noise_frequencies = file_frequencies(
-        data.noise.iter().map(|point| point.frequency_hz),
-        unit,
-        "noise",
-    )?;
-    if let Some(&first) = noise_frequencies.first() {
+    let network_hz = network.frequencies();
+    if let Some(first) = data.noise.first() {
         if ports != 2 {
             return Err(unwritable("noise data is only defined for two-ports"));
         }
-        if frequencies.last().is_some_and(|&highest| first > highest) {
+        if network_hz
+            .last()
+            .is_some_and(|&highest| first.frequency_hz > highest)
+        {
             return Err(unwritable(
                 "noise data starts above the highest network frequency",
             ));
         }
     }
+    let frequencies = file_frequencies(network_hz.iter().copied(), unit, "network")?;
+    let noise_frequencies = file_frequencies(
+        data.noise.iter().map(|point| point.frequency_hz),
+        unit,
+        "noise",
+    )?;
 
     // `{:?}` of an f64 is the shortest text that reads back to the same value,
     // with an exponent where that is shorter. Writing to a String cannot fail.

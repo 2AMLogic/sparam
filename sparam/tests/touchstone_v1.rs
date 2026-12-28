@@ -6,7 +6,7 @@ mod common;
 use std::path::PathBuf;
 
 use common::{assert_close, c, from_rows, real, TOLERANCE};
-use sparam::network::{Complex, ComplexMatrix, Network};
+use sparam::network::{Complex, ComplexMatrix, Network, NetworkError};
 use sparam::touchstone::{
     parse, port_count_from_path, read_file, write_file, write_string, Format, FrequencyUnit,
     NoisePoint, Touchstone, TouchstoneError, WriteOptions,
@@ -179,6 +179,53 @@ fn normalized_y_data_with_20_and_200_ohm_references() {
     );
 }
 
+#[test]
+fn singular_conversions_agree_in_ri_ma_and_db() {
+    for (format, pair) in [("RI", "-1 0"), ("MA", "1 180"), ("DB", "0 -180")] {
+        for parameter in ["Y", "Z"] {
+            let text = format!("# Hz {parameter} {format} R 50\n1 {pair}");
+            assert!(
+                matches!(
+                    parse(&text, 1),
+                    Err(TouchstoneError::Conversion {
+                        line: 2,
+                        error: NetworkError::Singular { .. }
+                    })
+                ),
+                "{text}"
+            );
+        }
+        let text = format!("# Hz S {format} R 50\n1 {pair}");
+        let short = parse(&text, 1).unwrap().network;
+        assert!(
+            matches!(short.to_admittance(), Err(NetworkError::Singular { .. })),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn polar_angles_preserve_exact_axes_and_nearby_phases() {
+    for (angle, expected) in [
+        (360, real(1.0)),
+        (-270, c(0.0, 1.0)),
+        (540, real(-1.0)),
+        (270, c(0.0, -1.0)),
+    ] {
+        let text = format!("# Hz S MA\n1 1 {angle}");
+        assert_eq!(
+            parse(&text, 1).unwrap().network.matrices()[0][(0, 0)],
+            expected
+        );
+    }
+    for angle in [180.0_f64.next_down(), 180.0_f64.next_up()] {
+        let text = format!("# Hz S MA\n1 1 {angle}");
+        let value = parse(&text, 1).unwrap().network.matrices()[0][(0, 0)];
+        assert_eq!(value.re, -1.0);
+        assert!((180.0 - angle) * value.im > 0.0, "{angle}: {value}");
+    }
+}
+
 fn point(frequency_hz: f64, nf_min_db: f64, gamma_opt: Complex<f64>, rn_ohms: f64) -> NoisePoint {
     NoisePoint {
         frequency_hz,
@@ -329,6 +376,37 @@ fn zero_entries_written_as_db_stay_finite() {
         parse(&text, 1).unwrap().network.matrices()[0][(0, 0)],
         c(0.0, 0.0)
     );
+}
+
+#[test]
+fn largest_finite_magnitude_round_trips_in_db() {
+    let data = one_port(&[1.0], real(f64::MAX));
+    let options = WriteOptions {
+        format: Format::Db,
+        unit: FrequencyUnit::Hz,
+    };
+    let text = write_string(&data, options).unwrap();
+    let back = parse(&text, 1).unwrap().network.matrices()[0][(0, 0)];
+    assert!((back.re / f64::MAX - 1.0).abs() <= TOLERANCE);
+    assert_eq!(back.im, 0.0);
+}
+
+#[test]
+fn first_noise_frequency_is_checked_in_hertz_for_every_output_unit() {
+    let mut file = parse("# Hz S RI\n1000000 0 0 0 0 0 0 0 0\n1000000 1 0 0 1", 2).unwrap();
+    let highest = file.network.frequencies()[0];
+    for unit in UNITS {
+        let options = WriteOptions {
+            format: Format::Ri,
+            unit,
+        };
+        file.noise[0].frequency_hz = highest;
+        let text = write_string(&file, options).unwrap();
+        assert_eq!(parse(&text, 2).unwrap().noise, file.noise);
+
+        file.noise[0].frequency_hz = highest.next_up();
+        assert!(refused(&file, options).contains("above the highest"));
+    }
 }
 
 fn refused(data: &Touchstone, options: WriteOptions) -> String {
