@@ -101,6 +101,13 @@
 //! exists, and stays defined where `Z` does not: an open (`S = I`) renormalizes
 //! to `S′ = I`.
 //!
+//! # Operations on networks
+//!
+//! Each lives in its own submodule, with its conventions documented there:
+//! [`twoport`] (ABCD and T parameters; cascade, series and parallel
+//! composition), [`termination`] (port termination and reduction) and
+//! [`mixed_mode`] (4-port single-ended to differential and common modes).
+//!
 //! # References
 //!
 //! * D. M. Pozar, *Microwave Engineering*, 4th ed. Wiley, 2012, §4.1–4.3.
@@ -112,6 +119,10 @@
 //!   which are valid for complex source impedances," *IEEE Trans. Microw. Theory
 //!   Techn.*, vol. 42, no. 2, pp. 205–211, 1994. Only the real-reference case is
 //!   implemented.
+
+pub mod mixed_mode;
+pub mod termination;
+pub mod twoport;
 
 use std::fmt;
 
@@ -143,6 +154,27 @@ pub enum ConversionStep {
     AdmittanceToImpedance,
     /// Renormalization to new references; inverts `B·S + A`.
     Renormalization,
+    /// Scattering to chain (ABCD) parameters; divides by `S21`.
+    ScatteringToAbcd,
+    /// Chain (ABCD) to scattering parameters; divides by the reference-weighted
+    /// sum of `A`, `B`, `C` and `D`.
+    AbcdToScattering,
+    /// Scattering to wave transfer (T) parameters; divides by `S21`.
+    ScatteringToTransfer,
+    /// Wave transfer (T) to scattering parameters; divides by `T22`.
+    TransferToScattering,
+    /// Cascade of two 2-ports; inverts `I − S_tt·Γ` over the joined ports.
+    Cascade,
+    /// Sum of the impedance matrices of a series composition; inverts nothing.
+    SeriesComposition,
+    /// Sum of the admittance matrices of a parallel composition; inverts nothing.
+    ParallelComposition,
+    /// Reflection coefficient of a load impedance; divides by `Z_L + Z0`.
+    LoadReflection,
+    /// Port termination; inverts `I − S_tt·Γ` over the terminated ports.
+    Termination,
+    /// Single-ended to mixed-mode transform; inverts nothing.
+    MixedMode,
 }
 
 impl ConversionStep {
@@ -155,6 +187,16 @@ impl ConversionStep {
             Self::ImpedanceToAdmittance => "Z → Y conversion",
             Self::AdmittanceToImpedance => "Y → Z conversion",
             Self::Renormalization => "reference renormalization",
+            Self::ScatteringToAbcd => "S → ABCD conversion",
+            Self::AbcdToScattering => "ABCD → S conversion",
+            Self::ScatteringToTransfer => "S → T conversion",
+            Self::TransferToScattering => "T → S conversion",
+            Self::Cascade => "cascade",
+            Self::SeriesComposition => "series composition",
+            Self::ParallelComposition => "parallel composition",
+            Self::LoadReflection => "load reflection coefficient",
+            Self::Termination => "port termination",
+            Self::MixedMode => "mixed-mode transform",
         }
     }
 
@@ -167,6 +209,13 @@ impl ConversionStep {
             Self::ImpedanceToAdmittance => "Z",
             Self::AdmittanceToImpedance => "Y",
             Self::Renormalization => "B·S + A",
+            Self::ScatteringToAbcd | Self::ScatteringToTransfer => "S21",
+            Self::AbcdToScattering => "A·√(Z2/Z1) + B/√(Z1·Z2) + C·√(Z1·Z2) + D·√(Z1/Z2)",
+            Self::TransferToScattering => "T22",
+            Self::Cascade | Self::Termination => "I − S_tt·Γ",
+            Self::LoadReflection => "Z_L + Z0",
+            // These only add, so they never report a singular matrix.
+            Self::SeriesComposition | Self::ParallelComposition | Self::MixedMode => "none",
         }
     }
 }
@@ -240,6 +289,45 @@ pub enum NetworkError {
         step: ConversionStep,
         /// 0-based index of the offending sample, if the data is sampled.
         sample: Option<usize>,
+    },
+    /// An operation needs a network with a particular number of ports.
+    PortCount {
+        /// Ports the operation needs.
+        expected: usize,
+        /// Ports the network or matrix has.
+        actual: usize,
+    },
+    /// A port index is not smaller than the port count.
+    PortIndex {
+        /// The offending 0-based index.
+        port: usize,
+        /// Number of ports.
+        port_count: usize,
+    },
+    /// A port is listed more than once.
+    DuplicatePort {
+        /// 0-based index of the repeated port.
+        port: usize,
+    },
+    /// Two networks to be composed are not sampled at the same frequencies.
+    FrequencyAxis {
+        /// 0-based index of the first sample that differs, or that only one
+        /// of the two networks has.
+        sample: usize,
+    },
+    /// A load is not finite.
+    LoadValue {
+        /// 0-based index of the port the load was meant for.
+        port: usize,
+    },
+    /// The two ports of a mixed-mode pair have different references.
+    PairReference {
+        /// 0-based index of the offending pair.
+        pair: usize,
+        /// Reference of the positive port in ohms.
+        positive: f64,
+        /// Reference of the negative port in ohms.
+        negative: f64,
     },
 }
 
@@ -320,6 +408,25 @@ impl fmt::Display for NetworkError {
                 "{} produced a value outside the finite f64 range{}",
                 step.description(),
                 at_sample(*sample)
+            ),
+            Self::PortCount { expected, actual } => write!(
+                f,
+                "the operation needs {}, but received {actual}",
+                count(*expected, "port", "ports")
+            ),
+            Self::PortIndex { port, port_count } => write!(
+                f,
+                "port index {port} is out of range for {}",
+                count(*port_count, "port", "ports")
+            ),
+            Self::DuplicatePort { port } => write!(f, "port {port} is listed more than once"),
+            Self::FrequencyAxis { sample } => {
+                write!(f, "frequency axes differ at frequency sample {sample}")
+            }
+            Self::LoadValue { port } => write!(f, "the load of port {port} is not finite"),
+            Self::PairReference { pair, positive, negative } => write!(
+                f,
+                "ports of mixed-mode pair {pair} have different references: {positive} and {negative} ohms; renormalize first"
             ),
         }
     }
@@ -567,7 +674,8 @@ fn right_solve(
         rhs_exponents.push(exponent);
     }
     denominator.transpose_mut();
-    numerator.transpose_mut();
+    // The numerator may have any number of rows.
+    let mut numerator = numerator.transpose();
     let tolerance =
         ports as f64 * f64::EPSILON * denominator.iter().map(|v| v.norm()).fold(0.0, f64::max);
     let lu = denominator.clone().lu();
@@ -589,7 +697,7 @@ fn right_solve(
         lu.solve_mut(&mut residual);
         numerator += residual;
     }
-    numerator.transpose_mut();
+    let mut numerator = numerator.transpose();
     for (row, &exponent) in rhs_exponents.iter().enumerate() {
         for column in 0..ports {
             let value = &mut numerator[(row, column)];

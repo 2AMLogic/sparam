@@ -1,0 +1,624 @@
+//! Two-port parameters and composition, port termination and mixed-mode
+//! transforms of `sparam::network`.
+//!
+//! Expected values come from circuit analysis written out here (nodal, mesh and
+//! voltage/current definitions) and turned into scattering matrices by this
+//! file's own `S = F⁻¹ (Z − Z0) (Z + Z0)⁻¹ F`, not by the library's conversions.
+
+mod common;
+
+use common::{assert_close, c, from_rows, real};
+use sparam::network::mixed_mode::{mixed_mode_s, PortPair};
+use sparam::network::termination::{terminate_s, Load};
+use sparam::network::twoport::{abcd_to_s, abcd_to_t, s_to_abcd, s_to_t, t_to_abcd, t_to_s};
+use sparam::network::{Complex, ComplexMatrix, ConversionStep, Network, NetworkError};
+
+type C = Complex<f64>;
+
+const FREQUENCIES: [f64; 2] = [1.0e9, 2.0e9];
+
+fn diag(values: &[C]) -> ComplexMatrix {
+    ComplexMatrix::from_fn(values.len(), values.len(), |i, j| {
+        if i == j {
+            values[i]
+        } else {
+            real(0.0)
+        }
+    })
+}
+
+/// `S` of a circuit with impedance matrix `z` against `references`.
+fn s_of_z(z: &ComplexMatrix, references: &[f64]) -> ComplexMatrix {
+    let z0 = diag(&references.iter().map(|&r| real(r)).collect::<Vec<_>>());
+    let f = diag(
+        &references
+            .iter()
+            .map(|&r| real(r.sqrt()))
+            .collect::<Vec<_>>(),
+    );
+    f.clone().try_inverse().unwrap() * (z - &z0) * (z + &z0).try_inverse().unwrap() * f
+}
+
+fn s_of_y(y: &ComplexMatrix, references: &[f64]) -> ComplexMatrix {
+    s_of_z(&y.clone().try_inverse().unwrap(), references)
+}
+
+/// A network with the same matrix at every frequency.
+fn network(references: &[f64], matrix: ComplexMatrix) -> Network {
+    Network::new(
+        FREQUENCIES.to_vec(),
+        references.to_vec(),
+        vec![matrix; FREQUENCIES.len()],
+    )
+    .unwrap()
+}
+
+fn assert_network(actual: &Network, references: &[f64], expected: &ComplexMatrix, what: &str) {
+    assert_eq!(actual.frequencies(), FREQUENCIES, "{what}");
+    assert_eq!(actual.reference_impedances(), references, "{what}");
+    for matrix in actual.matrices() {
+        assert_close(matrix, expected, what);
+    }
+}
+
+/// Π network with shunt admittances `ya`, `yc`, series `yb`, and a current
+/// source `gm·V1` drawn out of node 2, which makes it non-reciprocal.
+#[derive(Clone, Copy)]
+struct Pi {
+    ya: C,
+    yb: C,
+    yc: C,
+    gm: C,
+}
+
+impl Pi {
+    fn y(self) -> ComplexMatrix {
+        from_rows(&[
+            [self.ya + self.yb, -self.yb],
+            [self.gm - self.yb, self.yb + self.yc],
+        ])
+    }
+
+    /// From `I = Y·V` solved for `V1`, `I1` in terms of `V2`, `−I2`.
+    fn abcd(self) -> ComplexMatrix {
+        let y = self.y();
+        let [y11, y12, y21, y22] = [y[(0, 0)], y[(0, 1)], y[(1, 0)], y[(1, 1)]];
+        from_rows(&[
+            [-y22 / y21, -real(1.0) / y21],
+            [-(y11 * y22 - y12 * y21) / y21, -y11 / y21],
+        ])
+    }
+}
+
+fn first_pi() -> Pi {
+    Pi {
+        ya: c(0.01, 0.004),
+        yb: c(0.02, -0.01),
+        yc: c(0.003, 0.012),
+        gm: c(0.05, -0.002),
+    }
+}
+
+fn second_pi() -> Pi {
+    Pi {
+        ya: c(0.007, -0.003),
+        yb: c(0.011, 0.015),
+        yc: c(0.025, 0.001),
+        gm: c(-0.008, 0.006),
+    }
+}
+
+#[test]
+fn abcd_and_t_round_trip_an_asymmetric_non_reciprocal_two_port() {
+    for references in [[50.0, 50.0], [50.0, 75.0], [120.0, 10.0]] {
+        let pi = first_pi();
+        let s = s_of_y(&pi.y(), &references);
+        assert!((s[(0, 1)] - s[(1, 0)]).norm() > 0.1);
+
+        let abcd = s_to_abcd(&s, &references).unwrap();
+        assert_close(&abcd, &pi.abcd(), "S → ABCD against nodal analysis");
+        assert_close(
+            &abcd_to_s(&pi.abcd(), &references).unwrap(),
+            &s,
+            "ABCD → S against nodal analysis",
+        );
+        let t = s_to_t(&s).unwrap();
+        assert_close(&t_to_s(&t).unwrap(), &s, "S → T → S");
+        assert_close(&abcd_to_t(&abcd, &references).unwrap(), &t, "ABCD → T");
+        assert_close(&t_to_abcd(&t, &references).unwrap(), &abcd, "T → ABCD");
+
+        // The defining relation [b1; a1] = T·[a2; b2].
+        let a = from_rows(&[[c(0.3, -0.2)], [c(-0.5, 0.7)]]);
+        let b = &s * &a;
+        let port1 = from_rows(&[[b[0]], [a[0]]]);
+        let port2 = from_rows(&[[a[1]], [b[1]]]);
+        assert_close(&(&t * port2), &port1, "T wave ordering");
+    }
+}
+
+#[test]
+fn thru_series_impedance_and_shunt_admittance_have_textbook_abcd() {
+    let (z, y) = (c(30.0, 40.0), c(0.01, -0.02));
+    for [z1, z2] in [[50.0, 50.0], [50.0, 75.0]] {
+        let root = f64::sqrt(z1 * z2);
+        // Matched-source analysis of each element between the two references.
+        let sum = real(z1 + z2);
+        let thru = from_rows(&[
+            [real(z2 - z1) / sum, real(2.0 * root) / sum],
+            [real(2.0 * root) / sum, real(z1 - z2) / sum],
+        ]);
+        let total = z + z1 + z2;
+        let series = from_rows(&[
+            [(z + z2 - z1) / total, real(2.0 * root) / total],
+            [real(2.0 * root) / total, (z + z1 - z2) / total],
+        ]);
+        let (g1, g2) = (1.0 / z1, 1.0 / z2);
+        let total = y + g1 + g2;
+        let through = real(2.0 / root) / total;
+        let shunt = from_rows(&[
+            [(real(g1 - g2) - y) / total, through],
+            [through, (real(g2 - g1) - y) / total],
+        ]);
+        let (one, zero) = (real(1.0), real(0.0));
+        for (s, abcd) in [
+            (thru, from_rows(&[[one, zero], [zero, one]])),
+            (series, from_rows(&[[one, z], [zero, one]])),
+            (shunt, from_rows(&[[one, zero], [y, one]])),
+        ] {
+            assert_close(&s_to_abcd(&s, &[z1, z2]).unwrap(), &abcd, "element ABCD");
+            assert_close(&abcd_to_s(&abcd, &[z1, z2]).unwrap(), &s, "element S");
+        }
+    }
+}
+
+#[test]
+fn cascade_matches_nodal_analysis_and_the_abcd_product() {
+    let (a, b) = (first_pi(), second_pi());
+    // The facing references are equal in the first case only.
+    for (ra, rb) in [([50.0, 75.0], [75.0, 25.0]), ([50.0, 75.0], [60.0, 25.0])] {
+        let first = network(&ra, s_of_y(&a.y(), &ra));
+        let second = network(&rb, s_of_y(&b.y(), &rb));
+        let chain = first.cascade(&second).unwrap();
+
+        // Nodes [input, joint, output]; the joint carries no external current.
+        let (ya, yb) = (a.y(), b.y());
+        let joint = ya[(1, 1)] + yb[(0, 0)];
+        let column = [ya[(0, 1)], yb[(1, 0)]];
+        let row = [ya[(1, 0)], yb[(0, 1)]];
+        let ends = diag(&[ya[(0, 0)], yb[(1, 1)]]);
+        let total = ComplexMatrix::from_fn(2, 2, |i, j| ends[(i, j)] - column[i] * row[j] / joint);
+        let references = [ra[0], rb[1]];
+        assert_network(&chain, &references, &s_of_y(&total, &references), "cascade");
+
+        let product = s_to_abcd(&first.matrices()[0], &ra).unwrap()
+            * s_to_abcd(&second.matrices()[0], &rb).unwrap();
+        assert_close(
+            &s_to_abcd(&chain.matrices()[0], &references).unwrap(),
+            &product,
+            "ABCD of the chain",
+        );
+        if ra[1] == rb[0] {
+            let product =
+                s_to_t(&first.matrices()[0]).unwrap() * s_to_t(&second.matrices()[0]).unwrap();
+            assert_close(
+                &s_to_t(&chain.matrices()[0]).unwrap(),
+                &product,
+                "T of the chain",
+            );
+        }
+    }
+}
+
+#[test]
+fn cascade_needs_no_transmission() {
+    // Two isolated one-ports side by side: S21 = 0 in both stages.
+    let first = network(&[50.0, 50.0], diag(&[c(0.2, 0.1), real(0.5)]));
+    let second = network(&[50.0, 50.0], diag(&[real(0.25), c(0.0, -0.4)]));
+    let chain = first.cascade(&second).unwrap();
+    assert_network(
+        &chain,
+        &[50.0, 50.0],
+        &diag(&[c(0.2, 0.1), c(0.0, -0.4)]),
+        "isolating cascade",
+    );
+    // Facing opens with nothing coupled to the joint do not matter.
+    let open = network(&[50.0, 50.0], diag(&[real(1.0), real(1.0)]));
+    assert_network(
+        &open.cascade(&open).unwrap(),
+        &[50.0, 50.0],
+        &diag(&[real(1.0), real(1.0)]),
+        "floating joint",
+    );
+}
+
+#[test]
+fn parallel_composition_matches_the_summed_circuit() {
+    let (a, b) = (first_pi(), second_pi());
+    let total = Pi {
+        ya: a.ya + b.ya,
+        yb: a.yb + b.yb,
+        yc: a.yc + b.yc,
+        gm: a.gm + b.gm,
+    };
+    let (ra, rb) = ([50.0, 75.0], [30.0, 90.0]);
+    let combined = network(&ra, s_of_y(&a.y(), &ra))
+        .parallel(&network(&rb, s_of_y(&b.y(), &rb)))
+        .unwrap();
+    assert_network(&combined, &ra, &s_of_y(&total.y(), &ra), "parallel");
+}
+
+#[test]
+fn series_composition_matches_the_circuit_with_a_common_leg() {
+    // A T network with a transresistance, in series with a shunt impedance:
+    // the latter joins the common leg of the T.
+    let (za, zb, zc, rm, zs) = (
+        c(20.0, 5.0),
+        c(35.0, -10.0),
+        c(60.0, 15.0),
+        c(25.0, 3.0),
+        c(12.0, 40.0),
+    );
+    let tee = from_rows(&[[za + zc, zc], [zc + rm, zb + zc]]);
+    let leg = from_rows(&[[zs, zs], [zs, zs]]);
+    let total = from_rows(&[[za + zc + zs, zc + zs], [zc + rm + zs, zb + zc + zs]]);
+    let (ra, rb) = ([50.0, 75.0], [30.0, 90.0]);
+    let combined = network(&ra, s_of_z(&tee, &ra))
+        .series(&network(&rb, s_of_z(&leg, &rb)))
+        .unwrap();
+    assert_network(&combined, &ra, &s_of_z(&total, &ra), "series");
+}
+
+/// A non-reciprocal 4-port with no symmetry at all.
+fn four_port_z() -> ComplexMatrix {
+    let mut z = ComplexMatrix::from_fn(4, 4, |i, j| {
+        c(3.0 + (2 * i + j) as f64, (i as f64 - 1.5 * j as f64) * 2.0)
+    });
+    for (i, extra) in [60.0, 85.0, 45.0, 110.0].into_iter().enumerate() {
+        z[(i, i)] += real(extra);
+    }
+    z
+}
+
+const REFERENCES: [f64; 4] = [50.0, 75.0, 30.0, 100.0];
+
+/// Impedance matrix of the ports `kept` when each port of `loaded` carries an
+/// impedance, so that `V_t = −Z_L·I_t`.
+fn reduced_z(z: &ComplexMatrix, kept: &[usize], loaded: &[(usize, C)]) -> ComplexMatrix {
+    let ports: Vec<_> = loaded.iter().map(|&(p, _)| p).collect();
+    let block = |rows: &[usize], columns: &[usize]| {
+        ComplexMatrix::from_fn(rows.len(), columns.len(), |i, j| z[(rows[i], columns[j])])
+    };
+    let loads = diag(&loaded.iter().map(|&(_, z)| z).collect::<Vec<_>>());
+    block(kept, kept)
+        - block(kept, &ports)
+            * (block(&ports, &ports) + loads).try_inverse().unwrap()
+            * block(&ports, kept)
+}
+
+/// Loads to apply, the ports they leave, and the same loads in ohms.
+type Case<'a> = (&'a [(usize, Load)], &'a [usize], &'a [(usize, C)]);
+
+#[test]
+fn termination_matches_circuit_analysis_and_keeps_port_order() {
+    let z = four_port_z();
+    let whole = network(&REFERENCES, s_of_z(&z, &REFERENCES));
+    let load = c(15.0, -55.0);
+    // Matched, short and an arbitrary impedance, two ports at once and in
+    // either order.
+    let cases: [Case; 4] = [
+        (
+            &[(2, Load::Matched), (0, Load::Matched)],
+            &[1, 3],
+            &[(2, real(30.0)), (0, real(50.0))],
+        ),
+        (&[(1, Load::Short)], &[0, 2, 3], &[(1, real(0.0))]),
+        (
+            &[(3, Load::Impedance(load)), (1, Load::Short)],
+            &[0, 2],
+            &[(3, load), (1, real(0.0))],
+        ),
+        (&[(0, Load::Impedance(load))], &[1, 2, 3], &[(0, load)]),
+    ];
+    for (loads, kept, impedances) in cases {
+        let references: Vec<_> = kept.iter().map(|&p| REFERENCES[p]).collect();
+        let expected = s_of_z(&reduced_z(&z, kept, impedances), &references);
+        let reduced = whole.terminate(loads).unwrap();
+        assert_network(&reduced, &references, &expected, "termination");
+    }
+
+    // An open port carries no current: its row and column of Z just drop out.
+    let kept = [0, 1, 3];
+    let open = ComplexMatrix::from_fn(3, 3, |i, j| z[(kept[i], kept[j])]);
+    let references = [50.0, 75.0, 100.0];
+    assert_network(
+        &whole.terminate(&[(2, Load::Open)]).unwrap(),
+        &references,
+        &s_of_z(&open, &references),
+        "open",
+    );
+
+    // A reflection coefficient is the same load as its impedance.
+    let gamma = (load - 30.0) / (load + 30.0);
+    let by_gamma = whole.terminate(&[(2, Load::Reflection(gamma))]).unwrap();
+    let by_impedance = whole.terminate(&[(2, Load::Impedance(load))]).unwrap();
+    for (a, b) in by_gamma.matrices().iter().zip(by_impedance.matrices()) {
+        assert_close(a, b, "Γ and Z_L");
+    }
+    assert_eq!(whole.terminate(&[]).unwrap(), whole);
+}
+
+#[test]
+fn termination_of_a_resistive_divider() {
+    // The 6 dB divider: three Z0/3 resistors in a star.
+    let (o, h) = (real(0.0), real(0.5));
+    let divider = from_rows(&[[o, h, h], [h, o, h], [h, h, o]]);
+    let open = terminate_s(&divider, &[(2, real(1.0))]).unwrap();
+    let (q, t) = (real(0.25), real(0.75));
+    assert_close(&open, &from_rows(&[[q, t], [t, q]]), "open third arm");
+    let one = terminate_s(&divider, &[(2, real(1.0)), (1, real(-1.0))]).unwrap();
+    // Port 0 sees Z0/3 + (Z0/3 ∥ ∞) with port 1 shorted: 2·Z0/3, Γ = −1/5.
+    assert_close(&one, &from_rows(&[[real(-0.2)]]), "one port left");
+}
+
+/// Mixed-mode impedance matrix from the voltage and current definitions.
+fn mixed_z(z: &ComplexMatrix, pairs: [PortPair; 2]) -> ComplexMatrix {
+    // V_m = P·V and I_m = Q·I, so Z_m = P·Z·Q⁻¹.
+    let (mut p, mut q) = (ComplexMatrix::zeros(4, 4), ComplexMatrix::zeros(4, 4));
+    for (k, pair) in pairs.into_iter().enumerate() {
+        let (plus, minus) = (pair.positive, pair.negative);
+        p[(k, plus)] = real(1.0);
+        p[(k, minus)] = real(-1.0);
+        q[(k, plus)] = real(0.5);
+        q[(k, minus)] = real(-0.5);
+        p[(k + 2, plus)] = real(0.5);
+        p[(k + 2, minus)] = real(0.5);
+        q[(k + 2, plus)] = real(1.0);
+        q[(k + 2, minus)] = real(1.0);
+    }
+    p * z * q.try_inverse().unwrap()
+}
+
+#[test]
+fn mixed_mode_matches_voltage_and_current_definitions() {
+    let z = four_port_z();
+    for (pairs, references, modes) in [
+        (
+            [(0, 1), (2, 3)],
+            [50.0, 50.0, 75.0, 75.0],
+            [100.0, 150.0, 25.0, 37.5],
+        ),
+        (
+            [(3, 1), (0, 2)],
+            [30.0, 80.0, 30.0, 80.0],
+            [160.0, 60.0, 40.0, 15.0],
+        ),
+    ] {
+        let pairs = pairs.map(|(positive, negative)| PortPair { positive, negative });
+        let single = network(&references, s_of_z(&z, &references));
+        let mixed = single.to_mixed_mode(pairs).unwrap();
+        assert_network(
+            &mixed,
+            &modes,
+            &s_of_z(&mixed_z(&z, pairs), &modes),
+            "mixed mode",
+        );
+    }
+}
+
+/// Series impedances `zp` from port 0 to 2 and `zn` from port 1 to 3, uncoupled.
+fn two_lines(zp: C, zn: C) -> (ComplexMatrix, ComplexMatrix, ComplexMatrix) {
+    let line = |z: C| {
+        let total = z + 100.0;
+        from_rows(&[
+            [z / total, real(100.0) / total],
+            [real(100.0) / total, z / total],
+        ])
+    };
+    let (p, n) = (line(zp), line(zn));
+    let mut s = ComplexMatrix::zeros(4, 4);
+    for i in 0..2 {
+        for j in 0..2 {
+            s[(2 * i, 2 * j)] = p[(i, j)];
+            s[(2 * i + 1, 2 * j + 1)] = n[(i, j)];
+        }
+    }
+    (s, p, n)
+}
+
+#[test]
+fn mixed_mode_conversion_appears_only_with_asymmetry() {
+    let pairs = [(0, 1), (2, 3)].map(|(positive, negative)| PortPair { positive, negative });
+    for (zp, zn) in [
+        (c(20.0, 30.0), c(20.0, 30.0)),
+        (c(20.0, 30.0), c(5.0, 90.0)),
+    ] {
+        let (s, p, n) = two_lines(zp, zn);
+        let mixed = mixed_mode_s(&s, &[50.0; 4], pairs).unwrap();
+        let block = |row, column| mixed.view((row, column), (2, 2)).into_owned();
+        let mean = (&p + &n).scale(0.5);
+        let difference = (&p - &n).scale(0.5);
+        assert_close(&block(0, 0), &mean, "Sdd");
+        assert_close(&block(2, 2), &mean, "Scc");
+        assert_close(&block(0, 2), &difference, "Sdc");
+        assert_close(&block(2, 0), &difference, "Scd");
+        assert_eq!(difference.norm() > 0.1, zp != zn);
+    }
+}
+
+#[test]
+fn invalid_ports_counts_and_axes_are_errors() {
+    let two = network(&[50.0, 50.0], diag(&[real(0.1), real(0.2)]));
+    let four = network(&REFERENCES, s_of_z(&four_port_z(), &REFERENCES));
+    let count = |expected, actual| NetworkError::PortCount { expected, actual };
+
+    assert_eq!(two.cascade(&four).unwrap_err(), count(2, 4));
+    assert_eq!(four.series(&two).unwrap_err(), count(2, 4));
+    assert_eq!(four.parallel(&two).unwrap_err(), count(2, 4));
+    let three = ComplexMatrix::identity(3, 3);
+    assert_eq!(s_to_abcd(&three, &[50.0; 3]).unwrap_err(), count(2, 3));
+    assert_eq!(abcd_to_s(&three, &[50.0; 3]).unwrap_err(), count(2, 3));
+    assert_eq!(s_to_t(&three).unwrap_err(), count(2, 3));
+    assert_eq!(t_to_s(&three).unwrap_err(), count(2, 3));
+
+    let matrices = two.matrices().to_vec();
+    let shifted = Network::new(vec![1.0e9, 3.0e9], vec![50.0; 2], matrices.clone()).unwrap();
+    let short = Network::new(vec![1.0e9], vec![50.0; 2], matrices[..1].to_vec()).unwrap();
+    for other in [shifted, short] {
+        for result in [
+            two.cascade(&other),
+            two.series(&other),
+            two.parallel(&other),
+        ] {
+            assert_eq!(
+                result.unwrap_err(),
+                NetworkError::FrequencyAxis { sample: 1 }
+            );
+        }
+    }
+
+    let out_of_range = NetworkError::PortIndex {
+        port: 4,
+        port_count: 4,
+    };
+    let duplicate = NetworkError::DuplicatePort { port: 1 };
+    assert_eq!(
+        four.terminate(&[(4, Load::Open)]).unwrap_err(),
+        out_of_range
+    );
+    assert_eq!(
+        four.terminate(&[(1, Load::Open), (1, Load::Short)])
+            .unwrap_err(),
+        duplicate
+    );
+    assert_eq!(
+        two.terminate(&[(0, Load::Open), (1, Load::Open)])
+            .unwrap_err(),
+        NetworkError::NoPorts
+    );
+    for load in [
+        Load::Impedance(c(f64::INFINITY, 0.0)),
+        Load::Reflection(c(0.0, f64::NAN)),
+    ] {
+        assert_eq!(
+            four.terminate(&[(2, load)]).unwrap_err(),
+            NetworkError::LoadValue { port: 2 }
+        );
+    }
+    assert_eq!(
+        terminate_s(&three, &[(0, real(f64::NAN))]).unwrap_err(),
+        NetworkError::LoadValue { port: 0 }
+    );
+
+    let pairs =
+        |a, b, c, d| [(a, b), (c, d)].map(|(positive, negative)| PortPair { positive, negative });
+    let good = pairs(0, 1, 2, 3);
+    assert_eq!(two.to_mixed_mode(good).unwrap_err(), count(4, 2));
+    assert_eq!(
+        mixed_mode_s(&three, &[50.0; 3], good).unwrap_err(),
+        count(4, 3)
+    );
+    assert_eq!(
+        four.to_mixed_mode(pairs(0, 1, 2, 4)).unwrap_err(),
+        out_of_range
+    );
+    assert_eq!(
+        four.to_mixed_mode(pairs(0, 1, 1, 3)).unwrap_err(),
+        duplicate
+    );
+    assert_eq!(
+        four.to_mixed_mode(good).unwrap_err(),
+        NetworkError::PairReference {
+            pair: 0,
+            positive: 50.0,
+            negative: 75.0
+        }
+    );
+    let huge = network(&[f64::MAX; 4], ComplexMatrix::zeros(4, 4));
+    assert!(matches!(
+        huge.to_mixed_mode(good).unwrap_err(),
+        NetworkError::ReferenceValue { port: 0, .. }
+    ));
+}
+
+#[test]
+fn singular_and_overflowing_operations_are_errors() {
+    let singular = |step, sample| NetworkError::Singular { step, sample };
+    let isolated = diag(&[real(0.0), real(0.0)]);
+    assert_eq!(
+        s_to_abcd(&isolated, &[50.0; 2]).unwrap_err(),
+        singular(ConversionStep::ScatteringToAbcd, None)
+    );
+    assert_eq!(
+        s_to_t(&isolated).unwrap_err(),
+        singular(ConversionStep::ScatteringToTransfer, None)
+    );
+    assert_eq!(
+        t_to_s(&isolated).unwrap_err(),
+        singular(ConversionStep::TransferToScattering, None)
+    );
+    assert_eq!(
+        abcd_to_s(&isolated, &[50.0; 2]).unwrap_err(),
+        singular(ConversionStep::AbcdToScattering, None)
+    );
+
+    // Forward transmission so small that the results leave the f64 range.
+    let faint = from_rows(&[[real(0.0), real(0.0)], [real(5e-324), real(0.0)]]);
+    for error in [
+        s_to_abcd(&faint, &[50.0; 2]).unwrap_err(),
+        s_to_t(&faint).unwrap_err(),
+    ] {
+        assert!(matches!(error, NetworkError::NonFiniteResult { .. }));
+    }
+    // A small but representable transmission is not lost in |S21|².
+    let small = from_rows(&[[real(0.0), real(0.0)], [real(1e-200), real(0.0)]]);
+    let t = s_to_t(&small).unwrap();
+    assert!((t[(1, 1)].re * 1e-200 - 1.0).abs() < 1e-12);
+
+    // Matched at the outer ports, total reflection on both sides of the joint,
+    // and transmission into it: the wave there grows without bound.
+    let (o, h, one) = (real(0.0), real(0.5), real(1.0));
+    let left = network(&[50.0; 2], from_rows(&[[o, h], [h, one]]));
+    let right = network(&[50.0; 2], from_rows(&[[one, h], [h, o]]));
+    assert_eq!(
+        left.cascade(&right).unwrap_err(),
+        singular(ConversionStep::Cascade, Some(0))
+    );
+    assert_eq!(
+        left.terminate(&[(1, Load::Open)]).unwrap_err(),
+        singular(ConversionStep::Termination, Some(0))
+    );
+    assert_eq!(
+        left.terminate(&[(1, Load::Impedance(real(-50.0)))])
+            .unwrap_err(),
+        singular(ConversionStep::LoadReflection, None)
+    );
+
+    // A thru has neither Z nor Y.
+    let thru = network(&[50.0; 2], from_rows(&[[o, one], [one, o]]));
+    assert_eq!(
+        thru.series(&thru).unwrap_err(),
+        singular(ConversionStep::ScatteringToImpedance, Some(0))
+    );
+    assert_eq!(
+        thru.parallel(&thru).unwrap_err(),
+        singular(ConversionStep::ScatteringToAdmittance, Some(0))
+    );
+    assert_network(
+        &thru.cascade(&thru).unwrap(),
+        &[50.0; 2],
+        &from_rows(&[[o, one], [one, o]]),
+        "thru cascade",
+    );
+
+    let huge = network(&[50.0; 2], from_rows(&[[o, real(1e200)], [real(1e200), o]]));
+    assert!(matches!(
+        huge.cascade(&huge).unwrap_err(),
+        NetworkError::NonFiniteResult { .. }
+    ));
+    assert!(matches!(
+        huge.terminate(&[(1, Load::Reflection(one))]).unwrap_err(),
+        NetworkError::NonFiniteResult { .. }
+    ));
+    let message = left.cascade(&right).unwrap_err().to_string();
+    assert!(message.contains("cascade") && message.contains("sample 0"));
+}
