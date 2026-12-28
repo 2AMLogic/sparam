@@ -10,7 +10,7 @@ plan in [`README.md`](README.md) §The plan, every module tested against cases
 with known exact answers and checked differentially against `scikit-rf` and
 `ngspice` run as external black-box oracles.
 
-Status as of 2026-12-28, `main` @ `bd91ffb`. This file orders the work. It is
+Status as of 2026-12-28, `main` @ `b85533e`. This file orders the work. It is
 not the plan itself, which is [`README.md`](README.md) §The plan, nor the rules,
 which are in [`CLAUDE.md`](CLAUDE.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 Scope and acceptance criteria of record live in the issues linked below.
@@ -30,6 +30,7 @@ Done and on `main`:
 - N-port network model, S/Y/Z conversions and reference renormalization (#5).
 - Touchstone 1.x reader and writer, including noise data (#6).
 - Two-port composition, port reduction and four-port mixed-mode transforms (#7).
+- Pairwise port connections within and between networks (#48).
 - Stable reciprocal rational admittance fits (#9).
 - Continuous-frequency passivity verification of fitted models (#10).
 - Passivity repair by residue perturbation (#11).
@@ -47,7 +48,6 @@ Not on `main`:
 
 - **Touchstone v2.0 with per-port references** (#8). Being built. It is the
   last open child of #1, which is plan items 1 and 2.
-- **Connect networks with any number of ports** (#48). Being built.
 - **Mixed-mode conversion for any number of differential pairs** (#49). Being
   built.
 

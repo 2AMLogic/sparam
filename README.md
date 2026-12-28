@@ -16,7 +16,7 @@ All of it is library API of the [`sparam`](sparam/src/lib.rs) crate.
 
 | Module | Provides |
 |---|---|
-| `network` | S/Y/Z conversions and reference renormalization for N ports |
+| `network` | S/Y/Z conversions, reference renormalization and pairwise port connections for N ports |
 | `network::twoport` | ABCD and T parameters; two-port cascade, series and parallel connection |
 | `network::termination` | Port termination and reduction |
 | `network::mixed_mode` | Differential and common modes of a four-port |
@@ -39,8 +39,8 @@ All of it is library API of the [`sparam`](sparam/src/lib.rs) crate.
 - The reader rejects Touchstone 2.0 keywords (#8), H and G parameters, and Y or
   Z data with unequal per-port references.
 - Reference impedances are real and positive.
-- Cascade, series and parallel connection take two-ports only (#48), and both
-  networks need exactly the same frequency list (#50).
+- Cascade, series and parallel composition take two-ports only. Operations
+  combining two networks need exactly the same frequency list (#50).
 - Mixed-mode conversion takes a four-port with exactly two port pairs (#49).
 - The fit is of admittance, so the data must have an admittance matrix at every
   sample, and it must be reciprocal.
@@ -84,7 +84,7 @@ These are the goals of the project, not a list of features. [Status](#status)
 says what exists, and [`ROADMAP.md`](ROADMAP.md) what is open.
 
 1. **Licence gate and Touchstone v1.1 / v2.0 (`.s1p`–`.sNp`) parser/writer.** Lossless RI/MA/DB and Hz/kHz/MHz/GHz handling with per-port reference impedances `Z0`, differentially verified against `scikit-rf`.
-2. **N-port network algebra and cascade operations.** Exact S/Y/Z/ABCD/T matrix conversions, port renormalization, de-embedding, series/parallel/cascade composition, and mixed-mode differential/common-mode (`Sdd`, `Scc`, `Sdc`) transforms.
+2. **N-port network algebra and cascade operations.** Exact S/Y/Z/ABCD/T matrix conversions, port renormalization, de-embedding, series/parallel/cascade composition, pairwise port connections, and mixed-mode differential/common-mode (`Sdd`, `Scc`, `Sdc`) transforms.
 3. **Physicality and RF figure-of-merit JSON analyzer.** Singular-value (`sigma_max(S) <= 1`) and Hamiltonian passivity scan, reciprocity symmetry, Kramers-Kronig causality residual, Rollett `K`/`mu` stability, and inductor/transformer `L(f)`, `Q(f)`, `SRF`, and `k(f)` extraction.
 4. **Gustavsen-Semlyen rational vector fitting.** Pole relocation, real/complex conjugate pole-residue identification, and residue perturbation passivity enforcement.
 5. **Equivalent passive SPICE subcircuit emission.** Synthesize standard SPICE RLC / Foster / Cauer netlists matching fitted `Y(s)`/`Z(s)` across frequency and verified stable in `ngspice` and `capsaicin` AC + transient runs.
@@ -101,9 +101,10 @@ black-box oracle that shares no source code with `sparam`. The plan adds
 [`sparam/tests/scikit_rf_oracle.rs`](sparam/tests/scikit_rf_oracle.rs) and
 [`sparam/tests/touchstone_skrf.rs`](sparam/tests/touchstone_skrf.rs) run
 `scikit-rf` 2.3.0 as a separate process. They compare the S/Z/Y conversions,
-reference renormalization (1 to 4 ports, real references), the rational
-admittance fit and Touchstone 1.x files with it. CI requires it on
-`ubuntu-24.04`. With Python 3.12 or later, from the repository root:
+reference renormalization (1 to 4 ports, real references), four-port network
+connections, the rational admittance fit and Touchstone 1.x files with it. CI
+requires it on `ubuntu-24.04`. With Python 3.12 or later, from the repository
+root:
 
 ```sh
 python3 -m venv target/oracle-venv
