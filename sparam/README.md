@@ -1,5 +1,10 @@
 # sparam
 
-A from-scratch, MIT-licensed Rust library and CLI for N-port Touchstone (`.sNp`) S-parameter networks — network conversions, passivity/causality/stability verification, spiral-inductor figure extraction, and passivity-enforced SPICE macromodel synthesis.
+A from-scratch, MIT-licensed Rust library for N-port Touchstone (`.sNp`)
+S-parameter networks: Touchstone 1.x files, network conversions, rational
+admittance fits, passivity verification of fitted models, SPICE subcircuits for
+verified passive models and a causality residual for sampled data. There is no
+command-line tool yet, and nothing is released.
 
-See the [workspace README](../README.md) for the architecture and plan.
+See the [workspace README](../README.md) for the status, limits, an example and
+the plan.

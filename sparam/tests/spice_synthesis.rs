@@ -35,7 +35,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use nalgebra::{DMatrix, DVector};
@@ -447,6 +447,37 @@ fn a_passive_model_needing_a_negative_capacitor_is_refused() {
     check_nodal(&text, &noise, &[1.0e8, 1.0e9], &pins(2));
 }
 
+#[test]
+fn a_slow_pole_does_not_excuse_a_negative_capacitor() {
+    let identity = ComplexMatrix::identity(2, 2);
+    // A residue of 1e9 also makes the admittance near the pole huge.
+    for residue in [1.0e-2, 1.0e9] {
+        let model = RationalAdmittance::new(
+            vec![c(-1.0, 0.0)],
+            vec![&identity * c(residue, 0.0)],
+            RealMatrix::from_diagonal_element(2, 2, 1.0e-2),
+            RealMatrix::from_row_slice(2, 2, &[2.0e-12, 1.0e-12, 1.0e-12, 2.0e-12]),
+        )
+        .unwrap();
+        assert_eq!(
+            refusal(&model),
+            SpiceError::Capacitance {
+                row: 0,
+                column: 1,
+                value: -1.0e-12
+            }
+        );
+    }
+}
+
+#[test]
+fn rounding_noise_in_an_otherwise_zero_e_is_left_out() {
+    let model = direct_only(&[1.0e-3], &[-1.0e-27]);
+    let text = emit_subcircuit(&model, "noise", 1.0e9).unwrap();
+    assert!(!text.lines().any(|line| line.starts_with('C')));
+    check_nodal(&text, &model, &[1.0e8, 1.0e9], &pins(1));
+}
+
 /// The vectors of an ASCII raw file, by lower-case name.
 fn read_raw(text: &str) -> BTreeMap<String, Vec<Complex<f64>>> {
     let header = |key: &str| {
@@ -477,26 +508,40 @@ fn read_raw(text: &str) -> BTreeMap<String, Vec<Complex<f64>>> {
     names.into_iter().zip(vectors).collect()
 }
 
-/// Runs a deck; `None` when the executable does not exist.
+/// A new directory for the decks and results of one simulator check, so that
+/// overlapping runs of this test never share a file.
+fn scratch_directory() -> PathBuf {
+    let parent = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("spice_synthesis");
+    std::fs::create_dir_all(&parent).unwrap();
+    for attempt in 0.. {
+        let directory = parent.join(format!("{}_{attempt}", std::process::id()));
+        match std::fs::create_dir(&directory) {
+            Ok(()) => return directory,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("cannot create {}: {error}", directory.display()),
+        }
+    }
+    unreachable!()
+}
+
+/// Runs a deck in `directory`; `None` when the executable does not exist.
 fn simulate(
     program: &str,
     options: &[&str],
+    directory: &Path,
     label: &str,
     deck: &str,
 ) -> Option<BTreeMap<String, Vec<Complex<f64>>>> {
-    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("spice_synthesis");
-    std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join(format!("{label}.cir"));
     let raw = directory.join(format!("{label}.raw"));
     std::fs::write(&path, deck).unwrap();
-    let _ = std::fs::remove_file(&raw);
     let output = Command::new(program)
         .args(options)
         .args(["-b", "-r"])
         .arg(&raw)
         .arg(&path)
         .env("SPICE_ASCIIRAWFILE", "1")
-        .current_dir(&directory)
+        .current_dir(directory)
         .output();
     let output = match output {
         Ok(output) => output,
@@ -518,6 +563,8 @@ fn check_simulator(fixture: &Fixture, tag: &str, program: &str, options: &[&str]
     let ports = fixture.model.ports();
     let nodes: Vec<String> = (1..=ports).map(|port| format!("n{port}")).collect();
     let instance = format!("X1 {} 0 {}", nodes.join(" "), fixture.name);
+    // Kept when a check fails, for inspection.
+    let directory = scratch_directory();
     let mut columns = Vec::new();
     for driven in 0..ports {
         let sources: String = (0..ports)
@@ -533,7 +580,8 @@ fn check_simulator(fixture: &Fixture, tag: &str, program: &str, options: &[&str]
             fixture.band.1
         );
         let label = format!("{tag}_{}_ac{}", fixture.name, driven + 1);
-        let Some(vectors) = simulate(program, options, &label, &deck) else {
+        let Some(vectors) = simulate(program, options, &directory, &label, &deck) else {
+            std::fs::remove_dir_all(&directory).unwrap();
             return false;
         };
         columns.push(vectors);
@@ -572,7 +620,7 @@ fn check_simulator(fixture: &Fixture, tag: &str, program: &str, options: &[&str]
             step.max_step
         );
         let label = format!("{tag}_{}_step{}", fixture.name, driven + 1);
-        let vectors = simulate(program, options, &label, &deck).unwrap();
+        let vectors = simulate(program, options, &directory, &label, &deck).unwrap();
         let time = &vectors["time"];
         assert!((time.last().unwrap().re / step.stop - 1.0).abs() < 1.0e-6);
 
@@ -601,6 +649,7 @@ fn check_simulator(fixture: &Fixture, tag: &str, program: &str, options: &[&str]
             );
         }
     }
+    std::fs::remove_dir_all(&directory).unwrap();
     true
 }
 

@@ -16,7 +16,10 @@
 //!    capacitance matrix). A passive model outside this set, for example one
 //!    with `E = [[2, 1], [1, 2]]` pF, is refused with
 //!    [`SpiceError::Capacitance`]. A branch that is negative by no more than
-//!    the verifier's tolerance on `E` (rounding noise of a fit) is left out.
+//!    `δ = `[`RELATIVE_TOLERANCE`]`·max(‖E‖, ‖Y(jΩ)‖/Ω)` is taken as rounding
+//!    noise of a fit and left out, with `Ω` `2π` times the supplied maximum
+//!    frequency. Leaving it out changes an entry of `Y(jω)` by at most `ω·δ`
+//!    per such branch.
 //!
 //! There is no further restriction on the port count, the poles (real or
 //! conjugate pairs), or the signs of `D` and the residues.
@@ -59,9 +62,7 @@
 
 use std::fmt::{self, Write as _};
 
-use crate::passivity::{
-    verify_passivity, PassivityError, PassivityReport, Verdict, RELATIVE_TOLERANCE,
-};
+use crate::passivity::{verify_passivity, PassivityError, Verdict, RELATIVE_TOLERANCE};
 use crate::vecfit::{RationalAdmittance, RealMatrix};
 
 /// Resistance level `R₀` of the state nodes, in ohm.
@@ -225,24 +226,22 @@ fn pole_terms(netlist: &mut Netlist, model: &RationalAdmittance) -> Result<(), S
     Ok(())
 }
 
-/// The largest negative capacitance that counts as rounding noise, the
-/// verifier's own tolerance on `E`.
-fn capacitance_tolerance(
-    model: &RationalAdmittance,
-    report: &PassivityReport,
-    max_sample_frequency_hz: f64,
-) -> f64 {
-    let largest = model
-        .poles()
-        .iter()
-        .map(|pole| pole.norm())
-        .fold(0.0, f64::max);
-    let band = if largest > 0.0 {
-        largest
-    } else {
-        TAU * max_sample_frequency_hz
-    };
-    (RELATIVE_TOLERANCE * model.proportional().norm()).max(report.tolerance / band)
+/// The largest negative capacitance that counts as rounding noise: one whose
+/// susceptance at the top of the band is negligible next to the admittance
+/// there, or that is negligible next to `E` itself.
+///
+/// The verifier's tolerance on `E` is not used: it scales with the admittance
+/// near the slowest pole, which can be far larger than the admittance in band.
+fn capacitance_tolerance(model: &RationalAdmittance, max_sample_frequency_hz: f64) -> f64 {
+    let in_band = model.evaluate(max_sample_frequency_hz).norm() / (TAU * max_sample_frequency_hz);
+    let scale = model.proportional().norm();
+    // An overflowing evaluation must not widen the allowance without bound.
+    RELATIVE_TOLERANCE
+        * if in_band.is_finite() {
+            scale.max(in_band)
+        } else {
+            scale
+        }
 }
 
 /// Verifies `model` and emits it as the subcircuit `name`.
@@ -308,7 +307,7 @@ pub fn emit_subcircuit(
     capacitors(
         &mut netlist,
         model.proportional(),
-        capacitance_tolerance(model, &report, max_sample_frequency_hz),
+        capacitance_tolerance(model, max_sample_frequency_hz),
     )?;
     pole_terms(&mut netlist, model)?;
     let _ = writeln!(netlist.text, ".ENDS {name}");

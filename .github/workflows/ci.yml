@@ -62,6 +62,25 @@ jobs:
           echo "SPARAM_ORACLE_PYTHON=${venv}/bin/python" >> "$GITHUB_ENV"
           echo "SPARAM_REQUIRE_SKRF=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace
+      - name: Check and run the README example
+        working-directory: sparam
+        shell: bash
+        run: |
+          sed -n '/^## Example$/,/^## /p' ../README.md |
+            sed -n '/^```rust$/,/^```$/{ /^```/d; p; }' |
+            diff -u examples/read_touchstone.rs -
+          cargo run --locked --example read_touchstone
+      - name: Test the packaged crate
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          export CARGO_TARGET_DIR="$PWD/target"
+          cargo package --locked -p sparam
+          unpacked="$(mktemp -d)"
+          trap 'rm -rf "$unpacked"' EXIT
+          tar -xzf "$CARGO_TARGET_DIR"/package/sparam-*.crate -C "$unpacked"
+          cd "$unpacked"/sparam-*/
+          cargo test --locked --doc
+          cargo run --locked --example read_touchstone
 
   msrv:
     name: msrv
