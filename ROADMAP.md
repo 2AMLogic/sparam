@@ -1,14 +1,13 @@
 # Roadmap
 
-`sparam` is a from-scratch, MIT-licensed Rust library and CLI for N-port
-Touchstone (`.sNp`) S-parameter networks. It is driving toward one bridge from
-the frequency-domain tables that electromagnetic solvers produce to passive
-SPICE subcircuits that are verified stable in `ngspice` and `capsaicin` AC and
-transient runs, with structured JSON RF metrics along the way
-([`README.md`](README.md) §Why build this). The deliverable is the five-step
-plan in [`README.md`](README.md) §The plan, every module tested against cases
-with known exact answers and checked differentially against `scikit-rf` and
-`ngspice` run as external black-box oracles.
+`sparam` is a from-scratch, MIT-licensed Rust library for N-port Touchstone
+(`.sNp`) S-parameter networks. The planned CLI will turn frequency-domain
+tables from electromagnetic solvers into passive SPICE subcircuits verified
+stable in `ngspice` and `capsaicin` AC and transient runs and report structured
+JSON RF metrics ([`README.md`](README.md) §Why build this). The deliverable is
+the five-step plan in [`README.md`](README.md) §The plan, every module tested
+against cases with known exact answers and checked differentially against
+`scikit-rf` and `ngspice` run as external black-box oracles.
 
 Status as of 2026-12-28, `main` @ `b85533e`. This file orders the work. It is
 not the plan itself, which is [`README.md`](README.md) §The plan, nor the rules,

@@ -52,8 +52,10 @@ All of it is library API of the [`sparam`](sparam/src/lib.rs) crate.
 ## Example
 
 Read a one-port Touchstone file, print its input impedance, and rewrite it for a
-75 Ω reference. `cargo test --workspace` compiles and runs this block; the path
-is relative to the [`sparam`](sparam) crate directory.
+75 Ω reference. From the [`sparam`](sparam) crate directory, run
+`cargo run --example read_touchstone`. CI checks that this block matches
+[`examples/read_touchstone.rs`](sparam/examples/read_touchstone.rs) and runs
+the example.
 
 ```rust
 use sparam::touchstone::{read_file, write_string, WriteOptions};
