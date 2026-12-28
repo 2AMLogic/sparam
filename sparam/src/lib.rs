@@ -8,6 +8,11 @@
 //! figure extraction and macromodel synthesis follow the workspace plan in
 //! the repository README.
 
+// Compiles and runs the Rust examples of the workspace README under `cargo test`.
+#[cfg(doctest)]
+#[doc = include_str!("../../README.md")]
+struct ReadmeDoctests;
+
 pub mod causality;
 pub mod network;
 pub mod passivity;
