@@ -1,0 +1,15 @@
+! Magnitude-angle, row-major two-port, unequal references
+[Version] 2.0
+# GHz S MA R 50
+[Number of Ports] 2
+[Number of Frequencies] 1
+[Two-Port Data Order] 12_21
+[Reference]
+50
+25
+[Network Data]
+1.5  0.5 0     ! 11
+     0.25 90   ! 12
+     0.75 180  ! 21
+     0.125 -90 ! 22
+[End]

@@ -1,11 +1,13 @@
-//! Touchstone 1.x (`.sNp`) reader and writer.
+//! Touchstone 1.x and 2.0 (`.sNp`, `.ts`) reader and writer.
 //!
-//! [`parse`] and [`read_file`] turn a file into a [`Touchstone`]: a
-//! [`Network`] in hertz with one reference impedance per port and complex S
-//! matrices, plus any two-port noise data. [`write_string`] and [`write_file`]
-//! do the reverse, always as S data.
+//! [`parse`], [`parse_declared`] and [`read_file`] turn a file into a
+//! [`Touchstone`]: a [`Network`] in hertz with one reference impedance per port
+//! and complex S matrices, plus any two-port noise data. [`write_string`] and
+//! [`write_file`] do the reverse, always as S data, in the version chosen by
+//! [`WriteOptions::version`]. A file is read as 2.0 if its first line that is
+//! not blank or a comment is a `[Version]` keyword, and as 1.x otherwise.
 //!
-//! # Format
+//! # Version 1.x
 //!
 //! Implemented from the IBIS *Touchstone File Format Specification*, version
 //! 2.1. "1.x" covers what it calls version 1.0 (`R n`) and version 1.1
@@ -25,24 +27,56 @@
 //!
 //! DB is `20·log10|x|` and all angles are degrees.
 //!
-//! # Normalization
-//!
 //! Y and Z data in 1.x files are normalized to the reference resistance, as
 //! `Y·R` and `Z/R`. The normalized matrix converts to S with unit references,
 //! and the network keeps `R` as its reference. The specification gives no
 //! element-wise normalization for unequal per-port references, so Y and Z data
 //! with those are rejected.
 //!
+//! # Version 2.0
+//!
+//! Implemented from the IBIS *Touchstone File Format Specification*, version
+//! 2.0, sections "General Syntax Rules and Guidelines", "[Version]", "Option
+//! Line", "[Number of Ports]", "[Two-Port Data Order]", "[Number of
+//! Frequencies]", "[Number of Noise Frequencies]", "[Reference]", "[Matrix
+//! Format]", "[Network Data]", "Single-Ended Network Parameter Data", "[Noise
+//! Data]", "Noise Parameter Data", "[End]" and "[Begin Information], [End
+//! Information]". It differs from 1.x as follows:
+//!
+//! * Keywords are case-insensitive, and a space or a dash separates their words.
+//!   The option line follows `[Version]`, and `[Number of Ports]` is the first
+//!   keyword after it. The other header keywords come in any order before
+//!   `[Network Data]`, each at most once. `[End]` closes the file.
+//! * `[Two-Port Data Order]` is required for two ports and not permitted
+//!   otherwise. Examples 19 and 20 of the specification omit it in a two-port
+//!   file; this reader follows the rule text and rejects that.
+//! * A record is `2n²+1` values on any number of lines, and each frequency
+//!   starts a new line.
+//! * The option line takes a single `R`. `[Reference]` overrides it with one
+//!   value per port, and may span lines.
+//! * **Y and Z data are not normalized**: they are siemens and ohms, whatever
+//!   the references, which may be unequal.
+//! * **Noise resistance is not normalized**: it is in ohms. The optimum noise
+//!   reflection coefficient is relative to the option-line `R`, which
+//!   `[Reference]` does not change. It is converted to the port 1 reference on
+//!   reading (see [`NoisePoint::gamma_opt`]), and the writer puts the port 1
+//!   reference on the option line.
+//! * The information block is skipped.
+//!
 //! # Not supported
 //!
-//! H and G parameters and version 2.x keywords are reported as
-//! [`TouchstoneError::Unsupported`].
+//! H and G parameters, `[Matrix Format]` `Lower` and `Upper`,
+//! `[Mixed-Mode Order]`, other keywords and other `[Version]` values are
+//! reported as [`TouchstoneError::Unsupported`], as are version 2.0 keywords in
+//! a 1.x file.
 
 use std::f64::consts::PI;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::network::{y_to_s, z_to_s, Complex, ComplexMatrix, Network, NetworkError};
+
+mod v2;
 
 /// The dB value written for a zero entry. `10^(−10000/20)` is zero in `f64`, so
 /// the entry reads back exactly.
@@ -97,6 +131,16 @@ impl FrequencyUnit {
     }
 }
 
+/// The Touchstone version of a written file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Version {
+    /// Version 1.0, or 1.1 (`R n1 … np`) for unequal references.
+    #[default]
+    V1,
+    /// Version 2.0, with unequal references in `[Reference]`.
+    V2,
+}
+
 /// Noise parameters of a two-port at one frequency, with port 1 as the source.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NoisePoint {
@@ -137,6 +181,8 @@ pub struct WriteOptions {
     pub format: Format,
     /// Unit of the frequency column.
     pub unit: FrequencyUnit,
+    /// Version of the file.
+    pub version: Version,
 }
 
 /// Why a file could not be read or written. Line numbers are 1-based.
@@ -150,7 +196,8 @@ pub enum TouchstoneError {
         /// The operating system's message.
         message: String,
     },
-    /// No port count was given and the file name does not end in `.sNp`.
+    /// No port count was given, the file name does not end in `.sNp` and the
+    /// file does not declare one.
     UnknownPortCount {
         /// The file.
         path: PathBuf,
@@ -227,7 +274,67 @@ pub enum TouchstoneError {
         /// The failed conversion.
         error: NetworkError,
     },
-    /// The data cannot be expressed in a 1.x file.
+    /// `[Number of Ports]` disagrees with the given port count or file name.
+    PortCountMismatch {
+        /// Line number.
+        line: usize,
+        /// The count in the file.
+        declared: usize,
+        /// The given count.
+        expected: usize,
+    },
+    /// `[Reference]` does not have one value per port.
+    ReferenceKeywordCount {
+        /// Line of the keyword.
+        line: usize,
+        /// The port count.
+        ports: usize,
+        /// How many references are listed.
+        references: usize,
+    },
+    /// The number of records differs from `[Number of Frequencies]` or
+    /// `[Number of Noise Frequencies]`.
+    FrequencyCount {
+        /// Line that ends the data.
+        line: usize,
+        /// Whether these are the noise frequencies.
+        noise: bool,
+        /// The count in the keyword.
+        declared: usize,
+        /// The number of records.
+        found: usize,
+    },
+    /// A required 2.0 keyword is absent where it was needed.
+    MissingKeyword {
+        /// Line where it was needed; the last line at the end of the file.
+        line: usize,
+        /// The keyword.
+        keyword: &'static str,
+    },
+    /// A 2.0 keyword is repeated, out of place or not permitted in this file.
+    MisplacedKeyword {
+        /// Line number.
+        line: usize,
+        /// The keyword.
+        keyword: &'static str,
+        /// Why it cannot be here.
+        reason: &'static str,
+    },
+    /// The argument of a 2.0 keyword is not acceptable.
+    KeywordArgument {
+        /// Line number.
+        line: usize,
+        /// The keyword.
+        keyword: &'static str,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// There is text after `[End]`.
+    TextAfterEnd {
+        /// Line number.
+        line: usize,
+    },
+    /// The data cannot be expressed in the chosen version.
     Unwritable {
         /// Why not.
         reason: String,
@@ -240,7 +347,7 @@ impl fmt::Display for TouchstoneError {
             Self::Io { path, message } => write!(f, "{}: {message}", path.display()),
             Self::UnknownPortCount { path } => write!(
                 f,
-                "{}: the file name does not end in .sNp and no port count was given",
+                "{}: the file name does not end in .sNp, no port count was given and the file declares none",
                 path.display()
             ),
             Self::FileNamePortCount { name, ports } => write!(
@@ -272,7 +379,7 @@ impl fmt::Display for TouchstoneError {
             } => write!(f, "line {line}: expected {expected}, found {actual} values"),
             Self::Truncated { line } => write!(
                 f,
-                "the file ends inside the record that starts at line {line}"
+                "the data ends inside the record that starts at line {line}"
             ),
             Self::NoData => write!(f, "there is no network data"),
             Self::FrequencyOrder { line } => write!(
@@ -280,9 +387,49 @@ impl fmt::Display for TouchstoneError {
                 "line {line}: frequencies must be in strictly increasing order"
             ),
             Self::Conversion { line, error } => write!(f, "line {line}: {error}"),
-            Self::Unwritable { reason } => {
-                write!(f, "cannot write as Touchstone 1.x: {reason}")
+            Self::PortCountMismatch {
+                line,
+                declared,
+                expected,
+            } => write!(
+                f,
+                "line {line}: [Number of Ports] is {declared} but the port count is {expected}"
+            ),
+            Self::ReferenceKeywordCount {
+                line,
+                ports,
+                references,
+            } => write!(
+                f,
+                "line {line}: [Reference] lists {references} values for a {ports}-port; give one per port"
+            ),
+            Self::FrequencyCount {
+                line,
+                noise,
+                declared,
+                found,
+            } => {
+                let kind = if *noise { "Noise " } else { "" };
+                write!(
+                    f,
+                    "line {line}: [Number of {kind}Frequencies] is {declared} but the data has {found}"
+                )
             }
+            Self::MissingKeyword { line, keyword } => {
+                write!(f, "line {line}: missing {keyword}")
+            }
+            Self::MisplacedKeyword {
+                line,
+                keyword,
+                reason,
+            } => write!(f, "line {line}: {keyword} {reason}"),
+            Self::KeywordArgument {
+                line,
+                keyword,
+                reason,
+            } => write!(f, "line {line}: {keyword}: {reason}"),
+            Self::TextAfterEnd { line } => write!(f, "line {line}: text after [End]"),
+            Self::Unwritable { reason } => write!(f, "cannot write as Touchstone: {reason}"),
         }
     }
 }
@@ -306,9 +453,9 @@ pub fn port_count_from_path(path: &Path) -> Option<usize> {
     digits.parse().ok().filter(|&ports| ports > 0)
 }
 
-/// Reads a file. The port count comes from the `.sNp` file name or from
-/// `ports`; if both are available they must agree. Bytes that are not UTF-8
-/// are tolerated in comments.
+/// Reads a file. The port count comes from the `.sNp` file name, from `ports`
+/// or from `[Number of Ports]` of a 2.0 file; those available must agree. Bytes
+/// that are not UTF-8 are tolerated in comments.
 pub fn read_file(
     path: impl AsRef<Path>,
     ports: Option<usize>,
@@ -318,15 +465,17 @@ pub fn read_file(
         (Some(name), Some(ports)) if name != ports => {
             return Err(TouchstoneError::FileNamePortCount { name, ports })
         }
-        (Some(ports), _) | (None, Some(ports)) => ports,
-        (None, None) => {
-            return Err(TouchstoneError::UnknownPortCount {
-                path: path.to_owned(),
-            })
-        }
+        (name, ports) => ports.or(name),
     };
     let bytes = std::fs::read(path).map_err(|error| io_error(path, error))?;
-    parse(&String::from_utf8_lossy(&bytes), ports)
+    let text = String::from_utf8_lossy(&bytes);
+    match ports {
+        Some(ports) => parse(&text, ports),
+        None if v2::is_v2(&text) => v2::parse(&text, None),
+        None => Err(TouchstoneError::UnknownPortCount {
+            path: path.to_owned(),
+        }),
+    }
 }
 
 /// Writes a file. A `.sNp` file name must agree with the port count. Nothing is
@@ -369,7 +518,12 @@ struct OptionLine {
     references: Vec<f64>,
 }
 
-fn parse_option_line(text: &str, line: usize, ports: usize) -> Result<OptionLine, TouchstoneError> {
+/// `ports` is `None` in a 2.0 file, where `R` takes a single value.
+fn parse_option_line(
+    text: &str,
+    line: usize,
+    ports: Option<usize>,
+) -> Result<OptionLine, TouchstoneError> {
     let invalid = |reason: String| TouchstoneError::OptionLine { line, reason };
     let mut unit = None;
     let mut parameter = None;
@@ -409,6 +563,9 @@ fn parse_option_line(text: &str, line: usize, ports: usize) -> Result<OptionLine
                     return Err(invalid("R is not followed by a number".into()));
                 }
                 if values.len() != 1 {
+                    let Some(ports) = ports else {
+                        return Err(invalid("version 2.0 takes a single R value".into()));
+                    };
                     if values.len() != ports {
                         return Err(TouchstoneError::ReferenceCount {
                             line,
@@ -475,6 +632,75 @@ fn entry(
     }
 }
 
+fn hertz(line: usize, value: f64, unit: FrequencyUnit) -> Result<f64, TouchstoneError> {
+    let hertz = value * unit.hertz();
+    if value >= 0.0 && hertz.is_finite() {
+        Ok(hertz)
+    } else {
+        Err(TouchstoneError::Value {
+            line,
+            reason: format!("frequency {value} is negative or out of range"),
+        })
+    }
+}
+
+/// One line of noise data, with `gamma_opt` and `rn_ohms` as written.
+fn noise_point(
+    line: usize,
+    values: &[f64],
+    unit: FrequencyUnit,
+    previous: Option<&NoisePoint>,
+) -> Result<NoisePoint, TouchstoneError> {
+    let &[frequency, nf_min_db, magnitude, degrees, rn_ohms] = values else {
+        return Err(TouchstoneError::ValueCount {
+            line,
+            expected: "five noise parameter values".into(),
+            actual: values.len(),
+        });
+    };
+    let frequency_hz = hertz(line, frequency, unit)?;
+    if previous.is_some_and(|point| frequency_hz <= point.frequency_hz) {
+        return Err(TouchstoneError::FrequencyOrder { line });
+    }
+    Ok(NoisePoint {
+        frequency_hz,
+        nf_min_db,
+        gamma_opt: entry(Format::Ma, magnitude, degrees, line)?,
+        rn_ohms,
+    })
+}
+
+/// The lines that hold more than a comment, numbered from 1.
+fn content_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // Splitting on both terminators makes CR+LF two breaks, so split on LF
+    // first and number the CR-only breaks within it.
+    text.split('\n')
+        .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
+        .enumerate()
+        .filter_map(|(index, raw)| {
+            let content = raw.split_once('!').map_or(raw, |(data, _)| data).trim();
+            (!content.is_empty()).then_some((index + 1, content))
+        })
+}
+
+/// Replaces `values` with the numbers of a data line.
+fn parse_values(line: usize, content: &str, values: &mut Vec<f64>) -> Result<(), TouchstoneError> {
+    values.clear();
+    for token in content.split_whitespace() {
+        match token.parse::<f64>() {
+            Ok(value) if value.is_finite() => values.push(value),
+            _ => {
+                return Err(TouchstoneError::Value {
+                    line,
+                    reason: format!("{token:?} is not a finite number"),
+                })
+            }
+        }
+    }
+    Ok(())
+}
+
 /// State of the data section.
 struct Reader {
     ports: usize,
@@ -520,7 +746,7 @@ impl Reader {
             .map(|&[first, second]| entry(self.options.format, first, second, line))
             .collect::<Result<Vec<_>, _>>()?;
         if starts_record {
-            let frequency = self.frequency(line, values[0])?;
+            let frequency = hertz(line, values[0], self.options.unit)?;
             if self.frequencies.last().is_some_and(|&f| frequency <= f) {
                 return Err(TouchstoneError::FrequencyOrder { line });
             }
@@ -559,18 +785,6 @@ impl Reader {
         }
     }
 
-    fn frequency(&self, line: usize, value: f64) -> Result<f64, TouchstoneError> {
-        let hertz = value * self.options.unit.hertz();
-        if value >= 0.0 && hertz.is_finite() {
-            Ok(hertz)
-        } else {
-            Err(TouchstoneError::Value {
-                line,
-                reason: format!("frequency {value} is negative or out of range"),
-            })
-        }
-    }
-
     fn finish_record(&mut self) -> Result<(), TouchstoneError> {
         let ports = self.ports;
         // Dividing avoids overflow for an absurd port count.
@@ -602,35 +816,17 @@ impl Reader {
     }
 
     fn noise_line(&mut self, line: usize, values: &[f64]) -> Result<(), TouchstoneError> {
-        let &[frequency, nf_min_db, magnitude, degrees, rn] = values else {
-            return Err(TouchstoneError::ValueCount {
-                line,
-                expected: "five noise parameter values".into(),
-                actual: values.len(),
-            });
-        };
-        let frequency_hz = self.frequency(line, frequency)?;
-        if self
-            .noise
-            .last()
-            .is_some_and(|point| frequency_hz <= point.frequency_hz)
-        {
-            return Err(TouchstoneError::FrequencyOrder { line });
-        }
-        let gamma_opt = entry(Format::Ma, magnitude, degrees, line)?;
-        let rn_ohms = rn * self.options.references[0];
-        if !rn_ohms.is_finite() {
+        let mut point = noise_point(line, values, self.options.unit, self.noise.last())?;
+        // 1.x normalizes the noise resistance to the reference resistance.
+        let rn = point.rn_ohms;
+        point.rn_ohms = rn * self.options.references[0];
+        if !point.rn_ohms.is_finite() {
             return Err(TouchstoneError::Value {
                 line,
                 reason: format!("noise resistance {rn} is out of range"),
             });
         }
-        self.noise.push(NoisePoint {
-            frequency_hz,
-            nf_min_db,
-            gamma_opt,
-            rn_ohms,
-        });
+        self.noise.push(point);
         Ok(())
     }
 
@@ -656,7 +852,8 @@ impl Reader {
     }
 }
 
-/// Parses the text of a `ports`-port Touchstone 1.x file.
+/// Parses the text of a `ports`-port Touchstone file. A 2.0 file must declare
+/// that number of ports.
 ///
 /// # Examples
 ///
@@ -672,26 +869,22 @@ pub fn parse(text: &str, ports: usize) -> Result<Touchstone, TouchstoneError> {
     if ports == 0 {
         return Err(TouchstoneError::NoPorts);
     }
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let text = text.replace("\r\n", "\n");
+    if v2::is_v2(text) {
+        return v2::parse(text, Some(ports));
+    }
     let mut reader: Option<Reader> = None;
     let mut values = Vec::new();
-    for (index, raw) in text.split(['\n', '\r']).enumerate() {
-        let line = index + 1;
-        let content = raw.split_once('!').map_or(raw, |(data, _)| data).trim();
-        if content.is_empty() {
-            continue;
-        }
+    for (line, content) in content_lines(text) {
         if content.starts_with('[') {
             let keyword = content.split_inclusive(']').next().unwrap_or(content);
             return Err(TouchstoneError::Unsupported {
                 line,
-                what: format!("Touchstone 2.x keyword {keyword}"),
+                what: format!("Touchstone 2.x keyword {keyword} in a 1.x file"),
             });
         }
         if let Some(options) = content.strip_prefix('#') {
             if reader.is_none() {
-                let options = parse_option_line(options, line, ports)?;
+                let options = parse_option_line(options, line, Some(ports))?;
                 // Y and Z data need one reference for all ports.
                 let first = options.references[0];
                 if options.parameter != Parameter::S
@@ -716,23 +909,31 @@ pub fn parse(text: &str, ports: usize) -> Result<Touchstone, TouchstoneError> {
         let Some(reader) = &mut reader else {
             return Err(TouchstoneError::MissingOptionLine { line: Some(line) });
         };
-        values.clear();
-        for token in content.split_whitespace() {
-            match token.parse::<f64>() {
-                Ok(value) if value.is_finite() => values.push(value),
-                _ => {
-                    return Err(TouchstoneError::Value {
-                        line,
-                        reason: format!("{token:?} is not a finite number"),
-                    })
-                }
-            }
-        }
+        parse_values(line, content, &mut values)?;
         reader.data_line(line, &values)?;
     }
     reader
         .ok_or(TouchstoneError::MissingOptionLine { line: None })?
         .finish()
+}
+
+/// Parses the text of a Touchstone 2.0 file, taking the port count from
+/// `[Number of Ports]`. A 1.x file declares none and needs [`parse`].
+///
+/// # Examples
+///
+/// ```
+/// use sparam::touchstone::parse_declared;
+///
+/// let file = parse_declared(
+///     "[Version] 2.0\n# Hz S RI\n[Number of Ports] 1\n\
+///      [Number of Frequencies] 1\n[Reference] 75\n[Network Data]\n1 0.5 0\n[End]\n",
+/// )
+/// .unwrap();
+/// assert_eq!(file.network.reference_impedances(), [75.0]);
+/// ```
+pub fn parse_declared(text: &str) -> Result<Touchstone, TouchstoneError> {
+    v2::parse(text, None)
 }
 
 fn unwritable(reason: impl Into<String>) -> TouchstoneError {
@@ -800,8 +1001,9 @@ fn pair(format: Format, value: Complex<f64>) -> Result<(f64, f64), TouchstoneErr
     }
 }
 
-/// Formats S data as a 1.x file: single-`R` syntax for equal references,
-/// `R n1 … np` otherwise. Numbers carry enough digits to read back exactly.
+/// Formats S data as a file of the chosen version. Equal references are written
+/// as a single `R`; unequal ones as `R n1 … np` in 1.x and as `[Reference]` in
+/// 2.0. Numbers carry enough digits to read back exactly.
 ///
 /// Fails if frequencies are not strictly increasing, or if noise data belongs
 /// to a network that is not a two-port, starts above the highest network
@@ -810,7 +1012,11 @@ pub fn write_string(data: &Touchstone, options: WriteOptions) -> Result<String, 
     let network = &data.network;
     let ports = network.port_count();
     let references = network.reference_impedances();
-    let WriteOptions { format, unit } = options;
+    let WriteOptions {
+        format,
+        unit,
+        version,
+    } = options;
     let network_hz = network.frequencies();
     if let Some(first) = data.noise.first() {
         if ports != 2 {
@@ -839,12 +1045,43 @@ pub fn write_string(data: &Touchstone, options: WriteOptions) -> Result<String, 
         Format::Ma => "MA",
         Format::Db => "DB",
     };
-    let mut text = format!("# {} S {format_name} R", unit.name());
+    let option_line = format!("# {} S {format_name} R", unit.name());
     let uniform = references.iter().all(|&r| r == references[0]);
-    for reference in &references[..if uniform { 1 } else { ports }] {
-        let _ = write!(text, " {reference:?}");
+    let listed = &references[..if uniform { 1 } else { ports }];
+    let mut text = String::new();
+    match version {
+        Version::V1 => {
+            text.push_str(&option_line);
+            for reference in listed {
+                let _ = write!(text, " {reference:?}");
+            }
+            text.push('\n');
+        }
+        Version::V2 => {
+            // `R` is the port 1 reference, so that the noise reflection
+            // coefficient needs no conversion.
+            let _ = writeln!(
+                text,
+                "[Version] 2.0\n{option_line} {:?}\n[Number of Ports] {ports}",
+                references[0]
+            );
+            if ports == 2 {
+                text.push_str("[Two-Port Data Order] 21_12\n");
+            }
+            let _ = writeln!(text, "[Number of Frequencies] {}", frequencies.len());
+            if !data.noise.is_empty() {
+                let _ = writeln!(text, "[Number of Noise Frequencies] {}", data.noise.len());
+            }
+            if !uniform {
+                text.push_str("[Reference]");
+                for reference in listed {
+                    let _ = write!(text, " {reference:?}");
+                }
+                text.push('\n');
+            }
+            text.push_str("[Network Data]\n");
+        }
     }
-    text.push('\n');
 
     for (&frequency, matrix) in frequencies.iter().zip(network.matrices()) {
         let _ = write!(text, "{frequency:?}");
@@ -869,9 +1106,15 @@ pub fn write_string(data: &Touchstone, options: WriteOptions) -> Result<String, 
         }
     }
 
+    if version == Version::V2 && !data.noise.is_empty() {
+        text.push_str("[Noise Data]\n");
+    }
     for (&frequency, point) in noise_frequencies.iter().zip(&data.noise) {
         let (magnitude, degrees) = pair(Format::Ma, point.gamma_opt)?;
-        let rn = point.rn_ohms / references[0];
+        let rn = match version {
+            Version::V1 => point.rn_ohms / references[0],
+            Version::V2 => point.rn_ohms,
+        };
         if !(point.nf_min_db.is_finite() && rn.is_finite()) {
             return Err(unwritable("noise data is not finite"));
         }
@@ -880,6 +1123,9 @@ pub fn write_string(data: &Touchstone, options: WriteOptions) -> Result<String, 
             "{frequency:?} {:?} {magnitude:?} {degrees:?} {rn:?}",
             point.nf_min_db
         );
+    }
+    if version == Version::V2 {
+        text.push_str("[End]\n");
     }
     Ok(text)
 }

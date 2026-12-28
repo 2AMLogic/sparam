@@ -1,0 +1,14 @@
+! Admittances in siemens, unequal references
+[Version] 2.0
+# Hz Y RI R 1
+[Number of Ports] 3
+[Number of Frequencies] 1
+[Reference] 50 75
+  10
+[Matrix Format] Full
+[Network Data]
+1000
+ 0.04 0.01    -0.01 0      -0.005 0.002
+-0.01 0        0.03 -0.02  -0.004 0
+-0.005 0.002  -0.004 0      0.05 0.005
+[End]
