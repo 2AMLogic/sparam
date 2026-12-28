@@ -53,6 +53,19 @@ jobs:
       - run: rustup show active-toolchain
       - run: cargo test --workspace
 
+  msrv:
+    name: msrv
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check on the declared rust-version
+        run: |
+          msrv="$(cargo metadata --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "sparam") | .rust_version')"
+          rustup toolchain install "$msrv" --profile minimal
+          cargo "+$msrv" check --workspace --all-targets --locked
+
   licence:
     name: licence gate
     runs-on: ubuntu-24.04
