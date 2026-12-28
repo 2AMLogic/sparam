@@ -3,6 +3,7 @@ name = "sparam"
 description = "Clean-room MIT Rust Touchstone (.sNp) S-parameter toolkit, passivity/causality checker, and passive SPICE macromodel synthesizer."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

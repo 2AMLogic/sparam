@@ -57,8 +57,6 @@ one it names lands.
 2. **Two-port cascade and composition, port reduction, mixed-mode transforms**
    (#7). Needs #5.
 3. **Touchstone v2.0 with per-port references** (#8). Needs #5 and #6.
-4. **Declare the workspace `rust-version`** (#25). Needs #5, which brings the
-   first dependencies.
 
 Items 1 to 3, with #5, complete #1, which is plan items 1 and 2.
 
