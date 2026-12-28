@@ -8,7 +8,7 @@
 mod common;
 
 use common::{assert_close, c, from_rows, real};
-use sparam::network::mixed_mode::{mixed_mode_s, PortPair};
+use sparam::network::mixed_mode::{mixed_mode_n_s, mixed_mode_s, single_ended_s, PortPair};
 use sparam::network::termination::{terminate_s, Load};
 use sparam::network::twoport::{abcd_to_s, abcd_to_t, s_to_abcd, s_to_t, t_to_abcd, t_to_s};
 use sparam::network::{Complex, ComplexMatrix, ConversionStep, Network, NetworkError};
@@ -403,6 +403,265 @@ fn mixed_mode_matches_voltage_and_current_definitions() {
             "mixed mode",
         );
     }
+}
+
+fn port_pairs(pairs: &[(usize, usize)]) -> Vec<PortPair> {
+    pairs
+        .iter()
+        .map(|&(positive, negative)| PortPair { positive, negative })
+        .collect()
+}
+
+/// A dense, non-reciprocal, diagonally dominant impedance matrix.
+fn dense_z(ports: usize) -> ComplexMatrix {
+    ComplexMatrix::from_fn(ports, ports, |i, j| {
+        let coupling = c((3 * i + j) as f64 % 7.0, (i + 2 * j) as f64 % 5.0 - 2.0);
+        if i == j {
+            coupling + 80.0
+        } else {
+            coupling
+        }
+    })
+}
+
+/// Two pairs out of port order, one with swapped polarity, and three
+/// single-ended ports listed out of order, with its single-ended references and
+/// the references of modes `[d1, d2, c1, c2, s1, s2, s3]`.
+const LANE_PAIRS: [(usize, usize); 2] = [(5, 1), (2, 4)];
+const LANE_SINGLES: [usize; 3] = [6, 0, 3];
+const LANE_REFERENCES: [f64; 7] = [10.0, 30.0, 80.0, 120.0, 80.0, 30.0, 65.0];
+const LANE_MODES: [f64; 7] = [60.0, 160.0, 15.0, 40.0, 65.0, 10.0, 120.0];
+
+#[test]
+fn mixed_mode_with_single_ended_ports_matches_voltage_and_current_definitions() {
+    let z = dense_z(7);
+    // V_m = P·V and I_m = Q·I, written out row by row.
+    let (mut p, mut q) = (ComplexMatrix::zeros(7, 7), ComplexMatrix::zeros(7, 7));
+    let rows: [&[(usize, f64, f64)]; 7] = [
+        &[(5, 1.0, 0.5), (1, -1.0, -0.5)],
+        &[(2, 1.0, 0.5), (4, -1.0, -0.5)],
+        &[(5, 0.5, 1.0), (1, 0.5, 1.0)],
+        &[(2, 0.5, 1.0), (4, 0.5, 1.0)],
+        &[(6, 1.0, 1.0)],
+        &[(0, 1.0, 1.0)],
+        &[(3, 1.0, 1.0)],
+    ];
+    for (row, terms) in rows.into_iter().enumerate() {
+        for &(port, voltage, current) in terms {
+            p[(row, port)] = real(voltage);
+            q[(row, port)] = real(current);
+        }
+    }
+    let expected = s_of_z(&(p * &z * q.try_inverse().unwrap()), &LANE_MODES);
+
+    let single = network(&LANE_REFERENCES, s_of_z(&z, &LANE_REFERENCES));
+    let mixed = single
+        .to_mixed_mode_n(&port_pairs(&LANE_PAIRS), &LANE_SINGLES)
+        .unwrap();
+    assert_network(&mixed, &LANE_MODES, &expected, "mixed mode");
+}
+
+#[test]
+fn the_inverse_recovers_the_single_ended_network() {
+    let pairs = port_pairs(&LANE_PAIRS);
+    let s = s_of_z(&dense_z(7), &LANE_REFERENCES);
+    let single = network(&LANE_REFERENCES, s.clone());
+
+    let mixed = single.to_mixed_mode_n(&pairs, &LANE_SINGLES).unwrap();
+    let back = mixed.to_single_ended(&pairs, &LANE_SINGLES).unwrap();
+    assert_network(&back, &LANE_REFERENCES, &s, "round trip");
+
+    let (matrix, modes) = mixed_mode_n_s(&s, &LANE_REFERENCES, &pairs, &LANE_SINGLES).unwrap();
+    assert_eq!(modes, LANE_MODES);
+    let (matrix, references) = single_ended_s(&matrix, &modes, &pairs, &LANE_SINGLES).unwrap();
+    assert_eq!(references, LANE_REFERENCES);
+    assert_close(&matrix, &s, "round trip");
+
+    // The existing 4-port transform is inverted too.
+    let four = network(
+        &[30.0, 80.0, 30.0, 80.0],
+        s_of_z(&four_port_z(), &[30.0, 80.0, 30.0, 80.0]),
+    );
+    let pairs = port_pairs(&[(3, 1), (0, 2)]);
+    let mixed = four.to_mixed_mode([pairs[0], pairs[1]]).unwrap();
+    assert_network(
+        &mixed.to_single_ended(&pairs, &[]).unwrap(),
+        four.reference_impedances(),
+        four.matrix(0).unwrap(),
+        "4-port round trip",
+    );
+}
+
+#[test]
+fn zero_pairs_only_reorders_and_any_port_count_is_accepted() {
+    let references = [20.0, 50.0, 90.0];
+    let s = s_of_z(&dense_z(3), &references);
+    let (reordered, modes) = mixed_mode_n_s(&s, &references, &[], &[2, 0, 1]).unwrap();
+    assert_eq!(modes, [90.0, 20.0, 50.0]);
+    let order = [2, 0, 1];
+    assert_eq!(
+        reordered,
+        ComplexMatrix::from_fn(3, 3, |i, j| s[(order[i], order[j])])
+    );
+
+    let one = from_rows(&[[c(0.3, -0.2)]]);
+    let (same, modes) = mixed_mode_n_s(&one, &[75.0], &[], &[0]).unwrap();
+    assert_eq!((same, modes), (one, vec![75.0]));
+}
+
+#[test]
+fn a_port_used_twice_out_of_range_or_left_out_is_an_error() {
+    let network = network(&[50.0; 5], ComplexMatrix::zeros(5, 5));
+    let pairs = port_pairs(&[(0, 1), (2, 3)]);
+    for (singles, expected) in [
+        (vec![], NetworkError::UnassignedPort { port: 4 }),
+        (vec![4, 1], NetworkError::DuplicatePort { port: 1 }),
+        (vec![4, 4], NetworkError::DuplicatePort { port: 4 }),
+        (
+            vec![5],
+            NetworkError::PortIndex {
+                port: 5,
+                port_count: 5,
+            },
+        ),
+    ] {
+        assert_eq!(
+            network.to_mixed_mode_n(&pairs, &singles).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            network.to_single_ended(&pairs, &singles).unwrap_err(),
+            expected
+        );
+    }
+    assert_eq!(
+        network
+            .to_mixed_mode_n(&port_pairs(&[(2, 2)]), &[0, 1, 3, 4])
+            .unwrap_err(),
+        NetworkError::DuplicatePort { port: 2 }
+    );
+}
+
+#[test]
+fn the_inverse_rejects_references_the_transform_cannot_produce() {
+    let pairs = port_pairs(&[(0, 1)]);
+    let invert = |modes: &[f64]| {
+        single_ended_s(&ComplexMatrix::zeros(3, 3), modes, &pairs, &[2])
+            .map(|(_, references)| references)
+    };
+    for (differential, common) in [(100.0, 50.0), (100.0, 25.0 * (1.0 + 1e-12)), (25.0, 100.0)] {
+        assert_eq!(
+            invert(&[differential, common, 50.0]).unwrap_err(),
+            NetworkError::ModeReference {
+                pair: 0,
+                differential,
+                common
+            }
+        );
+    }
+    // Within rounding.
+    assert_eq!(
+        invert(&[100.0, 25.0 * (1.0 + f64::EPSILON), 7.0]).unwrap(),
+        [50.0, 50.0, 7.0]
+    );
+}
+
+#[test]
+fn invalid_matrices_and_extreme_references_are_errors() {
+    let pairs = port_pairs(&[(0, 1)]);
+    let zero = ComplexMatrix::zeros(2, 2);
+    let mut nan = zero.clone();
+    nan[(1, 0)] = real(f64::NAN);
+    for (matrix, expected) in [
+        (ComplexMatrix::zeros(0, 0), NetworkError::NoPorts),
+        (
+            ComplexMatrix::zeros(2, 3),
+            NetworkError::MatrixShape {
+                sample: None,
+                expected: 2,
+                rows: 2,
+                columns: 3,
+            },
+        ),
+        (
+            nan,
+            NetworkError::MatrixValue {
+                sample: None,
+                row: 1,
+                column: 0,
+            },
+        ),
+    ] {
+        assert_eq!(
+            mixed_mode_n_s(&matrix, &[50.0; 2], &pairs, &[]).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            single_ended_s(&matrix, &[100.0, 25.0], &pairs, &[]).unwrap_err(),
+            expected
+        );
+    }
+
+    let count = NetworkError::ReferenceCount {
+        expected: 2,
+        actual: 1,
+    };
+    assert_eq!(
+        mixed_mode_n_s(&zero, &[50.0], &pairs, &[]).unwrap_err(),
+        count
+    );
+    assert_eq!(
+        single_ended_s(&zero, &[50.0], &pairs, &[]).unwrap_err(),
+        count
+    );
+    // 2·Z overflows, Z/2 underflows, or a reference is not usable at all.
+    for reference in [f64::MAX, 5e-324, 0.0, -1.0, f64::INFINITY, f64::NAN] {
+        assert!(matches!(
+            mixed_mode_n_s(&zero, &[reference; 2], &pairs, &[]).unwrap_err(),
+            NetworkError::ReferenceValue { .. }
+        ));
+    }
+    for modes in [[f64::INFINITY, 25.0], [100.0, f64::NAN], [100.0, 0.0]] {
+        assert!(matches!(
+            single_ended_s(&zero, &modes, &pairs, &[]).unwrap_err(),
+            NetworkError::ReferenceValue { .. }
+        ));
+    }
+    for modes in [[f64::MAX, f64::MIN_POSITIVE], [5e-324, f64::MAX]] {
+        assert!(matches!(
+            single_ended_s(&zero, &modes, &pairs, &[]).unwrap_err(),
+            NetworkError::ModeReference { .. }
+        ));
+    }
+    // The largest references that the transform can produce come back.
+    let largest = [f64::MAX, f64::MAX / 4.0];
+    assert_eq!(
+        single_ended_s(&zero, &largest, &pairs, &[]).unwrap().1,
+        [f64::MAX / 2.0; 2]
+    );
+
+    // Entries whose combination leaves the f64 range.
+    let huge = network(
+        &[50.0; 3],
+        ComplexMatrix::from_element(3, 3, real(f64::MAX)),
+    );
+    let overflow = NetworkError::NonFiniteResult {
+        step: ConversionStep::MixedMode,
+        sample: Some(0),
+    };
+    assert_eq!(huge.to_mixed_mode_n(&pairs, &[2]).unwrap_err(), overflow);
+    assert_eq!(
+        huge.to_single_ended(&[], &[0, 1, 2])
+            .map(|n| n.port_count()),
+        Ok(3)
+    );
+    let mixed = Network::new(
+        FREQUENCIES.to_vec(),
+        vec![100.0, 25.0, 50.0],
+        huge.matrices().to_vec(),
+    )
+    .unwrap();
+    assert_eq!(mixed.to_single_ended(&pairs, &[2]).unwrap_err(), overflow);
 }
 
 /// Series impedances `zp` from port 0 to 2 and `zn` from port 1 to 3, uncoupled.
