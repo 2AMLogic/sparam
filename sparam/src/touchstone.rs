@@ -534,7 +534,7 @@ impl Reader {
         } else {
             let filled = self.pending.as_ref().map_or(0, |(_, _, p)| p.len());
             let most = PAIRS_PER_LINE.min(ports - filled % ports);
-            (data == 0 || data % 2 != 0 || data / 2 > most).then(|| {
+            (data == 0 || !data.is_multiple_of(2) || data / 2 > most).then(|| {
                 let start = if self.pending.is_none() {
                     "a frequency and "
                 } else {
