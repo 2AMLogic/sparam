@@ -595,14 +595,13 @@ struct Constraint {
 }
 
 /// The linearized passivity constraints at `point`: one per eigenvector `v`
-/// at every constraint frequency, with rows `a` and bounds `b` in the
+/// at every one of the `frequencies`, with rows `a` and bounds `b` in the
 /// equilibrated unknowns such that `aᵀ point ≥ b` means
 /// `vᵀ Re Y(jω; x) v ≥ 0` to first order. Rows have unit norm.
 fn linearize(
     basis: &Basis,
     model: &RationalAdmittance,
-    report: &PassivityReport,
-    stop_hz: f64,
+    frequencies: &[f64],
     point: &DVector<f64>,
     scales: &[f64],
 ) -> (Vec<Constraint>, Vec<DVector<f64>>, Vec<f64>) {
@@ -611,7 +610,7 @@ fn linearize(
     let mut rows = Vec::new();
     let mut bounds = Vec::new();
     let mut conductances = vec![0.0; count];
-    for frequency in constraint_frequencies(report, stop_hz) {
+    for &frequency in frequencies {
         let omega = TAU * frequency;
         for (index, conductance) in conductances.iter_mut().enumerate() {
             *conductance = basis.admittance(index, omega).re;
@@ -1074,13 +1073,17 @@ pub fn enforce_passivity(
     fixed_term(&report, model)?;
     let basis = Basis::new(model);
     let stop_hz = 10.0 * max_frequency;
-    let size_check = |report: &PassivityReport| {
-        let frequencies = constraint_frequencies(report, stop_hz).len();
-        check_working_set(basis.unknowns.len(), model.ports(), frequencies)
+    let checked_frequencies = |report: &PassivityReport| {
+        let frequencies = constraint_frequencies(report, stop_hz);
+        check_working_set(basis.unknowns.len(), model.ports(), frequencies.len())?;
+        Ok::<_, EnforcementError>(frequencies)
     };
-    if report.verdict == Verdict::Violating {
-        size_check(&report)?;
-    }
+    // The grid sized here is the one the first solve linearizes on.
+    let mut preflight = if report.verdict == Verdict::Violating {
+        Some(checked_frequencies(&report)?)
+    } else {
+        None
+    };
     let original_error = rms_scattering_error(model, samples)?;
     let mut current = model.clone();
     let mut iterations = 0;
@@ -1113,9 +1116,12 @@ pub fn enforce_passivity(
                     iterations: settings.max_iterations,
                 });
             }
-            size_check(&report)?;
+            let frequencies = match preflight.take() {
+                Some(frequencies) => frequencies,
+                None => checked_frequencies(&report)?,
+            };
             let (constraints, rows, bounds) =
-                linearize(&basis, &current, &report, stop_hz, &point, &scales);
+                linearize(&basis, &current, &frequencies, &point, &scales);
             let program = &hessian + &curvature;
             let shift = objective_center(&program, &curvature, &point).ok_or(
                 EnforcementError::SolveFailed {
@@ -1586,8 +1592,8 @@ mod tests {
         let report = verify_passivity(&model, f_max).unwrap();
         assert_eq!(report.verdict, Verdict::Violating);
         let origin = DVector::zeros(basis.unknowns.len());
-        let (constraints, rows, bounds) =
-            linearize(&basis, &model, &report, 10.0 * f_max, &origin, &scales);
+        let grid = constraint_frequencies(&report, 10.0 * f_max);
+        let (constraints, rows, bounds) = linearize(&basis, &model, &grid, &origin, &scales);
         assert_eq!(constraints.len(), rows.len());
         // The violated constraints are those inside the reported interval.
         let violated = bounds.iter().filter(|&&bound| bound > 0.0).count();

@@ -4,10 +4,10 @@ A from-scratch, MIT-licensed Rust library and command-line tool for N-port
 Touchstone (`.sNp`) S-parameter networks.
 
 **Status: early library, not released.** You can read and write Touchstone 1.x
-files, convert and combine networks, fit and verify rational admittance models,
-emit verified passive models as SPICE subcircuits, check sampled data for
-passivity, reciprocity and causality, and report two-port stability and inductor
-figures as JSON.
+files, convert and combine networks, fit and verify rational scattering and
+admittance models, emit verified passive admittance models as SPICE subcircuits,
+check sampled data for passivity, reciprocity and causality, and report two-port
+stability and inductor figures as JSON.
 
 ## Status
 
@@ -25,8 +25,8 @@ The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
 | `network::termination` | Port termination and reduction |
 | `network::mixed_mode` | Differential and common modes of a four-port |
 | `touchstone` | Touchstone 1.x read and write, including two-port noise data |
-| `vecfit` | Stable rational fits by vector fitting: reciprocal admittance models, and reciprocal or non-reciprocal scattering models (not passivity-verified, no SPICE output) |
-| `passivity` | Continuous-frequency passivity verification of a fitted model, and repair by residue perturbation |
+| `vecfit` | Stable rational fits of reciprocal admittance models and reciprocal or non-reciprocal scattering models |
+| `passivity` | Continuous-frequency passivity verification of fitted admittance and scattering models, and residue repair for admittance models |
 | `causality` | Kramers-Kronig residual of sampled data |
 | `trl` | Two-port thru-reflect-line and multiline calibration, fixture de-embedding and line propagation constant |
 | `time_domain` | Unwrapped phase, group delay, windowed impulse and step responses, reflection TDR impedance |
@@ -84,8 +84,14 @@ increasing sample frequencies for resonance interpolation.
 - The admittance fit (`fit_admittance`, `fit_scattering`) needs an admittance
   matrix at every sample and reciprocal data. `fit_scattering_direct` fits `S`
   itself and needs neither.
-- Scattering models are **not** passivity-verified and cannot be emitted to
-  SPICE. Passivity verification, repair and `spice` take admittance models only.
+- `passivity::verify_scattering_passivity(&model)` checks the largest
+  power-wave singular value from DC through infinity, including between fit
+  samples and outside the measured band. `Passive` accepts gain up to
+  `1 + 1e-9`. `Violating` records a gain witness and reports frequency bands
+  in hertz. An absent upper edge means the band extends to infinity. Check
+  `bands_complete` before treating the list as exhaustive. An unstable,
+  oversized or numerically inconclusive model has no passive verdict.
+  Residue repair and SPICE emission take admittance models only.
 - Passivity verification and repair have size and conditioning limits: see
   `MAX_STATES`, `MAX_POLE_SPREAD` and `MAX_WORKING_SET_BYTES`.
 - There is no release. The workspace version is `0.0.0`, so depend on the Git
@@ -138,7 +144,8 @@ says what exists, and [`ROADMAP.md`](ROADMAP.md) what is open.
 Modules are tested against analytical and synthetic cases with known answers.
 Some are also checked against `scikit-rf` (BSD-3-Clause), run as an external
 black-box oracle that shares no source code with `sparam`. SPICE output is also
-checked with `ngspice` AC and transient runs, which CI does not run yet (see
+checked with `ngspice` AC and transient runs, which CI requires on
+`ubuntu-24.04` as well (see
 [the SPICE subcircuit check](#the-spice-subcircuit-check)).
 
 ### The `scikit-rf` check
@@ -181,10 +188,12 @@ SPARAM_REQUIRE_NGSPICE=1 cargo test -p sparam --test spice_synthesis
 
 `SPARAM_NGSPICE` names another `ngspice` executable. Without
 `SPARAM_REQUIRE_NGSPICE` the run is skipped with a `SKIPPED` message when
-`ngspice` is missing; CI does not install it. `capsaicin` does not simulate
-decks yet. `SPARAM_CAPSAICIN` is a hook for when it does: it names an
-executable that accepts `-b -r <raw> <deck>` and writes an ASCII raw file, and
-it gets the same decks and checks.
+`ngspice` is missing. CI installs the `ngspice` package of `ubuntu-24.04` on
+that runner, prints its version in the job log and sets
+`SPARAM_REQUIRE_NGSPICE=1`; the `ubuntu-24.04-arm` runner has no `ngspice` and
+skips. `capsaicin` does not simulate decks yet. `SPARAM_CAPSAICIN` is a hook
+for when it does: it names an executable that accepts `-b -r <raw> <deck>` and
+writes an ASCII raw file, and it gets the same decks and checks.
 
 ## Licence
 

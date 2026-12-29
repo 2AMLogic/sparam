@@ -1,5 +1,6 @@
-//! Continuous-frequency passivity verification of [`RationalAdmittance`]
-//! models.
+//! Continuous-frequency passivity verification of fitted models.
+//! [`scattering`] checks rational scattering matrices. The criterion below
+//! applies to [`RationalAdmittance`].
 //!
 //! This checks the fitted *model* at every frequency. It is not a check of
 //! sampled network data.
@@ -77,10 +78,12 @@
 //! residues; see [`enforcement`] for the method.
 
 pub mod enforcement;
+pub mod scattering;
 pub use enforcement::{
     enforce_passivity, EnforcementError, EnforcementResult, EnforcementSettings,
     MAX_WORKING_SET_BYTES,
 };
+pub use scattering::{verify_scattering_passivity, ScatteringPassivityReport};
 
 use std::fmt;
 
@@ -94,7 +97,8 @@ pub const RELATIVE_TOLERANCE: f64 = 1e-9;
 pub const SWEEP_POINTS: usize = 2001;
 /// Largest number of violation intervals a report lists.
 pub const MAX_VIOLATIONS: usize = 64;
-/// Largest supported state dimension, ports times poles.
+/// Largest supported crossover dimension. For admittance this is ports times
+/// poles. For scattering see [`scattering`].
 pub const MAX_STATES: usize = 600;
 /// Largest supported ratio of the largest to the smallest pole magnitude.
 pub const MAX_POLE_SPREAD: f64 = 1e7;
@@ -106,22 +110,20 @@ const TAU: f64 = 2.0 * std::f64::consts::PI;
 pub enum Verdict {
     /// Passive at every frequency under the documented tolerances.
     Passive,
-    /// A violation was confirmed: `G` is negative somewhere, or `E` is not
-    /// positive semidefinite.
+    /// A direct evaluation confirmed a violation of the model’s passivity criterion.
     Violating,
     /// A pole has a non-negative real part; the continuous test was not run.
     Unstable,
     /// Passivity could not be decided numerically.
     Inconclusive(Unresolved),
-    /// The state dimension exceeds [`MAX_STATES`]; the continuous test was
-    /// not run.
+    /// The model exceeds the verifier's documented size limit.
     Unsupported,
 }
 
 /// Why a verification is [`Verdict::Inconclusive`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unresolved {
-    /// The rounding error of `G` can exceed the tolerance.
+    /// Numerical precision is insufficient to resolve the passivity threshold.
     Rounding,
     /// The pole magnitudes spread over more than [`MAX_POLE_SPREAD`].
     PoleSpread,
@@ -214,6 +216,45 @@ fn rounding_bound(magnitude: f64) -> f64 {
     64.0 * f64::EPSILON * magnitude
 }
 
+/// A real realization `(A, B, C)` of the pole terms.
+fn realization(
+    poles: &[Complex<f64>],
+    residues: &[DMatrix<Complex<f64>>],
+    ports: usize,
+    unit: f64,
+) -> (RealMatrix, RealMatrix, RealMatrix) {
+    let states = ports * poles.len();
+    let mut a = RealMatrix::zeros(states, states);
+    let mut b = RealMatrix::zeros(states, ports);
+    let mut c = RealMatrix::zeros(ports, states);
+    let mut index = 0;
+    while index < poles.len() {
+        let pole = poles[index] / unit;
+        let residue = &residues[index];
+        let at = index * ports;
+        let pair = pole.im != 0.0;
+        for k in 0..ports {
+            a[(at + k, at + k)] = pole.re;
+            b[(at + k, k)] = if pair { 2.0 } else { 1.0 };
+            for row in 0..ports {
+                c[(row, at + k)] = residue[(row, k)].re / unit;
+            }
+            if pair {
+                let other = at + ports + k;
+                a[(other, other)] = pole.re;
+                a[(at + k, other)] = pole.im;
+                a[(other, at + k)] = -pole.im;
+                for row in 0..ports {
+                    c[(row, other)] = residue[(row, k)].im / unit;
+                }
+            }
+        }
+        // The canonical order puts the conjugate right after its partner.
+        index += if pair { 2 } else { 1 };
+    }
+    (a, b, c)
+}
+
 /// The model in the frequency unit `unit` (rad/s), split into real and
 /// imaginary parts where that is needed.
 struct Scaled<'a> {
@@ -263,41 +304,6 @@ impl Scaled<'_> {
         self.min_eigenvalue(omega) < -tolerance - self.noise(omega)
     }
 
-    /// A real realization `(A, B, C)` of the pole terms.
-    fn realization(&self) -> (RealMatrix, RealMatrix, RealMatrix) {
-        let ports = self.model.ports();
-        let states = ports * self.model.poles().len();
-        let mut a = RealMatrix::zeros(states, states);
-        let mut b = RealMatrix::zeros(states, ports);
-        let mut c = RealMatrix::zeros(ports, states);
-        let mut index = 0;
-        while index < self.model.poles().len() {
-            let pole = self.pole(index);
-            let residue = &self.model.residues()[index];
-            let at = index * ports;
-            let pair = pole.im != 0.0;
-            for k in 0..ports {
-                a[(at + k, at + k)] = pole.re;
-                b[(at + k, k)] = if pair { 2.0 } else { 1.0 };
-                for row in 0..ports {
-                    c[(row, at + k)] = residue[(row, k)].re / self.unit;
-                }
-                if pair {
-                    let other = at + ports + k;
-                    a[(other, other)] = pole.re;
-                    a[(at + k, other)] = pole.im;
-                    a[(other, at + k)] = -pole.im;
-                    for row in 0..ports {
-                        c[(row, other)] = residue[(row, k)].im / self.unit;
-                    }
-                }
-            }
-            // The canonical order puts the conjugate right after its partner.
-            index += if pair { 2 } else { 1 };
-        }
-        (a, b, c)
-    }
-
     /// Candidate crossover frequencies of `λ(G) = −τ`, or `None` when the
     /// eigenvalues cannot be computed.
     fn crossover_candidates(&self, tolerance: f64, base: &[f64]) -> Option<Vec<f64>> {
@@ -324,7 +330,7 @@ impl Scaled<'_> {
             .collect();
         points.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.total_cmp(&b.1)));
 
-        let (a, b, c) = self.realization();
+        let (a, b, c) = realization(self.model.poles(), self.model.residues(), ports, self.unit);
         let states = a.nrows();
         let square = &a * &a;
         let c_tilde = -(&c * &a);

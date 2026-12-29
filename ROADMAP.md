@@ -35,11 +35,12 @@ Done and on `main`:
 - Passivity repair by residue perturbation (#11).
 - Kramers-Kronig causality residual for sampled networks (#40).
 - A `scikit-rf` differential check, required by CI on `ubuntu-24.04` (#39).
+- An `ngspice` AC and transient check of the emitted subcircuits, required by
+  CI on `ubuntu-24.04` (#75).
 
 Not on `main`:
 
 - A command-line tool, SPICE emission, or inductor and transformer figures.
-- Any `ngspice` check.
 - Any specification under `docs/specs/` beyond its README.
 - A release. The workspace version is `0.0.0` ([`Cargo.toml`](Cargo.toml)).
 
@@ -98,6 +99,5 @@ Only what the repository already rules out:
 ## Open direction questions
 
 1. Plan item 5 names Foster and Cauer netlists matching fitted `Y(s)`/`Z(s)`, while #9 to #12 cover admittance models only. Are impedance-form fitting and Cauer synthesis wanted, or should the README plan be narrowed to what #3 delivers?
-2. The README plan calls for differential checks against `ngspice` as well as `scikit-rf`. CI requires the `scikit-rf` check (#39) but installs no `ngspice`. Should CI run `ngspice` and make those checks required?
-3. #2 is a single unsplit issue that other issues wait on (#13, #27, #28, #29, #30). Should it be decomposed like #1 and #3, with the shared CLI entry point landing first?
-4. #27 (the adaptive frequency-sweep sampler) is not in the README plan. Is it in scope for this crate, and if so where does it sit relative to plan items 3 to 5?
+2. #2 is a single unsplit issue that other issues wait on (#13, #27, #28, #29, #30). Should it be decomposed like #1 and #3, with the shared CLI entry point landing first?
+3. #27 (the adaptive frequency-sweep sampler) is not in the README plan. Is it in scope for this crate, and if so where does it sit relative to plan items 3 to 5?
