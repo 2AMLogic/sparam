@@ -74,16 +74,22 @@
 //!
 //! # Enforcement
 //!
-//! [`enforce_passivity`] repairs a violating model by perturbing its
-//! residues; see [`enforcement`] for the method.
+//! [`enforce_passivity`] repairs a rational admittance model by perturbing
+//! its residues. [`enforce_scattering_passivity`] scales the residues and
+//! direct term of a rational scattering model.
 
 pub mod enforcement;
 pub mod scattering;
+pub mod scattering_enforcement;
 pub use enforcement::{
     enforce_passivity, EnforcementError, EnforcementResult, EnforcementSettings,
     MAX_WORKING_SET_BYTES,
 };
 pub use scattering::{verify_scattering_passivity, ScatteringPassivityReport};
+pub use scattering_enforcement::{
+    enforce_scattering_passivity, ScatteringEnforcementError, ScatteringEnforcementResult,
+    MAX_SCATTERING_REPAIR_ITERATIONS,
+};
 
 use std::fmt;
 

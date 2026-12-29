@@ -12,9 +12,9 @@ use super::c;
 
 const TAU: f64 = 2.0 * std::f64::consts::PI;
 
-/// The port admittance of an emitted subcircuit at `frequency`, by nodal
-/// analysis of the text alone. `pins[k]` is the pin that port `k` is wired to.
-pub fn solve(text: &str, frequency: f64, pins: &[&str]) -> ComplexMatrix {
+/// Stamp the elements in the text, with pin rows first and `ref` grounded.
+/// `pins[k]` is the pin that port `k` is wired to.
+pub fn nodal_matrix(text: &str, frequency: f64, pins: &[&str]) -> ComplexMatrix {
     let s = c(0.0, TAU * frequency);
     let elements: Vec<Vec<&str>> = text
         .lines()
@@ -58,6 +58,15 @@ pub fn solve(text: &str, frequency: f64, pins: &[&str]) -> ComplexMatrix {
             _ => panic!("unexpected element {element:?}"),
         }
     }
+    matrix
+}
+
+/// The port admittance of an emitted subcircuit at `frequency`, by nodal
+/// analysis of the text alone, with each port voltage fixed in turn.
+pub fn solve(text: &str, frequency: f64, pins: &[&str]) -> ComplexMatrix {
+    let matrix = nodal_matrix(text, frequency, pins);
+    let ports = pins.len();
+    let size = matrix.nrows();
     let states = size - ports;
     let mut admittance = ComplexMatrix::zeros(ports, ports);
     for port in 0..ports {

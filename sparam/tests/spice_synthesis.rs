@@ -3,8 +3,8 @@
 //!
 //! # Fixtures
 //!
-//! Both are lumped circuits written here, sampled, and fitted with
-//! `fit_admittance`; the emitted model is the fitted one.
+//! The admittance fixtures are lumped circuits sampled here. The emitter takes
+//! the model returned by `fit_admittance`.
 //!
 //! * One-port RLC: 2 mS and 0.2 pF in parallel with a series 10 Ω, 5 nH,
 //!   2 pF branch. Band 0.1 to 10 GHz.
@@ -12,12 +12,17 @@
 //!   to port 2, and an oxide capacitor in series with a substrate resistor
 //!   from each port to the reference, 150 fF and 200 Ω at port 1, 100 fF and
 //!   350 Ω at port 2. Band 0.1 to 20 GHz.
+//! * The scattering fixtures include an ideal open, short and through, and a
+//!   directional four-port with a real pole, a conjugate pair and unequal port
+//!   references. Every pin is terminated in its reference impedance.
 //!
 //! # Tolerances
 //!
 //! Every complex entry of `Y` must satisfy
 //! `|ΔY_ik| ≤ absolute + relative·|Y_ik|`: 1e-10 S and 1e-8 for the nodal
 //! solve here, 1e-9 S and 1e-6 for a simulator.
+//! Each `|ΔS_ik|` must stay within 1e-8 for the nodal solve and 1e-6 for
+//! a simulator.
 //!
 //! # Simulator runs
 //!
@@ -27,16 +32,24 @@
 //! `SPICE_ASCIIRAWFILE=1`. A missing simulator skips with a message unless
 //! `SPARAM_REQUIRE_NGSPICE` is set.
 //!
-//! * AC: `.ac dec 20 <band>`, the driven port at `AC 1`, the others at 0 V.
-//! * Step: a 0 to 1 V source behind 50 Ω at the driven port, 50 Ω from the
-//!   other port to ground. One-port: 20 ps rise, 5 ps step, 0 to 5 ns,
+//! * Admittance AC uses `.ac dec 20 <band>`, the driven port at `AC 1` and
+//!   the others at 0 V.
+//! * The admittance step uses a 0 to 1 V source behind 50 Ω at the driven
+//!   port and a 50 Ω load at the other port. One-port: 20 ps rise, 5 ps step, 0 to 5 ns,
 //!   voltages in [−0.1, 1.5] V, end value within 1 mV. Two-port: 20 ps rise,
 //!   2 ps step, 0 to 3 ns, voltages in [−0.3, 1.2] V, end values within 1 mV.
+//! * Scattering decks drive each port through its reference with a 1 V source.
+//!   Sweep 1 MHz to 10 GHz, then step from 0 to 1 V with a 20 ps rise and
+//!   maximum time step of 20 ps. Over 25 ns every pin must stay in
+//!   [−0.25, 1.05] V and settle within 1 mV of its terminated DC voltage.
+
+#[path = "spice_synthesis/scattering.rs"]
+mod scattering;
 
 mod common;
 
 use common::c;
-use common::deck::{scratch_directory, simulate, skip, solve};
+use common::deck::{nodal_matrix, scratch_directory, simulate, skip, solve};
 use nalgebra::DVector;
 use sparam::network::{Complex, ComplexMatrix};
 use sparam::passivity::{PassivityError, Unresolved, Verdict, MAX_STATES};
@@ -204,7 +217,7 @@ fn compare(
 }
 
 fn pins(ports: usize) -> Vec<&'static str> {
-    ["p1", "p2"][..ports].to_vec()
+    ["p1", "p2", "p3", "p4"][..ports].to_vec()
 }
 
 fn check_nodal(text: &str, model: &RationalAdmittance, frequencies: &[f64], pins: &[&str]) {
@@ -247,27 +260,26 @@ fn output_is_deterministic_and_uses_only_primitives() {
             let copy = fixture.model.clone();
             emit_subcircuit(&copy, fixture.name, fixture.band.1).unwrap()
         });
-        let lines: Vec<&str> = text.lines().collect();
-        let pins = if fixture.model.ports() == 1 {
-            "p1 ref"
-        } else {
-            "p1 p2 ref"
+        check_primitives(&text, fixture.name, &pins(fixture.model.ports()));
+    }
+}
+
+fn check_primitives(text: &str, name: &str, pins: &[&str]) {
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], format!(".SUBCKT {name} {} ref", pins.join(" ")));
+    assert_eq!(lines[lines.len() - 1], format!(".ENDS {name}"));
+    for line in &lines[1..lines.len() - 1] {
+        let words: Vec<&str> = line.split(' ').collect();
+        let expected = match &line[..1] {
+            "R" | "C" => 4,
+            "G" => 6,
+            _ => panic!("unexpected card {line}"),
         };
-        assert_eq!(lines[0], format!(".SUBCKT {} {pins}", fixture.name));
-        assert_eq!(lines[lines.len() - 1], format!(".ENDS {}", fixture.name));
-        for line in &lines[1..lines.len() - 1] {
-            let words: Vec<&str> = line.split(' ').collect();
-            let expected = match &line[..1] {
-                "R" | "C" => 4,
-                "G" => 6,
-                _ => panic!("unexpected card {line}"),
-            };
-            assert_eq!(words.len(), expected, "{line}");
-            let value: f64 = words[expected - 1].parse().unwrap();
-            assert!(value.is_finite() && value != 0.0, "{line}");
-            if expected == 4 {
-                assert!(value > 0.0, "{line}");
-            }
+        assert_eq!(words.len(), expected, "{line}");
+        let value: f64 = words[expected - 1].parse().unwrap();
+        assert!(value.is_finite() && value != 0.0, "{line}");
+        if expected == 4 {
+            assert!(value > 0.0, "{line}");
         }
     }
 }
@@ -409,7 +421,7 @@ fn rounding_noise_in_an_otherwise_zero_e_is_left_out() {
 }
 
 /// The AC and step checks of one fixture; `false` when the simulator is absent.
-fn check_simulator(fixture: &Fixture, tag: &str, program: &str, options: &[&str]) -> bool {
+fn check_admittance(fixture: &Fixture, tag: &str, program: &str, options: &[&str]) -> bool {
     let subcircuit = fixture.emit();
     let ports = fixture.model.ports();
     let nodes: Vec<String> = (1..=ports).map(|port| format!("n{port}")).collect();
@@ -504,18 +516,25 @@ fn check_simulator(fixture: &Fixture, tag: &str, program: &str, options: &[&str]
     true
 }
 
+fn check_simulator(tag: &str, program: &str, options: &[&str]) -> bool {
+    for fixture in [one_port(), spiral()] {
+        if !check_admittance(&fixture, tag, program, options) {
+            return false;
+        }
+    }
+    scattering::check_simulator(tag, program, options);
+    true
+}
+
 #[test]
 fn ngspice_reproduces_the_fitted_response() {
     let program = std::env::var("SPARAM_NGSPICE").unwrap_or_else(|_| "ngspice".into());
-    for fixture in [one_port(), spiral()] {
-        if !check_simulator(&fixture, "ngspice", &program, &["-n"]) {
-            assert!(
-                std::env::var_os("SPARAM_REQUIRE_NGSPICE").is_none(),
-                "SPARAM_REQUIRE_NGSPICE is set but {program} was not found"
-            );
-            skip("ngspice_reproduces_the_fitted_response: ngspice is not available");
-            return;
-        }
+    if !check_simulator("ngspice", &program, &["-n"]) {
+        assert!(
+            std::env::var_os("SPARAM_REQUIRE_NGSPICE").is_none(),
+            "SPARAM_REQUIRE_NGSPICE is set but {program} was not found"
+        );
+        skip("ngspice_reproduces_the_fitted_response: ngspice is not available");
     }
 }
 
@@ -525,10 +544,8 @@ fn capsaicin_reproduces_the_fitted_response() {
         skip("capsaicin_reproduces_the_fitted_response: SPARAM_CAPSAICIN is not set");
         return;
     };
-    for fixture in [one_port(), spiral()] {
-        assert!(
-            check_simulator(&fixture, "capsaicin", &program, &[]),
-            "SPARAM_CAPSAICIN names {program}, which was not found"
-        );
-    }
+    assert!(
+        check_simulator("capsaicin", &program, &[]),
+        "SPARAM_CAPSAICIN names {program}, which was not found"
+    );
 }

@@ -8,7 +8,7 @@
 //! [`spice`] emits a verified passive model as a SPICE subcircuit.
 //! [`vecfit`] also fits rational scattering models directly from `S`.
 //! [`passivity::verify_scattering_passivity`] checks their power-wave gain
-//! from DC to infinity.
+//! from DC to infinity, and [`passivity::enforce_scattering_passivity`] repairs them.
 //! [`time_domain`] gives phase, group delay and time-domain responses.
 //! [`trl`] removes distributed two-port fixtures using thru-reflect-line standards.
 //!

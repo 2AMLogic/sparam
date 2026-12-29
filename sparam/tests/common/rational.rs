@@ -2,7 +2,7 @@
 
 use super::c;
 use sparam::network::{Complex, ComplexMatrix};
-use sparam::vecfit::{RationalAdmittance, RealMatrix};
+use sparam::vecfit::{RationalAdmittance, RationalScattering, RealMatrix};
 
 pub const TAU: f64 = 2.0 * std::f64::consts::PI;
 
@@ -22,6 +22,13 @@ pub fn model(
 ) -> RationalAdmittance {
     let (poles, residues) = terms.into_iter().unzip();
     RationalAdmittance::new(poles, residues, square(direct), square(proportional)).unwrap()
+}
+
+pub fn scattering(terms: Vec<(Complex<f64>, ComplexMatrix)>, d: &[f64]) -> RationalScattering {
+    let (poles, residues) = terms.into_iter().unzip();
+    let direct = square(d);
+    let z0 = [75.0, 50.0][..direct.nrows()].to_vec();
+    RationalScattering::new(poles, residues, direct, z0).unwrap()
 }
 
 /// The two terms of `weights · 2σs/(s² + 2σs + ω₀²)`, whose real part on the
