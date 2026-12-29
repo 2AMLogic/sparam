@@ -5,8 +5,9 @@
 //!
 //! The file is read with its per-port references, an admittance model is
 //! fitted, passivity is enforced, the model is emitted as a subcircuit and the
-//! *final* model is compared with the samples. Nothing is written unless every
-//! step succeeds and the RMS S error is at most [`MAX_RMS_S_ERROR`].
+//! admittance realized by the emitted deck is compared with the samples.
+//! Nothing is written unless every step succeeds and the RMS S error is at
+//! most [`MAX_RMS_S_ERROR`].
 //!
 //! # Fit order
 //!
@@ -21,7 +22,7 @@
 //! # Error metrics
 //!
 //! `S_sample` is a sample of the input and `S_model` the S matrix of the final
-//! model at the same frequency and the same per-port references. All metrics
+//! deck at the same frequency and the same per-port references. All metrics
 //! cover all samples and matrix entries. In the report's `errors` object:
 //!
 //! * `rms_s`, `max_s`: RMS and maximum of `|S_model − S_sample|`,
@@ -40,8 +41,12 @@
 //! # Outputs
 //!
 //! Each output must be absent or a regular file, and must be neither the input
-//! nor the other output. Both are first written beside their destinations and
-//! then renamed into place; if the second rename fails the first is undone.
+//! nor the other output. Each output directory is reserved for the duration
+//! of publication, so competing runs sharing a directory may get an output
+//! error. Both files are staged privately with the existing permission bits
+//! on Unix, then renamed into place. If the second rename fails, the first
+//! is undone. A process killed during publication can leave the directory's
+//! `.sparam-fit.lock` and any staged or backed-up files for recovery.
 
 use std::ffi::OsString;
 use std::fs;
@@ -51,7 +56,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use sparam::network::{y_to_s, ComplexMatrix, Network};
 use sparam::passivity::{enforce_passivity, EnforcementResult, EnforcementSettings};
-use sparam::spice::{emit_subcircuit, SpiceError};
+use sparam::spice::{realize_subcircuit, SpiceError};
 use sparam::touchstone::read_file;
 use sparam::vecfit::{fit_scattering, FitError, FitSettings, RationalAdmittance};
 
@@ -164,6 +169,7 @@ struct Candidate {
     fit_iterations: usize,
     enforcement: EnforcementResult,
     deck: String,
+    passivity_tolerance: f64,
     errors: Errors,
 }
 
@@ -183,8 +189,8 @@ impl Rejection {
     fn rank(&self) -> u8 {
         match self {
             Self::Input(_) => 5,
-            Self::Synthesis(_) => 4,
-            Self::Accuracy(_) => 3,
+            Self::Accuracy(_) => 4,
+            Self::Synthesis(_) => 3,
             Self::Repair(_) => 2,
             Self::Fit(_) => 1,
             Self::TooFewSamples(_) => 0,
@@ -246,26 +252,28 @@ fn attempt(
         },
     )
     .map_err(|error| Rejection::Repair(error.to_string()))?;
-    let errors = errors_of(enforcement.model(), network).map_err(Rejection::Repair)?;
+    let max_frequency = network.frequencies().iter().copied().fold(0.0, f64::max);
+    let realized =
+        realize_subcircuit(enforcement.model(), name, max_frequency).map_err(|error| {
+            if matches!(error, SpiceError::Name(_)) {
+                Rejection::Input(input_failure(error.to_string()))
+            } else {
+                Rejection::Synthesis(error.to_string())
+            }
+        })?;
+    let errors = errors_of(&realized.model, network).map_err(Rejection::Synthesis)?;
     // A NaN fails this test too.
     let accurate = errors.rms_s <= MAX_RMS_S_ERROR;
     if !accurate {
         return Err(Rejection::Accuracy(errors.rms_s));
     }
-    let max_frequency = network.frequencies().iter().copied().fold(0.0, f64::max);
-    let deck = emit_subcircuit(enforcement.model(), name, max_frequency).map_err(|error| {
-        if matches!(error, SpiceError::Name(_)) {
-            Rejection::Input(input_failure(error.to_string()))
-        } else {
-            Rejection::Synthesis(error.to_string())
-        }
-    })?;
     Ok(Candidate {
         real_poles,
         conjugate_pairs,
         fit_iterations: fit.iterations(),
         enforcement,
-        deck,
+        deck: realized.text,
+        passivity_tolerance: realized.passivity.tolerance,
         errors,
     })
 }
@@ -408,7 +416,6 @@ fn report_json(network: &Network, options: &Options, chosen: &Candidate, tried: 
     let references = network.reference_impedances();
     let model = chosen.enforcement.model();
     let real = model.poles().iter().filter(|pole| pole.im == 0.0).count();
-    let passivity = chosen.enforcement.report();
     let errors = &chosen.errors;
     json!({
         "schema_version": SCHEMA_VERSION,
@@ -426,16 +433,16 @@ fn report_json(network: &Network, options: &Options, chosen: &Candidate, tried: 
             "candidates_tried": tried,
             "real_poles": chosen.real_poles,
             "conjugate_pairs": chosen.conjugate_pairs,
-            "order": chosen.real_poles + 2 * chosen.conjugate_pairs,
+            "order": model.poles().len(),
             // Pole relocation may change the split.
             "model_real_poles": real,
             "model_conjugate_pairs": (model.poles().len() - real) / 2,
             "fit_iterations": chosen.fit_iterations,
         },
         "passivity": {
-            // `enforce_passivity` returns nothing else.
+            // `realize_subcircuit` requires the realized model to pass.
             "verdict": "passive",
-            "tolerance": passivity.tolerance,
+            "tolerance": chosen.passivity_tolerance,
         },
         "enforcement": {
             "iterations": chosen.enforcement.iterations(),
@@ -483,8 +490,8 @@ fn same_file(a: &Path, b: &Path) -> bool {
     resolve(a) == resolve(b)
 }
 
-fn check_outputs(options: &Options) -> Result<(), Failure> {
-    for output in [&options.deck, &options.report] {
+fn check_outputs(options: &Options) -> Result<[Option<fs::Permissions>; 2], Failure> {
+    let permissions = |output: &Path| {
         if same_file(output, &options.input) {
             return Err(input_failure(format!(
                 "{} would overwrite the input",
@@ -492,96 +499,158 @@ fn check_outputs(options: &Options) -> Result<(), Failure> {
             )));
         }
         match fs::symlink_metadata(output) {
-            Ok(metadata) if !metadata.is_file() => {
-                return Err(input_failure(format!(
-                    "{} exists and is not a regular file",
-                    output.display()
-                )));
-            }
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                return Err(cannot_write(output, &error));
-            }
-            _ => {}
+            Ok(metadata) if metadata.is_file() => Ok(Some(metadata.permissions())),
+            Ok(_) => Err(input_failure(format!(
+                "{} exists and is not a regular file",
+                output.display()
+            ))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(cannot_write(output, &error)),
         }
-    }
+    };
+    let outputs = [permissions(&options.deck)?, permissions(&options.report)?];
     if same_file(&options.deck, &options.report) {
-        return Err(input_failure("-o and --report name the same file"));
+        return Err(same_output());
     }
-    Ok(())
+    Ok(outputs)
+}
+
+fn same_output() -> Failure {
+    input_failure("-o and --report name the same file")
 }
 
 fn cannot_write(path: &Path, error: &io::Error) -> Failure {
     input_failure(format!("cannot write {}: {error}", path.display()))
 }
 
-/// An unused name beside `path`.
-fn spare_name(path: &Path) -> PathBuf {
-    (0..)
-        .map(|n| parent(path).join(format!(".sparam-{}-{n}.tmp", std::process::id())))
-        .find(|candidate| fs::symlink_metadata(candidate).is_err())
-        .expect("an unbounded search")
+const STAGED_DECK: &str = "deck.new";
+const STAGED_REPORT: &str = "report.new";
+const BACKUP_DECK: &str = "deck.old";
+
+/// Creating a directory is exclusive, including through another path to the
+/// same parent. The lock also provides private staging on the destination
+/// filesystem, even when the two outputs are on different filesystems.
+struct OutputDirectory(PathBuf);
+
+impl OutputDirectory {
+    fn lock(destination: &Path) -> Result<Self, Failure> {
+        let path = parent(destination).join(".sparam-fit.lock");
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt as _;
+
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        builder.create(&path).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                input_failure(format!(
+                    "cannot write {}: output directory is locked ({})",
+                    destination.display(),
+                    path.display()
+                ))
+            } else {
+                cannot_write(destination, &error)
+            }
+        })?;
+        Ok(Self(path))
+    }
 }
 
-/// Writes `text` to a new file beside `destination`.
-fn stage(destination: &Path, text: &str) -> io::Result<PathBuf> {
-    let path = spare_name(destination);
+impl Drop for OutputDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0.join(STAGED_DECK));
+        let _ = fs::remove_file(self.0.join(STAGED_REPORT));
+        // A backup is retained if restoring it failed.
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+fn stage(path: &Path, text: &str, permissions: Option<fs::Permissions>) -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)?;
-    if let Err(error) = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
-        let _ = fs::remove_file(&path);
-        return Err(error);
+        .open(path)?;
+    file.write_all(text.as_bytes())?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)?;
     }
-    Ok(path)
+    file.sync_all()
 }
 
-/// Renames both staged files into place, or neither.
+/// An output name held through publication. Vacant names are claimed with
+/// create_new so their distinctness follows the destination filesystem's
+/// naming rules, even when there was no file to compare at preflight.
+struct Destination<'a> {
+    path: &'a Path,
+    remove_on_drop: bool,
+}
+
+impl<'a> Destination<'a> {
+    fn reserve(path: &'a Path, vacant: bool) -> io::Result<Self> {
+        if vacant {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            options.open(path)?;
+        }
+        Ok(Self {
+            path,
+            remove_on_drop: vacant,
+        })
+    }
+}
+
+impl Drop for Destination<'_> {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
+/// Publish both staged files under the directory locks, restoring the deck
+/// if the report cannot be published.
 fn commit(
-    staged_deck: &Path,
-    deck: &Path,
-    staged_report: &Path,
-    report: &Path,
+    deck: &mut Destination<'_>,
+    deck_directory: &Path,
+    report: &mut Destination<'_>,
+    report_directory: &Path,
 ) -> Result<(), Failure> {
-    let backup = if fs::symlink_metadata(deck).is_ok() {
-        let backup = spare_name(deck);
-        fs::rename(deck, &backup).map_err(|error| cannot_write(deck, &error))?;
-        Some(backup)
-    } else {
-        None
+    let backup = deck_directory.join(BACKUP_DECK);
+    let had_deck = !deck.remove_on_drop;
+    if had_deck {
+        fs::rename(deck.path, &backup).map_err(|error| cannot_write(deck.path, &error))?;
+    }
+    let publish = |directory: &Path, name: &str, destination: &Path| {
+        fs::rename(directory.join(name), destination)
+            .map_err(|error| cannot_write(destination, &error))
     };
-    let result = fs::rename(staged_deck, deck)
-        .map_err(|error| cannot_write(deck, &error))
-        .and_then(|()| {
-            fs::rename(staged_report, report).map_err(|error| cannot_write(report, &error))
-        });
-    match (result, backup) {
-        (Ok(()), Some(backup)) => {
-            // Both outputs are in place; a leftover backup is harmless.
-            let _ = fs::remove_file(backup);
+    let result = publish(deck_directory, STAGED_DECK, deck.path)
+        .and_then(|()| publish(report_directory, STAGED_REPORT, report.path));
+    match result {
+        Ok(()) => {
+            deck.remove_on_drop = false;
+            report.remove_on_drop = false;
+            if had_deck {
+                let _ = fs::remove_file(backup);
+            }
             Ok(())
         }
-        (Ok(()), None) => Ok(()),
-        (Err(mut failure), backup) => {
-            let restored = match &backup {
-                Some(backup) => fs::rename(backup, deck),
-                None => match fs::remove_file(deck) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-                    _ => Ok(()),
-                },
-            };
-            if let Err(error) = restored {
-                failure.message.push_str(&format!(
-                    "; {} could not be restored: {error}",
-                    deck.display()
-                ));
-                if let Some(backup) = backup {
-                    failure
-                        .message
-                        .push_str(&format!("; its contents are in {}", backup.display()));
+        Err(mut failure) => {
+            if had_deck {
+                if let Err(error) = fs::rename(&backup, deck.path) {
+                    failure.message.push_str(&format!(
+                        "; {} could not be restored: {error}; its contents are in {}",
+                        deck.path.display(),
+                        backup.display()
+                    ));
                 }
             }
             Err(failure)
@@ -590,21 +659,39 @@ fn commit(
 }
 
 fn write_outputs(options: &Options, deck: &str, report: &str) -> Result<(), Failure> {
-    let staged_deck =
-        stage(&options.deck, deck).map_err(|error| cannot_write(&options.deck, &error))?;
-    let staged_report = match stage(&options.report, report) {
-        Ok(path) => path,
-        Err(error) => {
-            let _ = fs::remove_file(&staged_deck);
-            return Err(cannot_write(&options.report, &error));
-        }
+    let deck_directory = OutputDirectory::lock(&options.deck)?;
+    let other_directory = if same_file(parent(&options.deck), parent(&options.report)) {
+        None
+    } else {
+        Some(OutputDirectory::lock(&options.report)?)
     };
-    let result = commit(&staged_deck, &options.deck, &staged_report, &options.report);
-    if result.is_err() {
-        let _ = fs::remove_file(&staged_deck);
-        let _ = fs::remove_file(&staged_report);
-    }
-    result
+    let report_directory = &other_directory.as_ref().unwrap_or(&deck_directory).0;
+
+    // Recheck after acquiring both locks. Another fit may have published a
+    // pair while this one was searching for a model.
+    let [deck_permissions, report_permissions] = check_outputs(options)?;
+    let deck_vacant = deck_permissions.is_none();
+    let report_vacant = report_permissions.is_none();
+    stage(&deck_directory.0.join(STAGED_DECK), deck, deck_permissions)
+        .map_err(|error| cannot_write(&options.deck, &error))?;
+    stage(
+        &report_directory.join(STAGED_REPORT),
+        report,
+        report_permissions,
+    )
+    .map_err(|error| cannot_write(&options.report, &error))?;
+
+    let mut deck = Destination::reserve(&options.deck, deck_vacant)
+        .map_err(|error| cannot_write(&options.deck, &error))?;
+    let mut report = Destination::reserve(&options.report, report_vacant).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists && same_file(&options.deck, &options.report)
+        {
+            same_output()
+        } else {
+            cannot_write(&options.report, &error)
+        }
+    })?;
+    commit(&mut deck, &deck_directory.0, &mut report, report_directory)
 }
 
 /// `sparam fit` with the arguments after the command name.
@@ -680,27 +767,90 @@ mod tests {
     }
 
     #[test]
+    fn a_second_writer_sharing_an_output_cannot_publish() {
+        let directory =
+            std::env::temp_dir().join(format!("sparam-lock-test-{}", std::process::id()));
+        let other_directory = directory.join("other");
+        fs::create_dir_all(&other_directory).unwrap();
+        let options = Options {
+            input: directory.join("in.s1p"),
+            deck: directory.join("out.sp"),
+            report: other_directory.join("fit.json"),
+            name: DEFAULT_NAME.to_owned(),
+            order: None,
+        };
+        fs::write(&options.deck, "old deck").unwrap();
+        fs::write(&options.report, "old report").unwrap();
+
+        let lock = OutputDirectory::lock(&options.report).unwrap();
+        let failure = write_outputs(&options, "new deck", "new report").unwrap_err();
+        assert!(failure.message.contains("output directory is locked"));
+        assert_eq!(fs::read_to_string(&options.deck).unwrap(), "old deck");
+        assert_eq!(fs::read_to_string(&options.report).unwrap(), "old report");
+        // Dropping the first lock after a failed second acquisition lets a
+        // later writer publish to both paths.
+        drop(lock);
+        write_outputs(&options, "new deck", "new report").unwrap();
+        assert_eq!(fs::read_to_string(&options.deck).unwrap(), "new deck");
+        assert_eq!(fs::read_to_string(&options.report).unwrap(), "new report");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_vacant_name_can_only_be_reserved_once() {
+        let directory =
+            std::env::temp_dir().join(format!("sparam-reservation-test-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let deck = directory.join("result.sp");
+        let alias = directory.join(".").join("result.sp");
+        let reservation = Destination::reserve(&deck, true).unwrap();
+        let Err(error) = Destination::reserve(&alias, true) else {
+            panic!("an alias of a reserved name was reserved again");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        drop(reservation);
+        assert!(!deck.exists());
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
     fn a_failed_second_rename_undoes_the_first() {
         let directory =
             std::env::temp_dir().join(format!("sparam-commit-test-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
         let deck = directory.join("out.sp");
         let report = directory.join("fit.json");
-        fs::write(&report, "old report").unwrap();
-        for old_deck in [Some("old deck"), None] {
-            match old_deck {
-                Some(text) => fs::write(&deck, text).unwrap(),
-                None => fs::remove_file(&deck).unwrap(),
+        for (old_deck, old_report) in [
+            (Some("old deck"), Some("old report")),
+            (None, Some("old report")),
+            (Some("old deck"), None),
+            (None, None),
+        ] {
+            if let Some(text) = old_deck {
+                fs::write(&deck, text).unwrap();
             }
-            let staged = stage(&deck, "new deck").unwrap();
-            // A staged report that is not there makes its rename fail.
-            let missing = directory.join("missing");
-            let failure = commit(&staged, &deck, &missing, &report).unwrap_err();
-            assert!(failure.message.contains("fit.json"), "{}", failure.message);
+            if let Some(text) = old_report {
+                fs::write(&report, text).unwrap();
+            }
+            {
+                let lock = OutputDirectory::lock(&deck).unwrap();
+                let mut deck = Destination::reserve(&deck, old_deck.is_none()).unwrap();
+                let mut report = Destination::reserve(&report, old_report.is_none()).unwrap();
+                stage(&lock.0.join(STAGED_DECK), "new deck", None).unwrap();
+                // There is no staged report, so its rename fails.
+                let failure = commit(&mut deck, &lock.0, &mut report, &lock.0).unwrap_err();
+                assert!(failure.message.contains("fit.json"), "{}", failure.message);
+            }
             assert_eq!(fs::read_to_string(&deck).ok().as_deref(), old_deck);
-            assert_eq!(fs::read_to_string(&report).unwrap(), "old report");
-            let files = 1 + usize::from(old_deck.is_some());
+            assert_eq!(fs::read_to_string(&report).ok().as_deref(), old_report);
+            let files = usize::from(old_deck.is_some()) + usize::from(old_report.is_some());
             assert_eq!(fs::read_dir(&directory).unwrap().count(), files);
+            if old_deck.is_some() {
+                fs::remove_file(&deck).unwrap();
+            }
+            if old_report.is_some() {
+                fs::remove_file(&report).unwrap();
+            }
         }
         fs::remove_dir_all(&directory).unwrap();
     }

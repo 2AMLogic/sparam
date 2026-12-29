@@ -63,7 +63,7 @@ then from order 2 as real poles only, up to the first with an RMS S error of
 at most 0.001, else the successful one with the smallest error. The report
 records the order.
 
-fit writes both files only if the final model has an RMS error
+fit writes both files only if the emitted circuit has an RMS error
 |S_model - S_sample| of at most 0.01 (over all samples and entries, at the
 input's references); otherwise neither is created or changed. The report also
 has the maximum of that error, the magnitude error in dB and the phase error

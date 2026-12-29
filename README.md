@@ -60,7 +60,7 @@ and how undefined values are reported.
 model, enforces passivity and writes a `.SUBCKT` (pins `p1` … `pN` `ref`) and a
 JSON report with its own `schema_version` 1: the fit order, references,
 passivity verdict, enforcement iterations, and the RMS and maximum error of the
-final model in linear S, dB and degrees. The order is searched
+emitted circuit in linear S, dB and degrees. The order is searched
 deterministically, or set with `--real-poles` and `--pole-pairs`. Both files are
 written only if the RMS `|S_model - S_sample|` is at most 0.01; otherwise the
 command exits nonzero and leaves both paths as they were. The
