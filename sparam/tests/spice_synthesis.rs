@@ -3,8 +3,8 @@
 //!
 //! # Fixtures
 //!
-//! Both are lumped circuits written here, sampled, and fitted with
-//! `fit_admittance`; the emitted model is the fitted one.
+//! The admittance fixtures are lumped circuits sampled here. The emitter takes
+//! the model returned by `fit_admittance`.
 //!
 //! * One-port RLC: 2 mS and 0.2 pF in parallel with a series 10 Ω, 5 nH,
 //!   2 pF branch. Band 0.1 to 10 GHz.
@@ -12,12 +12,17 @@
 //!   to port 2, and an oxide capacitor in series with a substrate resistor
 //!   from each port to the reference, 150 fF and 200 Ω at port 1, 100 fF and
 //!   350 Ω at port 2. Band 0.1 to 20 GHz.
+//! * The scattering fixtures include an ideal open, short and through, and a
+//!   directional four-port with a real pole, a conjugate pair and unequal port
+//!   references. Every pin is terminated in its reference impedance.
 //!
 //! # Tolerances
 //!
 //! Every complex entry of `Y` must satisfy
 //! `|ΔY_ik| ≤ absolute + relative·|Y_ik|`: 1e-10 S and 1e-8 for the nodal
 //! solve here, 1e-9 S and 1e-6 for a simulator.
+//! Each `|ΔS_ik|` must stay within 1e-8 for the nodal solve and 1e-6 for
+//! a simulator.
 //!
 //! # Simulator runs
 //!
@@ -27,28 +32,31 @@
 //! `SPICE_ASCIIRAWFILE=1`. A missing simulator skips with a message unless
 //! `SPARAM_REQUIRE_NGSPICE` is set.
 //!
-//! * AC: `.ac dec 20 <band>`, the driven port at `AC 1`, the others at 0 V.
-//! * Step: a 0 to 1 V source behind 50 Ω at the driven port, 50 Ω from the
-//!   other port to ground. One-port: 20 ps rise, 5 ps step, 0 to 5 ns,
+//! * Admittance AC uses `.ac dec 20 <band>`, the driven port at `AC 1` and
+//!   the others at 0 V.
+//! * The admittance step uses a 0 to 1 V source behind 50 Ω at the driven
+//!   port and a 50 Ω load at the other port. One-port: 20 ps rise, 5 ps step, 0 to 5 ns,
 //!   voltages in [−0.1, 1.5] V, end value within 1 mV. Two-port: 20 ps rise,
 //!   2 ps step, 0 to 3 ns, voltages in [−0.3, 1.2] V, end values within 1 mV.
+//! * Scattering decks drive each port through its reference with a 1 V source.
+//!   Sweep 1 MHz to 10 GHz, then step from 0 to 1 V with a 20 ps rise and
+//!   maximum time step of 20 ps. Over 25 ns every pin must stay in
+//!   [−0.25, 1.05] V and settle within 1 mV of its terminated DC voltage.
 
-use std::collections::BTreeMap;
-use std::io::{ErrorKind, Write as _};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+#[path = "spice_synthesis/scattering.rs"]
+mod scattering;
 
-use nalgebra::{DMatrix, DVector};
+mod common;
+
+use common::c;
+use common::deck::{nodal_matrix, scratch_directory, simulate, skip, solve};
+use nalgebra::DVector;
 use sparam::network::{Complex, ComplexMatrix};
 use sparam::passivity::{PassivityError, Unresolved, Verdict, MAX_STATES};
 use sparam::spice::{emit_subcircuit, SpiceError};
 use sparam::vecfit::{fit_admittance, FitSettings, RationalAdmittance, RealMatrix};
 
 const TAU: f64 = 2.0 * std::f64::consts::PI;
-
-fn c(re: f64, im: f64) -> Complex<f64> {
-    Complex::new(re, im)
-}
 
 struct Step {
     stop: f64,
@@ -208,73 +216,8 @@ fn compare(
     Ok(())
 }
 
-/// The port admittance of an emitted subcircuit at `frequency`, by nodal
-/// analysis of the text alone. `pins[k]` is the pin that port `k` is wired to.
-fn solve(text: &str, frequency: f64, pins: &[&str]) -> ComplexMatrix {
-    let s = c(0.0, TAU * frequency);
-    let elements: Vec<Vec<&str>> = text
-        .lines()
-        .filter(|line| !line.starts_with('.'))
-        .map(|line| line.split_whitespace().collect())
-        .collect();
-    let mut internal = BTreeMap::new();
-    for element in &elements {
-        for &node in &element[1..element.len() - 1] {
-            if node != "ref" && !pins.contains(&node) {
-                let next = internal.len();
-                internal.entry(node).or_insert(next);
-            }
-        }
-    }
-    let ports = pins.len();
-    let index = |node: &str| {
-        pins.iter()
-            .position(|&pin| pin == node)
-            .or_else(|| internal.get(node).map(|&at| ports + at))
-    };
-    let size = ports + internal.len();
-    let mut matrix = DMatrix::<Complex<f64>>::zeros(size, size);
-    for element in &elements {
-        let value: f64 = element[element.len() - 1].parse().unwrap();
-        // Current `gain·(v(c) − v(d))` leaves node `a` and enters node `b`.
-        let mut stamp = |a: &str, b: &str, control: (&str, &str), gain: Complex<f64>| {
-            for (node, sign) in [(a, 1.0), (b, -1.0)] {
-                for (other, polarity) in [(control.0, 1.0), (control.1, -1.0)] {
-                    if let (Some(row), Some(column)) = (index(node), index(other)) {
-                        matrix[(row, column)] += gain * sign * polarity;
-                    }
-                }
-            }
-        };
-        let (a, b) = (element[1], element[2]);
-        match element[0].as_bytes()[0] {
-            b'R' => stamp(a, b, (a, b), c(1.0 / value, 0.0)),
-            b'C' => stamp(a, b, (a, b), s * value),
-            b'G' => stamp(a, b, (element[3], element[4]), c(value, 0.0)),
-            _ => panic!("unexpected element {element:?}"),
-        }
-    }
-    let states = size - ports;
-    let mut admittance = ComplexMatrix::zeros(ports, ports);
-    for port in 0..ports {
-        let mut voltages = DVector::<Complex<f64>>::zeros(size);
-        voltages[port] = c(1.0, 0.0);
-        if states > 0 {
-            let system = matrix.view((ports, ports), (states, states)).into_owned();
-            let drive = -matrix.view((ports, port), (states, 1)).into_owned();
-            let solution = system.lu().solve(&drive).unwrap();
-            voltages.rows_mut(ports, states).copy_from(&solution);
-        }
-        let currents = &matrix * &voltages;
-        admittance
-            .column_mut(port)
-            .copy_from(&currents.rows(0, ports));
-    }
-    admittance
-}
-
 fn pins(ports: usize) -> Vec<&'static str> {
-    ["p1", "p2"][..ports].to_vec()
+    ["p1", "p2", "p3", "p4"][..ports].to_vec()
 }
 
 fn check_nodal(text: &str, model: &RationalAdmittance, frequencies: &[f64], pins: &[&str]) {
@@ -317,27 +260,26 @@ fn output_is_deterministic_and_uses_only_primitives() {
             let copy = fixture.model.clone();
             emit_subcircuit(&copy, fixture.name, fixture.band.1).unwrap()
         });
-        let lines: Vec<&str> = text.lines().collect();
-        let pins = if fixture.model.ports() == 1 {
-            "p1 ref"
-        } else {
-            "p1 p2 ref"
+        check_primitives(&text, fixture.name, &pins(fixture.model.ports()));
+    }
+}
+
+fn check_primitives(text: &str, name: &str, pins: &[&str]) {
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], format!(".SUBCKT {name} {} ref", pins.join(" ")));
+    assert_eq!(lines[lines.len() - 1], format!(".ENDS {name}"));
+    for line in &lines[1..lines.len() - 1] {
+        let words: Vec<&str> = line.split(' ').collect();
+        let expected = match &line[..1] {
+            "R" | "C" => 4,
+            "G" => 6,
+            _ => panic!("unexpected card {line}"),
         };
-        assert_eq!(lines[0], format!(".SUBCKT {} {pins}", fixture.name));
-        assert_eq!(lines[lines.len() - 1], format!(".ENDS {}", fixture.name));
-        for line in &lines[1..lines.len() - 1] {
-            let words: Vec<&str> = line.split(' ').collect();
-            let expected = match &line[..1] {
-                "R" | "C" => 4,
-                "G" => 6,
-                _ => panic!("unexpected card {line}"),
-            };
-            assert_eq!(words.len(), expected, "{line}");
-            let value: f64 = words[expected - 1].parse().unwrap();
-            assert!(value.is_finite() && value != 0.0, "{line}");
-            if expected == 4 {
-                assert!(value > 0.0, "{line}");
-            }
+        assert_eq!(words.len(), expected, "{line}");
+        let value: f64 = words[expected - 1].parse().unwrap();
+        assert!(value.is_finite() && value != 0.0, "{line}");
+        if expected == 4 {
+            assert!(value > 0.0, "{line}");
         }
     }
 }
@@ -478,93 +420,14 @@ fn rounding_noise_in_an_otherwise_zero_e_is_left_out() {
     check_nodal(&text, &model, &[1.0e8, 1.0e9], &pins(1));
 }
 
-/// The vectors of an ASCII raw file, by lower-case name.
-fn read_raw(text: &str) -> BTreeMap<String, Vec<Complex<f64>>> {
-    let header = |key: &str| {
-        text.lines()
-            .find_map(|line| line.strip_prefix(key))
-            .unwrap_or_else(|| panic!("no {key} in the raw file"))
-            .trim()
-    };
-    let variables: usize = header("No. Variables:").parse().unwrap();
-    let points: usize = header("No. Points:").parse().unwrap();
-    let names: Vec<String> = text
-        .lines()
-        .skip_while(|line| !line.starts_with("Variables:"))
-        .skip(1)
-        .take(variables)
-        .map(|line| line.split_whitespace().nth(1).unwrap().to_lowercase())
-        .collect();
-    let mut values = text.split_once("Values:").unwrap().1.split_whitespace();
-    let mut vectors = vec![Vec::with_capacity(points); variables];
-    for point in 0..points {
-        assert_eq!(values.next().unwrap().parse(), Ok(point));
-        for vector in &mut vectors {
-            let value = values.next().unwrap();
-            let (re, im) = value.split_once(',').unwrap_or((value, "0"));
-            vector.push(c(re.parse().unwrap(), im.parse().unwrap()));
-        }
-    }
-    names.into_iter().zip(vectors).collect()
-}
-
-/// A new directory for the decks and results of one simulator check, so that
-/// overlapping runs of this test never share a file.
-fn scratch_directory() -> PathBuf {
-    let parent = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("spice_synthesis");
-    std::fs::create_dir_all(&parent).unwrap();
-    for attempt in 0.. {
-        let directory = parent.join(format!("{}_{attempt}", std::process::id()));
-        match std::fs::create_dir(&directory) {
-            Ok(()) => return directory,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => panic!("cannot create {}: {error}", directory.display()),
-        }
-    }
-    unreachable!()
-}
-
-/// Runs a deck in `directory`; `None` when the executable does not exist.
-fn simulate(
-    program: &str,
-    options: &[&str],
-    directory: &Path,
-    label: &str,
-    deck: &str,
-) -> Option<BTreeMap<String, Vec<Complex<f64>>>> {
-    let path = directory.join(format!("{label}.cir"));
-    let raw = directory.join(format!("{label}.raw"));
-    std::fs::write(&path, deck).unwrap();
-    let output = Command::new(program)
-        .args(options)
-        .args(["-b", "-r"])
-        .arg(&raw)
-        .arg(&path)
-        .env("SPICE_ASCIIRAWFILE", "1")
-        .current_dir(directory)
-        .output();
-    let output = match output {
-        Ok(output) => output,
-        Err(error) if error.kind() == ErrorKind::NotFound => return None,
-        Err(error) => panic!("cannot run {program}: {error}"),
-    };
-    assert!(
-        output.status.success() && raw.exists(),
-        "{program} failed on {label}:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Some(read_raw(&std::fs::read_to_string(&raw).unwrap()))
-}
-
 /// The AC and step checks of one fixture; `false` when the simulator is absent.
-fn check_simulator(fixture: &Fixture, tag: &str, program: &str, options: &[&str]) -> bool {
+fn check_admittance(fixture: &Fixture, tag: &str, program: &str, options: &[&str]) -> bool {
     let subcircuit = fixture.emit();
     let ports = fixture.model.ports();
     let nodes: Vec<String> = (1..=ports).map(|port| format!("n{port}")).collect();
     let instance = format!("X1 {} 0 {}", nodes.join(" "), fixture.name);
     // Kept when a check fails, for inspection.
-    let directory = scratch_directory();
+    let directory = scratch_directory("spice_synthesis");
     let mut columns = Vec::new();
     for driven in 0..ports {
         let sources: String = (0..ports)
@@ -653,24 +516,25 @@ fn check_simulator(fixture: &Fixture, tag: &str, program: &str, options: &[&str]
     true
 }
 
-fn skip(message: &str) {
-    // Written to the handle directly so that a skip is not captured.
-    #[allow(clippy::explicit_write)]
-    writeln!(std::io::stderr(), "SKIPPED {message}").unwrap();
+fn check_simulator(tag: &str, program: &str, options: &[&str]) -> bool {
+    for fixture in [one_port(), spiral()] {
+        if !check_admittance(&fixture, tag, program, options) {
+            return false;
+        }
+    }
+    scattering::check_simulator(tag, program, options);
+    true
 }
 
 #[test]
 fn ngspice_reproduces_the_fitted_response() {
     let program = std::env::var("SPARAM_NGSPICE").unwrap_or_else(|_| "ngspice".into());
-    for fixture in [one_port(), spiral()] {
-        if !check_simulator(&fixture, "ngspice", &program, &["-n"]) {
-            assert!(
-                std::env::var_os("SPARAM_REQUIRE_NGSPICE").is_none(),
-                "SPARAM_REQUIRE_NGSPICE is set but {program} was not found"
-            );
-            skip("ngspice_reproduces_the_fitted_response: ngspice is not available");
-            return;
-        }
+    if !check_simulator("ngspice", &program, &["-n"]) {
+        assert!(
+            std::env::var_os("SPARAM_REQUIRE_NGSPICE").is_none(),
+            "SPARAM_REQUIRE_NGSPICE is set but {program} was not found"
+        );
+        skip("ngspice_reproduces_the_fitted_response: ngspice is not available");
     }
 }
 
@@ -680,10 +544,8 @@ fn capsaicin_reproduces_the_fitted_response() {
         skip("capsaicin_reproduces_the_fitted_response: SPARAM_CAPSAICIN is not set");
         return;
     };
-    for fixture in [one_port(), spiral()] {
-        assert!(
-            check_simulator(&fixture, "capsaicin", &program, &[]),
-            "SPARAM_CAPSAICIN names {program}, which was not found"
-        );
-    }
+    assert!(
+        check_simulator("capsaicin", &program, &[]),
+        "SPARAM_CAPSAICIN names {program}, which was not found"
+    );
 }

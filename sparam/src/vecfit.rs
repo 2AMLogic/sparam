@@ -3,8 +3,10 @@
 //! scattering models ([`RationalScattering`], [`fit_scattering_direct`]).
 //!
 //! [`crate::passivity::verify_scattering_passivity`] checks a scattering fit
-//! from DC to infinity. Passivity repair and [`crate::spice`] take admittance
-//! models.
+//! from DC to infinity. [`crate::passivity::enforce_scattering_passivity`]
+//! repairs a violating scattering fit. To emit a verified passive fit as a
+//! SPICE subcircuit, use [`crate::spice::emit_scattering_subcircuit`] for a
+//! scattering model or [`crate::spice::emit_subcircuit`] for an admittance model.
 //!
 //! # Model
 //!
@@ -662,6 +664,8 @@ pub enum FitError {
     Network(NetworkError),
     /// `real_poles` and `conjugate_pairs` are both zero.
     NoPoles,
+    /// The requested order or least-squares dimensions cannot be represented.
+    Dimensions,
     /// `max_iterations` is zero.
     IterationLimit {
         /// The offending limit.
@@ -750,6 +754,7 @@ impl fmt::Display for FitError {
                 f,
                 "a fit needs at least one pole: real_poles and conjugate_pairs are both zero"
             ),
+            Self::Dimensions => write!(f, "the requested fit dimensions are too large"),
             Self::IterationLimit { limit } => {
                 write!(f, "max_iterations must be at least one, got {limit}")
             }
@@ -1508,16 +1513,35 @@ fn relative_rms_error(
 /// The part of a fit that is common to every model: the sample count check,
 /// the pole relocation and the residue identification.
 fn identify(prepared: &Prepared, settings: &FitSettings) -> Result<(Parts, usize, f64), FitError> {
-    let order = settings.real_poles + 2 * settings.conjugate_pairs;
+    let order = settings
+        .conjugate_pairs
+        .checked_mul(2)
+        .and_then(|paired| settings.real_poles.checked_add(paired))
+        .ok_or(FitError::Dimensions)?;
+    let per_response = order
+        .checked_add(1 + usize::from(prepared.proportional))
+        .ok_or(FitError::Dimensions)?;
     let responses = prepared.entries.len();
-    let unknowns = responses * prepared.per_response(order) + order;
+    let unknowns = responses
+        .checked_mul(per_response)
+        .and_then(|residues| residues.checked_add(order))
+        .ok_or(FitError::Dimensions)?;
+    let equations_per_sample = responses.checked_mul(2).ok_or(FitError::Dimensions)?;
+    let required = unknowns / equations_per_sample + 1;
     let count = prepared.s.len();
-    if 2 * count * responses <= unknowns {
+    if count < required {
         return Err(FitError::TooFewSamples {
             samples: count,
-            required: unknowns / (2 * responses) + 1,
+            required,
         });
     }
+    // Relocation allocates this design matrix; residue identification has
+    // the same row count and fewer columns.
+    count
+        .checked_mul(equations_per_sample)
+        .and_then(|rows| rows.checked_mul(unknowns))
+        .filter(|&elements| elements <= isize::MAX as usize / size_of::<f64>())
+        .ok_or(FitError::Dimensions)?;
     let (terms, iterations, pole_shift) =
         relocate(initial_terms(prepared.band, settings), prepared, settings)?;
     let (design, rhs, _) = assemble(&terms, prepared, false);

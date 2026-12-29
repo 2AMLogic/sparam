@@ -8,7 +8,7 @@
 //! [`spice`] emits a verified passive model as a SPICE subcircuit.
 //! [`vecfit`] also fits rational scattering models directly from `S`.
 //! [`passivity::verify_scattering_passivity`] checks their power-wave gain
-//! from DC to infinity.
+//! from DC to infinity, and [`passivity::enforce_scattering_passivity`] repairs them.
 //! [`time_domain`] gives phase, group delay and time-domain responses.
 //! [`trl`] removes distributed two-port fixtures using thru-reflect-line standards.
 //! [`deembed`] removes lumped pads and leads using open and short standards.
@@ -16,7 +16,9 @@
 //! [`checks`] tests sampled data for passivity and reciprocity and computes
 //! two-port stability and gain figures. [`passives`] extracts inductor figures.
 //! The `sparam` binary reports the checks and inductor figures as JSON and
-//! de-embeds two-port measurements.
+//! de-embeds two-port measurements. Its `fit` command writes a passive SPICE
+//! subcircuit fitted to a Touchstone file with a JSON report of its error
+//! against the samples.
 
 pub mod causality;
 pub mod checks;

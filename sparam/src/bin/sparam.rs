@@ -1,7 +1,8 @@
 //! `sparam check` and `sparam inductor`: deterministic, bounded JSON reports of
-//! a Touchstone file. `sparam deembed` writes a de-embedded two-port and, on
-//! request, a JSON report of the run. [`USAGE`] is the interface;
-//! [`SCHEMA_VERSION`] changes when a field is removed or changes meaning.
+//! a Touchstone file. `sparam deembed` writes a corrected two-port with an
+//! optional JSON report. `sparam fit` writes a fitted passive SPICE subcircuit
+//! and a report. See [`USAGE`] and [`fit`]. [`SCHEMA_VERSION`] and that of
+//! [`fit`] change when a field is removed or changes meaning.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -20,6 +21,9 @@ use sparam::network::{Complex, Network};
 use sparam::passives::{self, Mode};
 use sparam::touchstone::{read_file, write_string, WriteOptions};
 
+#[path = "sparam/fit.rs"]
+mod fit;
+
 const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_MAX_POINTS: usize = 1000;
 /// Most ports listed of one singular vector.
@@ -31,6 +35,7 @@ usage: sparam check    <file.sNp> [options]
        sparam deembed --method <open|short|open-short|short-open>
               --dut <meas.s2p> [--open <open.s2p>] [--short <short.s2p>]
               -o <dut.s2p> [--json <report.json>]
+       sparam fit      <file.sNp> -o <out.sp> --report <fit.json> [fit options]
 
 check     passivity and reciprocity of every sample; for a 2-port also
           K, |Delta|, mu, mu', MSG, MAG and Mason's U
@@ -44,6 +49,8 @@ deembed   remove lumped pads and leads from the measurement --dut and write
           data is dropped. The -o name must end in .s2p. --json writes
           schema_version, command, method, ports and samples, to a file
           other than that of -o.
+fit       fit an admittance model, enforce passivity and write it as a SPICE
+          subcircuit (pins p1 .. pN ref) with a JSON report
 
 options of check and inductor:
   --strict[=CHECKS]     exit 1 if a check fails. CHECKS is a comma-separated
@@ -59,8 +66,29 @@ Lists that were cut carry \"truncated\": true; summaries always cover every
 sample. A number is null if undefined and \"inf\" or \"-inf\" if infinite.
 Gains are linear power ratios. Ports are numbered from 1.
 
-exit status: 0 output written, 1 a --strict check failed (report written),
-2 usage error, unreadable input, failed correction or unwritable output";
+fit options:
+  -o, --output FILE     the subcircuit
+  --report FILE         the JSON report
+  --name NAME           subcircuit name [sparam_fit]
+  --real-poles N        fit order N + 2 * M from N real starting poles and
+  --pole-pairs M        M conjugate pairs; an omitted count is 0
+
+Without --real-poles and --pole-pairs the order is chosen deterministically:
+orders 1 to 20 in turn, each as conjugate pairs (and one real pole if odd),
+then from order 2 as real poles only, up to the first with an RMS S error of
+at most 0.001, else the successful one with the smallest error. The report
+records the order.
+
+fit writes both files only if the emitted circuit has an RMS error
+|S_model - S_sample| of at most 0.01 (over all samples and entries, at the
+input's references); otherwise neither is created or changed. The report also
+has the maximum of that error, the magnitude error in dB and the phase error
+in degrees wrapped into (-180, 180]. Entries with |S| below 0.001 in the
+sample or the model have no dB or phase error and are counted.
+
+exit status: 0 output written; 1 a --strict check failed (report written), or
+fit found no acceptable model (nothing written); 2 usage error, unreadable or
+unfittable input, failed correction, or an output that cannot be written";
 
 struct Options {
     command: Command,
@@ -583,6 +611,18 @@ fn main() -> ExitCode {
                 }
             },
             Err(message) => usage_error(&message),
+        };
+    }
+    if arguments.first().is_some_and(|name| name == "fit") {
+        return match fit::run(&arguments[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(failure) => {
+                eprintln!("sparam: {}", failure.message);
+                if failure.usage {
+                    eprintln!("\n{USAGE}");
+                }
+                ExitCode::from(failure.status)
+            }
         };
     }
     let options = match parse(&arguments) {

@@ -157,7 +157,17 @@ impl RationalScattering {
     pub fn evaluate_at(&self, s: Complex<f64>) -> ComplexMatrix {
         let mut scattering = self.direct.map(Complex::from);
         for (pole, residue) in self.poles.iter().zip(&self.residues) {
-            scattering += residue * (Complex::from(1.0) / (s - *pole));
+            let denominator = s - *pole;
+            let squared = denominator.norm_sqr();
+            if squared.is_normal() {
+                scattering += residue * (denominator.conj() / squared);
+            } else {
+                // |s-p|² and even 1/(s-p) can be out of range while
+                // R/(s-p) is finite. Scale numerator and denominator together.
+                let scale = denominator.re.abs().max(denominator.im.abs());
+                let inverse = (denominator / scale).inv();
+                scattering.zip_apply(residue, |entry, r| *entry += (r / scale) * inverse);
+            }
         }
         scattering
     }
@@ -165,6 +175,15 @@ impl RationalScattering {
     /// `S(j·2πf)` at a frequency in hertz.
     pub fn evaluate(&self, frequency: f64) -> ComplexMatrix {
         self.evaluate_at(Complex::new(0.0, 2.0 * std::f64::consts::PI * frequency))
+    }
+
+    /// Apply a real attenuation to all output coefficients of the model.
+    pub(crate) fn scale_response(&mut self, factor: f64) {
+        debug_assert!((0.0..=1.0).contains(&factor));
+        self.direct.scale_mut(factor);
+        for residue in &mut self.residues {
+            residue.scale_mut(factor);
+        }
     }
 
     /// The model sampled into a network with the model's references; see
