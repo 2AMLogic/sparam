@@ -1,18 +1,20 @@
 # sparam
 
-A from-scratch, MIT-licensed Rust library for N-port Touchstone (`.sNp`)
-S-parameter networks.
+A from-scratch, MIT-licensed Rust library and command-line tool for N-port
+Touchstone (`.sNp`) S-parameter networks.
 
 **Status: early library, not released.** You can read and write Touchstone 1.x
 files, convert and combine networks, fit and verify rational scattering and
 admittance models, emit verified passive admittance models as SPICE subcircuits,
-and check sampled data for causality. There is no command-line tool yet.
+check sampled data for passivity, reciprocity and causality, and report two-port
+stability and inductor figures as JSON.
 
 ## Status
 
 ### What works
 
-All of it is library API of the [`sparam`](sparam/src/lib.rs) crate.
+The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
+[command line](#command-line) reports the `checks` and `passives` results.
 
 | Module | Provides |
 |---|---|
@@ -29,14 +31,39 @@ All of it is library API of the [`sparam`](sparam/src/lib.rs) crate.
 | `trl` | Two-port thru-reflect-line and multiline calibration, fixture de-embedding and line propagation constant |
 | `time_domain` | Unwrapped phase, group delay, windowed impulse and step responses, reflection TDR impedance |
 | `spice` | SPICE subcircuits from verified passive admittance models |
+| `checks` | Passivity and reciprocity of sampled data; two-port `K`, `mu`, `mu'`, `\|Delta\|`, MSG, MAG and Mason's `U` |
+| `passives` | Inductor `L(f)`, `R(f)`, `Q(f)`, `Q_max` and self-resonant frequency, single-ended or differential |
+
+### Command line
+
+```sh
+cargo run -p sparam -- check amplifier.s2p
+cargo run -p sparam -- inductor spiral.s2p --mode diff
+```
+
+`check` reports passivity, reciprocity and, for a two-port, stability and gain.
+`inductor` reports the passive-component figures with the same passivity and
+reciprocity summaries. The output is deterministic JSON (`schema_version` 1),
+and its lists are bounded by `--max-violations` (default 20) and `--max-points`
+(default 1000), each marked `truncated` when cut. Tolerances default to `1e-8`
+for passivity and `1e-6` for reciprocity. `--strict` exits with status 1 when
+passivity or reciprocity fails; `--strict=passivity` or `--strict=reciprocity`
+selects one. Unreadable input exits with status 2. `sparam --help` lists the
+options; the [`checks`](sparam/src/checks.rs) and
+[`passives`](sparam/src/passives.rs) module documentation states the formulas
+and how undefined values are reported.
+
+The library's sampled passivity and reciprocity reports retain the first 20
+violating intervals and samples, respectively. `passivity_with_limit` and
+`reciprocity_with_limit` accept a different limit, including zero. Counts and
+worst samples cover the full sweep. Inductor extraction requires strictly
+increasing sample frequencies for resonance interpolation.
 
 ### What does not work yet
 
-- No command-line tool.
-- No inductor or transformer figures, stability factors, reciprocity check or
-  lumped open/short de-embedding (#2, #26, #30).
-- No passivity check of sampled network data. `passivity` checks fitted models
-  only (#2).
+- No transformer figures or lumped open/short de-embedding (#26, #30).
+- The command line has no causality report, and its sampled checks say nothing
+  about frequencies between samples.
 
 ### Limits you may meet first
 

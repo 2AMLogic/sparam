@@ -1106,10 +1106,10 @@ pub fn y_to_z(admittance: &ComplexMatrix) -> Result<ComplexMatrix, NetworkError>
     invert(admittance, ConversionStep::AdmittanceToImpedance)
 }
 
-type ExactComplex = Complex<BigRational>;
-type ExactMatrix = DMatrix<ExactComplex>;
+pub(crate) type ExactComplex = Complex<BigRational>;
+pub(crate) type ExactMatrix = DMatrix<ExactComplex>;
 
-fn rational(value: f64) -> BigRational {
+pub(crate) fn rational(value: f64) -> BigRational {
     // All callers use validated finite data or finite scale significands.
     BigRational::from_float(value).unwrap()
 }
@@ -1151,8 +1151,12 @@ fn extreme_normalized_physical(
     false
 }
 
-fn exact_matrix(matrix: &ComplexMatrix) -> ExactMatrix {
-    matrix.map(|v| Complex::new(rational(v.re), rational(v.im)))
+pub(crate) fn exact_complex(value: Complex<f64>) -> ExactComplex {
+    Complex::new(rational(value.re), rational(value.im))
+}
+
+pub(crate) fn exact_matrix(matrix: &ComplexMatrix) -> ExactMatrix {
+    matrix.map(exact_complex)
 }
 
 /// The binary exponent span of nonzero real and imaginary components. A wide
@@ -1218,16 +1222,18 @@ fn exact_right_solve(
     Ok(numerator)
 }
 
+pub(crate) fn rounded_complex(value: &ExactComplex) -> Complex<f64> {
+    Complex::new(
+        value.re.to_f64().unwrap_or(f64::NAN),
+        value.im.to_f64().unwrap_or(f64::NAN),
+    )
+}
+
 fn rounded_exact(
     matrix: &ExactMatrix,
     step: ConversionStep,
 ) -> Result<ComplexMatrix, NetworkError> {
-    let result = matrix.map(|value| {
-        Complex::new(
-            value.re.to_f64().unwrap_or(f64::NAN),
-            value.im.to_f64().unwrap_or(f64::NAN),
-        )
-    });
+    let result = matrix.map(|value| rounded_complex(&value));
     if result.iter().all(|v| v.is_finite()) {
         Ok(result)
     } else {
@@ -1263,6 +1269,104 @@ fn scattering_to_physical_exact(
         }
     }
     rounded_exact(&result, step)
+}
+
+fn rounded_impedance(numerator: ExactComplex, denominator: ExactComplex) -> Option<Complex<f64>> {
+    if denominator.is_zero() {
+        return None;
+    }
+    let z = rounded_complex(&(numerator / denominator));
+    z.is_finite().then_some(z)
+}
+
+/// N / (A + B √r) for a balanced drive with r = R1/R2. The coefficients
+/// are complex rationals. Keeping the radical symbolic preserves zeros in
+/// either impedance component as well as an exactly open drive.
+fn balanced_impedance(
+    numerator: ExactComplex,
+    diagonal: ExactComplex,
+    cross: ExactComplex,
+    ratio: BigRational,
+) -> Option<Complex<f64>> {
+    if cross.is_zero() {
+        return rounded_impedance(numerator, diagonal);
+    }
+    // √(p/q) = √(pq)/q. Detect a rational root exactly before multiplying
+    // by the algebraic conjugate, which could itself be zero in that case.
+    let radicand = ratio.numer() * ratio.denom();
+    let root = radicand.sqrt();
+    if &root * &root == radicand {
+        let t = BigRational::new(root, ratio.denom().clone());
+        return rounded_impedance(numerator, diagonal + cross * t);
+    }
+    let factor = numerator / (&diagonal * &diagonal - &cross * &cross * &ratio);
+    let a = &factor * diagonal;
+    let b = -factor * cross;
+    // Each component is now a + b √r. Bound the irrational square root
+    // between adjacent fixed-point values until both endpoints round alike.
+    // With b ≠ 0 the exact component cannot tie at a rational midpoint.
+    let component = |a: &BigRational, b: &BigRational| {
+        if b.is_zero() {
+            return a.to_f64().unwrap();
+        }
+        let mut bits = 64usize;
+        loop {
+            let floor = (&radicand << (2 * bits)).sqrt();
+            let step = b / (ratio.denom() << bits);
+            let first = a + &step * floor;
+            let last = &first + step;
+            let x = first.to_f64().unwrap();
+            if x.to_bits() == last.to_f64().unwrap().to_bits() {
+                return x;
+            }
+            bits *= 2;
+        }
+    };
+    let z = Complex::new(component(&a.re, &b.re), component(&a.im, &b.im));
+    z.is_finite().then_some(z)
+}
+
+/// The driving-point impedance of a one-port, or of a two-port with port 2
+/// shorted or, if `differential`, under a balanced voltage drive. `Ok(None)`
+/// if the needed matrix does not exist or the driving-point admittance is zero.
+/// The caller checks that the port count suits the drive.
+///
+/// The quotient uses the exact scattering entries and reference impedances.
+/// Only its final real and imaginary components are rounded to `f64`.
+pub(crate) fn driving_point_impedance(
+    scattering: &ComplexMatrix,
+    references: &[f64],
+    differential: bool,
+) -> Result<Option<Complex<f64>>, NetworkError> {
+    let ports = validate_matrix(scattering)?;
+    validate_references(references, ports)?;
+    let s = exact_matrix(scattering);
+    let one = Complex::new(rational(1.0), rational(0.0));
+    let reference = rational(references[0]);
+    if ports == 1 {
+        let s11 = &s[(0, 0)];
+        return Ok(rounded_impedance((&one + s11) * reference, &one - s11));
+    }
+
+    let (s11, s12, s21, s22) = (&s[(0, 0)], &s[(0, 1)], &s[(1, 0)], &s[(1, 1)]);
+    let coupling = s12 * s21;
+    let determinant = (&one + s11) * (&one + s22) - &coupling;
+    if determinant.is_zero() {
+        return Ok(None);
+    }
+    // det(I + S) times the diagonal of (I − S)(I + S)⁻¹.
+    let n11 = (&one - s11) * (&one + s22) + &coupling;
+    if !differential {
+        return Ok(rounded_impedance(determinant * reference, n11));
+    }
+    let n22 = (&one + s11) * (&one - s22) + coupling;
+    let ratio = &reference / rational(references[1]);
+    Ok(balanced_impedance(
+        determinant * (reference * rational(4.0)),
+        n11 + n22 * &ratio,
+        (s12 + s21) * rational(2.0),
+        ratio,
+    ))
 }
 
 fn physical_to_scattering_exact(

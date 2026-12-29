@@ -18,3 +18,8 @@ nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 num-rational = "0.4"
 num-traits = "0.2"
 rustfft = "6.4.1"
+serde_json = "1"
+
+[[bin]]
+name = "sparam"
+path = "src/bin/sparam.rs"
