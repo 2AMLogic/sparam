@@ -23,6 +23,12 @@ use sparam::touchstone::{read_file, write_string, WriteOptions};
 
 #[path = "sparam/fit.rs"]
 mod fit;
+#[path = "sparam/publish.rs"]
+mod publish;
+
+use publish::{
+    cannot_write, commit, lock_directories, stage, Destination, STAGED_FIRST, STAGED_SECOND,
+};
 
 const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_MAX_POINTS: usize = 1000;
@@ -516,16 +522,6 @@ impl OutputFile {
             Ok(Handle::from_path(path)? == self.identity()?)
         }
     }
-
-    fn write(mut self, contents: &[u8]) -> io::Result<()> {
-        // A device such as /dev/null accepts writes but cannot be truncated.
-        if self.file.metadata()?.is_file() {
-            self.file.set_len(0)?;
-        }
-        self.file.write_all(contents)?;
-        self.created = None;
-        Ok(())
-    }
 }
 
 impl Drop for OutputFile {
@@ -565,30 +561,99 @@ fn run_deembed(options: &Deembed) -> Result<(), String> {
     });
     let text = write_string(&corrected.into(), WriteOptions::default())
         .map_err(|error| error.to_string())?;
-    let write_error = |path: &Path, e: io::Error| format!("cannot write {}: {e}", path.display());
-    let network = OutputFile::open(&options.output).map_err(|e| write_error(&options.output, e))?;
-    let report_output = if let Some(path) = &options.json {
-        let json = OutputFile::open(path).map_err(|e| write_error(path, e))?;
-        let network_id = network
-            .identity()
-            .map_err(|e| write_error(&options.output, e))?;
-        let report_id = json.identity().map_err(|e| write_error(path, e))?;
-        if network_id == report_id {
+    write_outputs(options, &text, &format!("{report}\n"))
+}
+
+/// Write both outputs, leaving previous files as they were if either fails.
+/// Regular files are staged and renamed into place. Devices and pipes cannot
+/// be, so they are written once staging has succeeded and before any file is
+/// replaced.
+fn write_outputs(options: &Deembed, network: &str, report: &str) -> Result<(), String> {
+    let requested = [
+        Some((options.output.as_path(), network)),
+        options.json.as_deref().map(|path| (path, report)),
+    ];
+    let mut outputs = Vec::new();
+    for (path, text) in requested.into_iter().flatten() {
+        let open = || -> io::Result<_> {
+            let output = OutputFile::open(path)?;
+            let identity = output.identity()?;
+            Ok((output, identity))
+        };
+        let (output, identity) = open().map_err(|e| cannot_write(path, &e))?;
+        outputs.push((path, text, output, identity));
+    }
+    if let [(.., first), (.., second)] = &outputs[..] {
+        if first == second {
             return Err("-o and --json name the same file".into());
         }
-        Some((path, json))
-    } else {
-        None
+    }
+
+    let mut files = Vec::new();
+    let mut streams = Vec::new();
+    for (path, text, output, _) in outputs {
+        let metadata = output.file.metadata().map_err(|e| cannot_write(path, &e))?;
+        if metadata.is_file() {
+            // Replace what a symbolic link leads to, not the link.
+            let target = path.canonicalize().map_err(|e| cannot_write(path, &e))?;
+            let permissions = output.created.is_none().then(|| metadata.permissions());
+            files.push((target, text, output, permissions));
+        } else {
+            streams.push((path, text, output));
+        }
+    }
+
+    let locks = match files.first() {
+        Some((first, ..)) => Some(lock_directories(
+            first,
+            files.get(1).map(|(second, ..)| second.as_path()),
+        )?),
+        None => None,
+    };
+    let directories = locks.as_ref().map(|(first, other)| {
+        let first = first.0.as_path();
+        [
+            first,
+            other.as_ref().map_or(first, |other| other.0.as_path()),
+        ]
+    });
+    if let Some(directories) = directories {
+        for (((target, text, _, permissions), directory), name) in files
+            .iter()
+            .zip(directories)
+            .zip([STAGED_FIRST, STAGED_SECOND])
+        {
+            stage(&directory.join(name), text, permissions.clone())
+                .map_err(|e| cannot_write(target, &e))?;
+        }
+    }
+    for (path, text, mut output) in streams {
+        output
+            .file
+            .write_all(text.as_bytes())
+            .map_err(|e| cannot_write(path, &e))?;
+    }
+    let Some(directories) = directories else {
+        return Ok(());
     };
 
-    network
-        .write(text.as_bytes())
-        .map_err(|e| write_error(&options.output, e))?;
-    if let Some((path, file)) = report_output {
-        file.write(format!("{report}\n").as_bytes())
-            .map_err(|e| write_error(path, e))?;
-    }
-    Ok(())
+    // Hand cleanup of new names to the publication, and close the handles
+    // before renaming over them.
+    let targets: Vec<_> = files
+        .into_iter()
+        .map(|(target, _, mut output, _)| (target, output.created.take().is_some()))
+        .collect();
+    let mut destinations: Vec<Destination<'_>> = targets
+        .iter()
+        .map(|(path, remove_on_drop)| Destination {
+            path,
+            remove_on_drop: *remove_on_drop,
+        })
+        .collect();
+    let mut destinations = destinations.iter_mut();
+    let first = destinations.next().expect("a directory was locked");
+    let second = destinations.next().map(|second| (second, directories[1]));
+    commit(first, directories[0], second)
 }
 
 fn usage_error(message: &str) -> ExitCode {

@@ -594,3 +594,58 @@ fn deembed_preserves_outputs_when_the_report_cannot_be_opened() {
     assert_eq!(std::fs::read(&output).unwrap(), previous);
     assert!(!report.exists());
 }
+
+/// A file size limit fails a write after its destination has been opened.
+#[cfg(unix)]
+#[test]
+fn deembed_preserves_outputs_when_a_write_fails() {
+    let dut = fixture("write-error-dut.s2p", AMPLIFIER);
+    let directory = temporary("write-error");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir(&directory).unwrap();
+    let output = directory.join("network.s2p");
+    let report = directory.join("report.json");
+    let run = |json: &std::path::Path, limit: &str| {
+        Command::new("sh")
+            .args(["-c", &format!("trap '' XFSZ; {limit} exec \"$@\""), "sh"])
+            .arg(env!("CARGO_BIN_EXE_sparam"))
+            .args(["deembed", "--method", "open", "--dut"])
+            .arg(&dut)
+            .arg("--open")
+            .arg(&dut)
+            .arg("-o")
+            .arg(&output)
+            .arg("--json")
+            .arg(json)
+            .output()
+            .unwrap()
+    };
+    let fails = |json: &std::path::Path, limit: &str, files: usize| {
+        let failed = run(json, limit);
+        assert_eq!(failed.status.code(), Some(2), "{failed:?}");
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("cannot write"));
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), files);
+    };
+
+    fails(&report, "ulimit -f 0;", 0);
+    std::fs::write(&output, "old network").unwrap();
+    std::fs::write(&report, "old report").unwrap();
+    let kept = || {
+        assert_eq!(std::fs::read(&output).unwrap(), b"old network");
+        assert_eq!(std::fs::read(&report).unwrap(), b"old report");
+    };
+    fails(&report, "ulimit -f 0;", 2);
+    kept();
+    // The report fails after the network has been written in full.
+    #[cfg(target_os = "linux")]
+    {
+        fails(std::path::Path::new("/dev/full"), "", 2);
+        kept();
+    }
+
+    // A device still takes the report, and a success leaves nothing behind.
+    let done = run(std::path::Path::new("/dev/null"), "");
+    assert_eq!(done.status.code(), Some(0), "{done:?}");
+    assert_eq!(read_file(&output, None).unwrap().network.port_count(), 2);
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
+}

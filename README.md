@@ -78,7 +78,14 @@ references of `--dut` and no noise data; noise is not de-embedded. The optional
 `--json` report holds `schema_version` (1), `command` (`deembed`), `method`,
 `ports` and `samples`. A missing or unused standard, an unreadable file, a
 singular correction, another `-o` extension, or `-o` and `--json` paths that
-reach one file (including through links) exits with status 2. The
+reach one file (including through links) exits with status 2.
+
+Output files are staged beside their destinations and renamed into place, so a
+failed write leaves the previous files as they were. This needs a writable
+output directory, and another name hard-linked to an output keeps the old
+contents. A symbolic link is followed. Devices and pipes are written directly.
+A killed run can leave a `.sparam-fit.lock` directory, which blocks later
+writes there until removed. The
 [`deembed`](sparam/src/deembed.rs) module documentation states the limits.
 
 `fit` reads the file with its per-port references, fits a reciprocal admittance
