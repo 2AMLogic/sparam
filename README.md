@@ -5,8 +5,8 @@ S-parameter networks.
 
 **Status: early library, not released.** You can read and write Touchstone 1.x
 files, convert and combine networks, fit and verify rational admittance models,
-and check sampled data for causality. There is no command-line tool and no SPICE
-output yet.
+emit verified passive models as SPICE subcircuits, and check sampled data for
+causality. There is no command-line tool yet.
 
 ## Status
 
@@ -24,11 +24,11 @@ All of it is library API of the [`sparam`](sparam/src/lib.rs) crate.
 | `vecfit` | Stable reciprocal rational admittance fits by vector fitting |
 | `passivity` | Continuous-frequency passivity verification of a fitted model, and repair by residue perturbation |
 | `causality` | Kramers-Kronig residual of sampled data |
+| `spice` | SPICE subcircuits from verified passive admittance models |
 
 ### What does not work yet
 
 - No command-line tool.
-- No SPICE subcircuit emission (#12).
 - No inductor or transformer figures, stability factors, reciprocity check or
   de-embedding (#2, #26).
 - No passivity check of sampled network data. `passivity` checks fitted models
@@ -95,8 +95,9 @@ says what exists, and [`ROADMAP.md`](ROADMAP.md) what is open.
 
 Modules are tested against analytical and synthetic cases with known answers.
 Some are also checked against `scikit-rf` (BSD-3-Clause), run as an external
-black-box oracle that shares no source code with `sparam`. The plan adds
-`ngspice` AC and transient sweeps as a second oracle; there are none yet.
+black-box oracle that shares no source code with `sparam`. SPICE output is also
+checked with `ngspice` AC and transient runs, which CI does not run yet (see
+[the SPICE subcircuit check](#the-spice-subcircuit-check)).
 
 ### The `scikit-rf` check
 
@@ -117,6 +118,27 @@ SPARAM_REQUIRE_SKRF=1 SPARAM_ORACLE_PYTHON="$PWD/target/oracle-venv/bin/python" 
 
 Without `SPARAM_REQUIRE_SKRF=1` these tests pass when `scikit-rf` is not
 available and print `SKIPPED` on stderr.
+
+### The SPICE subcircuit check
+
+`sparam::spice::emit_subcircuit` writes a verified passive admittance model as
+a `.SUBCKT` of `R`, `C` and `G` elements; the module documentation states the
+supported models, the pin order and the realization.
+[`sparam/tests/spice_synthesis.rs`](sparam/tests/spice_synthesis.rs) solves the
+emitted text by nodal analysis, and runs AC and terminated-step decks in
+`ngspice` when it is installed. The terminations, time windows, bounds and
+tolerances are in the header of that file.
+
+```sh
+SPARAM_REQUIRE_NGSPICE=1 cargo test -p sparam --test spice_synthesis
+```
+
+`SPARAM_NGSPICE` names another `ngspice` executable. Without
+`SPARAM_REQUIRE_NGSPICE` the run is skipped with a `SKIPPED` message when
+`ngspice` is missing; CI does not install it. `capsaicin` does not simulate
+decks yet. `SPARAM_CAPSAICIN` is a hook for when it does: it names an
+executable that accepts `-b -r <raw> <deck>` and writes an ASCII raw file, and
+it gets the same decks and checks.
 
 ## Licence
 

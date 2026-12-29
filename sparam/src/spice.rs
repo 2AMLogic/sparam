@@ -1,0 +1,315 @@
+//! SPICE subcircuit emission for passive [`RationalAdmittance`] models.
+//!
+//! [`emit_subcircuit`] turns a model into one `.SUBCKT` whose port admittance
+//! is the model's `Y(s) = D + s·E + Σ_m R_m/(s − p_m)`.
+//!
+//! # Supported models
+//!
+//! A model is emitted when both hold:
+//!
+//! 1. [`verify_passivity`] returns [`Verdict::Passive`] for it. The check is
+//!    run here, on the model being emitted. Every other verdict, and a
+//!    verifier error, is rejected. A passive model is therefore also stable,
+//!    with `E` positive semidefinite, and within the limits of the verifier.
+//! 2. `E` is realizable with non-negative capacitors: no off-diagonal entry
+//!    is positive and no row sum is negative (the sign pattern of a Maxwell
+//!    capacitance matrix). A passive model outside this set, for example one
+//!    with `E = [[2, 1], [1, 2]]` pF, is refused with
+//!    [`SpiceError::Capacitance`]. A branch that is negative by no more than
+//!    `δ = `[`RELATIVE_TOLERANCE`]`·max(‖E‖, ‖Y(jΩ)‖/Ω)` is taken as rounding
+//!    noise of a fit and left out, with `Ω` `2π` times the supplied maximum
+//!    frequency. Leaving it out changes an entry of `Y(jω)` by at most `ω·δ`
+//!    per such branch.
+//!
+//! There is no further restriction on the port count, the poles (real or
+//! conjugate pairs), or the signs of `D` and the residues.
+//!
+//! # Pins
+//!
+//! ```text
+//! .SUBCKT <name> p1 p2 … pN ref
+//! ```
+//!
+//! `pK` is port `K` of the model, row and column `K − 1` of its matrices, and
+//! `ref` is the reference shared by all ports. The port current `I_K` flows
+//! into `pK`, the port voltage is `V(pK) − V(ref)`, and `I = Y(s)·V`.
+//!
+//! # Primitives
+//!
+//! Only `R`, `C` and linear `G` (voltage-controlled current source) elements
+//! are written: no `L`, no Laplace or behavioural expression, no parameter
+//! and no simulator-specific card. Values are in ohm, farad and siemens, in
+//! the shortest decimal form that reads back as the same `f64`. Identical
+//! inputs give byte-identical text.
+//!
+//! # Realization
+//!
+//! * `D_ik` is a `G` element from `pi` controlled by `pk`.
+//! * `E` is a capacitor `E_ii + Σ_{k≠i} E_ik` from `pi` to `ref` and a
+//!   capacitor `−E_ik` between `pi` and `pk`.
+//! * Each pole and each port `k` that its residue acts on get a state node,
+//!   two for a conjugate pair. A state node holds the voltage of one state of
+//!   a real state-space realization, scaled by `ρ = |p|`: with `R₀ = 1 kΩ` it
+//!   has a capacitor `1/(ρ·R₀)`, a resistor `R₀·ρ/|Re p|` and `G` elements
+//!   that inject the port voltage and, for a pair, couple the two states. A
+//!   residue entry is a `G` element from `pi` controlled by the state node.
+//!
+//! The terminal behaviour is passive because it equals that of the verified
+//! model. The individual elements are not: controlled sources and possibly
+//! negative transconductances are part of the realization, so this is not a
+//! synthesis from positive R, L and C. The equality is that of exact
+//! arithmetic; a simulator solves the network in double precision.
+
+use std::fmt::{self, Write as _};
+
+use crate::passivity::{verify_passivity, PassivityError, Verdict, RELATIVE_TOLERANCE};
+use crate::vecfit::{RationalAdmittance, RealMatrix};
+
+/// Resistance level `R₀` of the state nodes, in ohm.
+const STATE_RESISTANCE: f64 = 1.0e3;
+const TAU: f64 = 2.0 * std::f64::consts::PI;
+
+/// Why no subcircuit was emitted.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum SpiceError {
+    /// The subcircuit name is not an ASCII letter followed by ASCII letters,
+    /// digits and underscores.
+    Name(String),
+    /// The passivity verifier could not be run.
+    Verification(PassivityError),
+    /// The verifier did not return [`Verdict::Passive`].
+    NotPassive(Verdict),
+    /// `E` needs a negative capacitor; see the module documentation.
+    Capacitance {
+        /// 0-based port of the offending branch.
+        row: usize,
+        /// 0-based other port of the branch; equal to `row` for the branch to
+        /// the reference.
+        column: usize,
+        /// The capacitance the branch would need, in farad.
+        value: f64,
+    },
+    /// An element value overflows or underflows `f64`.
+    ElementValue,
+}
+
+impl fmt::Display for SpiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Name(name) => write!(f, "{name:?} is not a valid subcircuit name"),
+            Self::Verification(error) => write!(f, "passivity could not be verified: {error}"),
+            Self::NotPassive(verdict) => write!(
+                f,
+                "only a verified passive model is emitted, the verdict is {verdict:?}"
+            ),
+            Self::Capacitance { row, column, value } => write!(
+                f,
+                "unsupported realization: the capacitance branch ({row}, {column}) of E would be {value:e} F"
+            ),
+            Self::ElementValue => write!(f, "an element value is outside the f64 range"),
+        }
+    }
+}
+
+impl std::error::Error for SpiceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Verification(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// The text of a subcircuit and the running element number.
+struct Netlist {
+    text: String,
+    elements: usize,
+}
+
+impl Netlist {
+    /// Appends one element. `value` must be finite and non-zero.
+    fn element(&mut self, kind: char, nodes: &[&str], value: f64) -> Result<(), SpiceError> {
+        if !value.is_normal() {
+            return Err(SpiceError::ElementValue);
+        }
+        self.elements += 1;
+        let nodes = nodes.join(" ");
+        // Writing to a String cannot fail.
+        let _ = writeln!(self.text, "{kind}{} {nodes} {value:e}", self.elements);
+        Ok(())
+    }
+
+    /// A `G` element drawing `gain·V(control)` out of `from` into `to`;
+    /// nothing for a zero gain.
+    fn source(&mut self, from: &str, to: &str, control: &str, gain: f64) -> Result<(), SpiceError> {
+        if gain == 0.0 {
+            return Ok(());
+        }
+        self.element('G', &[from, to, control, "ref"], gain)
+    }
+}
+
+/// Capacitors of `E`, with branches negative within the tolerance left out.
+fn capacitors(
+    netlist: &mut Netlist,
+    proportional: &RealMatrix,
+    tolerance: f64,
+) -> Result<(), SpiceError> {
+    let ports = proportional.nrows();
+    for row in 0..ports {
+        for column in row..ports {
+            let value = if row == column {
+                proportional.row(row).sum()
+            } else {
+                -proportional[(row, column)]
+            };
+            if value < -tolerance {
+                return Err(SpiceError::Capacitance { row, column, value });
+            }
+            if value > 0.0 {
+                let first = format!("p{}", row + 1);
+                let second = if row == column {
+                    "ref".to_string()
+                } else {
+                    format!("p{}", column + 1)
+                };
+                netlist.element('C', &[&first, &second], value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The state nodes and output sources of every pole term.
+fn pole_terms(netlist: &mut Netlist, model: &RationalAdmittance) -> Result<(), SpiceError> {
+    let ports = model.ports();
+    let mut index = 0;
+    while index < model.poles().len() {
+        let pole = model.poles()[index];
+        let residue = &model.residues()[index];
+        let pair = pole.im != 0.0;
+        let rho = pole.norm();
+        let capacitance = 1.0 / (rho * STATE_RESISTANCE);
+        let resistance = STATE_RESISTANCE * (rho / -pole.re);
+        let coupling = pole.im / (rho * STATE_RESISTANCE);
+        for k in 0..ports {
+            if (0..ports).all(|i| residue[(i, k)].norm() == 0.0) {
+                continue;
+            }
+            let control = format!("p{}", k + 1);
+            let first = format!("x{}_{}", index + 1, k + 1);
+            let second = format!("y{}_{}", index + 1, k + 1);
+            netlist.element('C', &[&first, "ref"], capacitance)?;
+            netlist.element('R', &[&first, "ref"], resistance)?;
+            netlist.source("ref", &first, &control, 1.0 / STATE_RESISTANCE)?;
+            if pair {
+                netlist.element('C', &[&second, "ref"], capacitance)?;
+                netlist.element('R', &[&second, "ref"], resistance)?;
+                netlist.source("ref", &first, &second, coupling)?;
+                netlist.source("ref", &second, &first, -coupling)?;
+            }
+            // A conjugate pair contributes twice the real and imaginary parts.
+            let weight = if pair { 2.0 } else { 1.0 };
+            for i in 0..ports {
+                let output = format!("p{}", i + 1);
+                let entry = residue[(i, k)];
+                netlist.source(&output, "ref", &first, weight * entry.re / rho)?;
+                if pair {
+                    netlist.source(&output, "ref", &second, weight * entry.im / rho)?;
+                }
+            }
+        }
+        // The canonical order puts the conjugate right after its partner.
+        index += if pair { 2 } else { 1 };
+    }
+    Ok(())
+}
+
+/// The largest negative capacitance that counts as rounding noise: one whose
+/// susceptance at the top of the band is negligible next to the admittance
+/// there, or that is negligible next to `E` itself.
+///
+/// The verifier's tolerance on `E` is not used: it scales with the admittance
+/// near the slowest pole, which can be far larger than the admittance in band.
+fn capacitance_tolerance(model: &RationalAdmittance, max_sample_frequency_hz: f64) -> f64 {
+    let in_band = model.evaluate(max_sample_frequency_hz).norm() / (TAU * max_sample_frequency_hz);
+    let scale = model.proportional().norm();
+    // An overflowing evaluation must not widen the allowance without bound.
+    RELATIVE_TOLERANCE
+        * if in_band.is_finite() {
+            scale.max(in_band)
+        } else {
+            scale
+        }
+}
+
+/// Verifies `model` and emits it as the subcircuit `name`.
+///
+/// `max_sample_frequency_hz` is the largest frequency of the data the model
+/// describes, as for [`verify_passivity`]. The result ends with `.ENDS` and a
+/// newline. See the module documentation for the supported models, the pins
+/// and the realization.
+///
+/// # Errors
+///
+/// See [`SpiceError`].
+///
+/// # Examples
+///
+/// ```
+/// use sparam::spice::emit_subcircuit;
+/// use sparam::vecfit::{RationalAdmittance, RealMatrix};
+///
+/// let model = RationalAdmittance::new(
+///     Vec::new(),
+///     Vec::new(),
+///     RealMatrix::from_element(1, 1, 2.0e-3),
+///     RealMatrix::from_element(1, 1, 1.0e-12),
+/// )
+/// .unwrap();
+/// let text = emit_subcircuit(&model, "shunt", 1.0e9).unwrap();
+/// assert_eq!(
+///     text,
+///     ".SUBCKT shunt p1 ref\nG1 p1 ref p1 ref 2e-3\nC2 p1 ref 1e-12\n.ENDS shunt\n"
+/// );
+/// ```
+pub fn emit_subcircuit(
+    model: &RationalAdmittance,
+    name: &str,
+    max_sample_frequency_hz: f64,
+) -> Result<String, SpiceError> {
+    let mut characters = name.chars();
+    if !(characters.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && characters.all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    {
+        return Err(SpiceError::Name(name.to_string()));
+    }
+    let report =
+        verify_passivity(model, max_sample_frequency_hz).map_err(SpiceError::Verification)?;
+    if report.verdict != Verdict::Passive {
+        return Err(SpiceError::NotPassive(report.verdict));
+    }
+
+    let ports = model.ports();
+    let pins: String = (1..=ports).map(|port| format!("p{port} ")).collect();
+    let mut netlist = Netlist {
+        text: format!(".SUBCKT {name} {pins}ref\n"),
+        elements: 0,
+    };
+    for i in 0..ports {
+        for k in 0..ports {
+            let output = format!("p{}", i + 1);
+            let control = format!("p{}", k + 1);
+            netlist.source(&output, "ref", &control, model.direct()[(i, k)])?;
+        }
+    }
+    capacitors(
+        &mut netlist,
+        model.proportional(),
+        capacitance_tolerance(model, max_sample_frequency_hz),
+    )?;
+    pole_terms(&mut netlist, model)?;
+    let _ = writeln!(netlist.text, ".ENDS {name}");
+    Ok(netlist.text)
+}
