@@ -1,6 +1,6 @@
 """Run scikit-rf as an external oracle for the tests of sparam.
 
-Usage: scikit_rf_oracle.py {convert|connect|innerconnect|fit} < request > response
+Usage: scikit_rf_oracle.py {convert|connect|innerconnect|interpolate|fit} < request > response
 
 Requests and responses are whitespace-separated text. A matrix is N*N
 "real imaginary" pairs in row-major order, rows being response ports.
@@ -19,6 +19,13 @@ connect or innerconnect: one record
 The response gives the remaining references and scattering matrices in input
 port order, A before B. Supply at least one pair (one for innerconnect),
 using original, zero-based indices.
+
+interpolate: any number of records
+    N SAMPLES REQUESTS KIND  z0[N]  frequency_hz[SAMPLES]  requested_hz[REQUESTS]  matrix[SAMPLES]
+with KIND linear, or polar for linear interpolation of magnitude and phase
+(scikit-rf's default coordinates are "cart"). The request must be increasing,
+scikit-rf rejects any other order. The response holds the REQUESTS result
+matrices of every record in order.
 
 fit: one record of admittance samples
     N SAMPLES REAL_POLES POLE_PAIRS  z0[N]  frequency_hz[SAMPLES]  matrix[SAMPLES]
@@ -138,6 +145,24 @@ def connection(tokens, inner):
     write(result.s[:, order, :][:, :, order])
 
 
+def interpolate(tokens):
+    while not tokens.done():
+        ports, samples, requests = tokens.integers(3)
+        kind = tokens.take(1)[0]
+        z0 = tokens.reals(ports)
+        hz = tokens.reals(samples)
+        requested = tokens.reals(requests)
+        net = skrf.Network(
+            f=hz, f_unit="hz", s=tokens.matrices(samples, ports), z0=z0, s_def=S_DEF
+        )
+        frequency = skrf.Frequency.from_f(requested, unit="hz")
+        if kind == "polar":
+            result = net.interpolate(frequency, coords="polar")
+        else:
+            result = net.interpolate(frequency, kind=kind)
+        write(result.s)
+
+
 def fit(tokens):
     ports, samples, real_poles, pole_pairs = tokens.integers(4)
     z0 = tokens.reals(ports)
@@ -178,4 +203,4 @@ if __name__ == "__main__":
     if mode in ("connect", "innerconnect"):
         connection(tokens, inner=(mode == "innerconnect"))
     else:
-        {"convert": convert, "fit": fit}[mode](tokens)
+        {"convert": convert, "interpolate": interpolate, "fit": fit}[mode](tokens)

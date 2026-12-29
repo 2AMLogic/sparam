@@ -26,6 +26,7 @@ use std::process::Stdio;
 use common::oracle::{python, skipped};
 use common::{c, max_abs_error};
 use sparam::network::mixed_mode::PortPair;
+use sparam::network::resample::Interpolation;
 use sparam::network::{Complex, ComplexMatrix, Network, YParameters, ZParameters};
 use sparam::vecfit::{fit_admittance, FitSettings};
 
@@ -37,6 +38,10 @@ const CONVERSION_TOLERANCE: f64 = 1e-11;
 /// largest entry of the matrix it is compared with. Applies to each fit against
 /// the known response and to the two fits against each other.
 const FIT_TOLERANCE: f64 = 1e-10;
+
+/// Largest entry error of a resampled matrix, relative to the largest entry
+/// of the oracle's matrix.
+const INTERPOLATION_TOLERANCE: f64 = 1e-12;
 
 /// Runs the oracle script and returns the numbers it printed.
 fn oracle(mode: &str, request: &str) -> Vec<f64> {
@@ -425,6 +430,113 @@ fn a_wrong_convention_on_the_oracle_side_is_rejected() {
                 error > 1e6 * CONVERSION_TOLERANCE,
                 "{} was not rejected: relative error {error:e}",
                 case.label
+            );
+        }
+    }
+}
+
+/// Asks the oracle to resample each network to its request with `kind`, and
+/// returns its matrices per record.
+fn ask_interpolation(
+    networks: &[&Network],
+    requests: &[&[f64]],
+    kind: &str,
+) -> Vec<Vec<ComplexMatrix>> {
+    let mut request = String::new();
+    for (network, requested) in networks.iter().zip(requests) {
+        writeln!(
+            request,
+            "{} {} {} {kind}",
+            network.port_count(),
+            network.sample_count(),
+            requested.len()
+        )
+        .unwrap();
+        push_numbers(&mut request, network.reference_impedances());
+        push_numbers(&mut request, network.frequencies());
+        push_numbers(&mut request, requested);
+        push_matrices(&mut request, network.matrices());
+    }
+    let mut numbers = oracle("interpolate", &request).into_iter();
+    let results = networks
+        .iter()
+        .zip(requests)
+        .map(|(network, requested)| {
+            read_matrices(&mut numbers, requested.len(), network.port_count())
+        })
+        .collect();
+    assert_eq!(numbers.next(), None, "oracle output is too long");
+    results
+}
+
+/// Random 3-port and 4-port networks with unequal references on a non-uniform
+/// axis that has two close pairs and one wide gap.
+fn resampling_networks() -> Vec<Network> {
+    const AXIS: [f64; 8] = [0.9e9, 1.0e9, 1.7e9, 2.2e9, 4.0e9, 4.1e9, 7.3e9, 8.7e9];
+    let mut random = Sequence(50);
+    [vec![25.0, 50.0, 75.0], vec![50.0, 40.0, 60.0, 10.0]]
+        .into_iter()
+        .map(|references| {
+            let ports = references.len();
+            let scattering = (0..AXIS.len())
+                .map(|_| random.matrix(ports, 0.6 / ports as f64))
+                .collect();
+            Network::new(AXIS.to_vec(), references, scattering).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn linear_resampling_agrees_with_scikit_rf() {
+    if skipped("linear_resampling_agrees_with_scikit_rf") {
+        return;
+    }
+    // The first, the last, two interior samples, both gaps of the close pairs
+    // and the widest one. Increasing, as scikit-rf requires.
+    const REQUEST: [f64; 10] = [
+        0.9e9, 0.95e9, 1.0e9, 1.7e9, 2.0e9, 3.9e9, 4.05e9, 4.1e9, 6.0e9, 8.7e9,
+    ];
+    let networks = resampling_networks();
+    let ours: Vec<_> = networks
+        .iter()
+        .map(|network| network.resample(&REQUEST, Interpolation::Linear).unwrap())
+        .collect();
+    let references: Vec<_> = networks.iter().collect();
+    let theirs = ask_interpolation(&references, &[&REQUEST[..]; 2], "linear");
+    for (ours, theirs) in ours.iter().zip(&theirs) {
+        assert_eq!(ours.port_count(), theirs[0].nrows());
+        assert_eq!(ours.frequencies(), REQUEST);
+        for (sample, (matrix, theirs)) in ours.matrices().iter().zip(theirs).enumerate() {
+            assert!(theirs.iter().all(|v| v.is_finite()), "sample {sample}");
+            let error = relative_error(matrix, theirs);
+            assert!(
+                error <= INTERPOLATION_TOLERANCE,
+                "{} ports, sample {sample} ({} Hz): relative error {error:e}\nsparam:\n{matrix}\nscikit-rf:\n{theirs}",
+                ours.port_count(),
+                REQUEST[sample]
+            );
+        }
+    }
+}
+
+#[test]
+fn magnitude_and_phase_interpolation_of_the_oracle_is_rejected() {
+    if skipped("magnitude_and_phase_interpolation_of_the_oracle_is_rejected") {
+        return;
+    }
+    // Between samples only: at a sample every method returns the stored matrix.
+    const BETWEEN: [f64; 4] = [0.95e9, 2.0e9, 3.9e9, 6.0e9];
+    let networks = resampling_networks();
+    let references: Vec<_> = networks.iter().collect();
+    let theirs = ask_interpolation(&references, &[&BETWEEN[..]; 2], "polar");
+    for (network, theirs) in networks.iter().zip(&theirs) {
+        let ours = network.resample(&BETWEEN, Interpolation::Linear).unwrap();
+        for (sample, (matrix, theirs)) in ours.matrices().iter().zip(theirs).enumerate() {
+            let error = relative_error(matrix, theirs);
+            assert!(
+                error > 1e6 * INTERPOLATION_TOLERANCE,
+                "{} ports, sample {sample}: magnitude and phase interpolation was not rejected: relative error {error:e}",
+                network.port_count()
             );
         }
     }

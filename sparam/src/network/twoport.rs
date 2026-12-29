@@ -50,7 +50,8 @@
 //! # Composition
 //!
 //! All three operations take two 2-ports sampled at exactly the same
-//! frequencies; nothing is interpolated or truncated.
+//! frequencies; nothing is interpolated or truncated. Bring two networks onto
+//! one axis first with [`Network::common_axis`] and [`Network::resample`].
 //!
 //! * [`Network::cascade`] joins port 1 of `self` to port 0 of `next`. The joint
 //!   is a physical connection (same voltage, opposite currents), so the two

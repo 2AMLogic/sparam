@@ -792,6 +792,30 @@ fn errors_are_displayable_standard_errors() {
         NetworkError::NoSamples.to_string(),
         "a network needs at least one frequency sample"
     );
+    for sample in [0, 2] {
+        assert_eq!(
+            NetworkError::FrequencyOrder { sample }.to_string(),
+            format!("frequencies must be strictly increasing at sample {sample}")
+        );
+    }
+    assert_eq!(
+        NetworkError::FrequencyRange {
+            sample: 3,
+            value: 8.0e9,
+            lowest: 1.0e9,
+            highest: 4.0e9,
+        }
+        .to_string(),
+        "requested frequency sample 3 (8000000000 Hz) is outside the sampled range 1000000000 to 4000000000 Hz; nothing is extrapolated"
+    );
+    assert_eq!(
+        NetworkError::NoOverlap {
+            first: (1.0e9, 2.0e9),
+            second: (3.0e9, 4.0e9),
+        }
+        .to_string(),
+        "the networks share no frequency: 1000000000 to 2000000000 Hz and 3000000000 to 4000000000 Hz"
+    );
 }
 
 #[test]
