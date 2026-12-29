@@ -7,7 +7,9 @@ Requests and responses are whitespace-separated text. A matrix is N*N
 
 convert: any number of records
     OP N SAMPLES  z0[N]  new_z0[N]  matrix[SAMPLES]
-with OP one of s2z, s2y, z2s, y2s, renorm (new_z0 is read by renorm only).
+with OP one of s2z, s2y, z2s, y2s, renorm, se2gmm. new_z0 is read by renorm,
+and by se2gmm, which takes N // 2 pairs of adjacent ports and fails unless
+new_z0 are the mixed-mode references scikit-rf arrives at.
 The response holds the SAMPLES result matrices of every record in order.
 
 connect or innerconnect: one record
@@ -91,6 +93,18 @@ def convert(tokens):
             write(y2s(matrix, z0, s_def=S_DEF))
         elif operation == "renorm":
             write(renormalize_s(matrix, z0, new_z0, s_def=S_DEF))
+        elif operation == "se2gmm":
+            network = skrf.Network(
+                f=np.arange(1, samples + 1),
+                f_unit="hz",
+                s=matrix,
+                z0=z0,
+                s_def=S_DEF,
+            )
+            network.se2gmm(ports // 2)
+            if not np.allclose(network.z0, new_z0, rtol=1e-12, atol=0.0):
+                raise ValueError(f"mode references {network.z0[0]} != {new_z0}")
+            write(network.s)
         else:
             raise ValueError(f"unknown operation {operation!r}")
 
