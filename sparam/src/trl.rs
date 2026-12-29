@@ -33,7 +33,7 @@
 //! Thru and line measurements must transmit in both directions.
 //! This eight-term model assumes switch terms and leakage are negligible or
 //! have already been removed. Only S11 and S22 of the measured reflect enter
-//! the solve. Its two terminations must be equal at the fixture ends.
+//! the solve, each renormalized on its own. Its two terminations must be equal at the fixture ends.
 //!
 //! The standards establish the wave impedance of the line. Supply its real,
 //! positive characteristic impedance to label the recovered S parameters in
@@ -66,7 +66,10 @@
 //!   multiplier on A with its inverse on B cancels from the corrected DUT.
 //!
 //! A [`TrlError::LinePhase`] at the first unusable sample rejects the solve if
-//! all thru/line pairs coincide in phase modulo π. [`TrlCalibration::sample`]
+//! all thru/line pairs coincide in phase modulo π, within a first-order bound
+//! on the rounding error of their eigenphases. Weak or strongly mismatched
+//! fixtures widen that bound. It does not cover measurement noise.
+//! [`TrlCalibration::sample`]
 //! reports propagation and phase separation one frequency at a time.
 //!
 //! G. F. Engen and C. A. Hoer, “Thru-Reflect-Line: An Improved Technique for
@@ -111,7 +114,8 @@ pub struct TrlSample {
     pub phase_margin: f64,
 }
 
-/// A thru/line pair needs more phase separation than this to establish the wave basis.
+/// A thru/line pair needs more phase separation than this, beyond its estimated
+/// rounding error, to establish the wave basis.
 pub const MIN_PHASE_MARGIN: f64 = 1e-7;
 
 /// Why the inputs or one calibration frequency could not be used.
@@ -132,7 +136,8 @@ pub enum TrlError {
     Reference,
     /// A line measurement (including the thru) has unusable transmission.
     Transmission { sample: usize },
-    /// No thru/line pair exceeds [`MIN_PHASE_MARGIN`].
+    /// No thru/line pair exceeds [`MIN_PHASE_MARGIN`] by more than its
+    /// estimated rounding error.
     LinePhase { sample: usize },
     /// The phase hint is equidistant from the two wave directions for every usable pair.
     Direction { sample: usize },
@@ -220,6 +225,33 @@ fn measurement<'a>(
     }
 }
 
+// Each reflection is a one-port measurement. Drop the transmission entries
+// first, so that a change of reference impedance cannot couple them into it.
+fn reflections(net: &Network, axis: &[f64], references: &[f64]) -> Result<Network, TrlError> {
+    if net.port_count() != 2 {
+        return Err(TrlError::PortCount {
+            actual: net.port_count(),
+        });
+    }
+    let diagonal = net
+        .matrices()
+        .iter()
+        .map(|s| {
+            let mut s = s.clone();
+            s[(0, 1)] = Complex64::ZERO;
+            s[(1, 0)] = Complex64::ZERO;
+            s
+        })
+        .collect();
+    let diagonal = Network::new(
+        net.frequencies().to_vec(),
+        net.reference_impedances().to_vec(),
+        diagonal,
+    )
+    .map_err(TrlError::Network)?;
+    measurement(&diagonal, axis, references).map(Cow::into_owned)
+}
+
 impl TrlCalibration {
     /// Solves TRL with one line, or multiline TRL with several. The thru can
     /// have any known non-negative length. Every standard uses the same line
@@ -303,7 +335,7 @@ impl TrlCalibration {
             lengths.push(line.length_m);
             standards.push(measurement(line.measured, axis, refs)?);
         }
-        let reflect = measurement(reflect, axis, refs)?;
+        let reflect = reflections(reflect, axis, refs)?;
         let mut boxes = Vec::with_capacity(axis.len());
         for (sample, refl) in reflect.matrices().iter().enumerate() {
             let measured = standards
@@ -318,14 +350,27 @@ impl TrlCalibration {
                         .map_err(|_| TrlError::Transmission { sample })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let (gamma, phase_margin) =
-                propagation(&measured, &lengths, beta_estimate(sample), sample)?;
+            // det T = S12/S21, free of the cancellation in the matrix entries.
+            let determinants: Vec<_> = standards
+                .iter()
+                .map(|net| {
+                    let s = &net.matrices()[sample];
+                    s[(0, 1)] / s[(1, 0)]
+                })
+                .collect();
+            let (gamma, phase_margin) = propagation(
+                &measured,
+                &determinants,
+                &lengths,
+                beta_estimate(sample),
+                sample,
+            )?;
             let (forward, reverse) =
                 fit_lines(&measured, &lengths, gamma).ok_or(TrlError::WaveTransform { sample })?;
             let thru_zero = forward + reverse;
             let projector =
                 forward * inverse(thru_zero).ok_or(TrlError::WaveTransform { sample })?;
-            let [a, b] = eigenvalues(&projector);
+            let [a, b] = eigenvalues(&projector, projector.determinant());
             let roots = if a.re >= b.re { [a, b] } else { [b, a] };
             let basis = eigenbasis(&projector, roots).ok_or(TrlError::WaveTransform { sample })?;
             let (left_inverse, right) =
@@ -398,7 +443,7 @@ fn inverse(matrix: Matrix) -> Option<Matrix> {
     inv.iter().all(|v| v.is_finite()).then_some(inv)
 }
 
-fn eigenvalues(m: &Matrix) -> [Complex64; 2] {
+fn eigenvalues(m: &Matrix, determinant: Complex64) -> [Complex64; 2] {
     // The traceless part preserves the small gap near a scalar matrix.
     let center = (m[(0, 0)] + m[(1, 1)]) * 0.5;
     let half_diff = (m[(0, 0)] - m[(1, 1)]) * 0.5;
@@ -414,7 +459,7 @@ fn eigenvalues(m: &Matrix) -> [Complex64; 2] {
     if larger == Complex64::ZERO {
         [plus, minus]
     } else {
-        [larger, m.determinant() / larger]
+        [larger, determinant / larger]
     }
 }
 
@@ -439,8 +484,33 @@ fn log_near(value: Complex64, phase: f64) -> Complex64 {
     Complex64::new(value.norm().ln(), arg + TAU * ((phase - arg) / TAU).round())
 }
 
+// Rounding allowance, in units of machine epsilon, for each entry of the
+// measured transfer matrices and of their ratio.
+const ROUNDING: f64 = 16.0 * f64::EPSILON;
+
+// First-order bound on the rounding error of |sin(Δarg/2)| for the eigenvalues
+// of `ratio = line · thru⁻¹`. Weak or mismatched fixtures make the transfer
+// matrices ill-conditioned, which can separate the phases of an exact
+// half-wave by far more than MIN_PHASE_MARGIN.
+fn phase_uncertainty(
+    line: &Matrix,
+    thru: &Matrix,
+    thru_inv: &Matrix,
+    ratio: &Matrix,
+    roots: [Complex64; 2],
+) -> Option<f64> {
+    let magnitude = |m: &Matrix| m.map(|v| v.norm());
+    let error = (magnitude(line) + magnitude(ratio) * magnitude(thru)) * magnitude(thru_inv);
+    let basis = eigenbasis(ratio, roots)?;
+    let left = magnitude(&inverse(basis)?);
+    let first_order = left * error * magnitude(&basis);
+    let relative = first_order[(0, 0)] / roots[0].norm() + first_order[(1, 1)] / roots[1].norm();
+    Some(ROUNDING * relative * 0.5)
+}
+
 fn propagation(
     measured: &[Matrix],
+    determinants: &[Complex64],
     lengths: &[f64],
     beta: f64,
     sample: usize,
@@ -449,18 +519,25 @@ fn propagation(
     let mut margin = MIN_PHASE_MARGIN;
     let mut best = None;
     let mut failure = TrlError::LinePhase { sample };
-    for (line, &length) in measured[1..].iter().zip(&lengths[1..]) {
+    for ((line, &det), &length) in measured[1..]
+        .iter()
+        .zip(&determinants[1..])
+        .zip(&lengths[1..])
+    {
         let delta = length - lengths[0];
         if delta == 0.0 {
             continue;
         }
         let ratio = line * thru_inv;
-        let [a, b] = eigenvalues(&ratio);
+        let [a, b] = eigenvalues(&ratio, det / determinants[0]);
         if !a.is_finite() || !b.is_finite() || a == Complex64::ZERO || b == Complex64::ZERO {
             return Err(TrlError::Transmission { sample });
         }
         let separation = ((a.arg() - b.arg()) * 0.5).sin().abs();
-        if separation > margin {
+        let resolved = separation > margin
+            && phase_uncertainty(line, &measured[0], &thru_inv, &ratio, [a, b])
+                .is_some_and(|error| separation - error > MIN_PHASE_MARGIN);
+        if resolved {
             let phase = -beta * delta;
             if !phase.is_finite() {
                 return Err(TrlError::PhaseEstimate);
@@ -483,11 +560,19 @@ fn propagation(
     let mean_delta = lengths.iter().map(|l| l - lengths[0]).sum::<f64>() / lengths.len() as f64;
     let mut sum = Complex64::ZERO;
     let mut variance = 0.0;
-    for (line, &length) in measured.iter().zip(lengths) {
+    for ((line, &det), &length) in measured.iter().zip(determinants).zip(lengths) {
         let delta = length - lengths[0];
         let waves = basis_inv * (line * thru_inv) * basis;
-        let log =
-            (log_near(waves[(1, 1)], beta * delta) - log_near(waves[(0, 0)], -beta * delta)) * 0.5;
+        // Cancellation can destroy the decaying wave of an attenuated line.
+        // Recover the smaller entry from the determinant and the larger one.
+        let (mut forward, mut reverse) = (waves[(0, 0)], waves[(1, 1)]);
+        let product = det / determinants[0] + waves[(0, 1)] * waves[(1, 0)];
+        if forward.norm() >= reverse.norm() {
+            reverse = product / forward;
+        } else {
+            forward = product / reverse;
+        }
+        let log = (log_near(reverse, beta * delta) - log_near(forward, -beta * delta)) * 0.5;
         sum += log * (delta - mean_delta);
         variance += (delta - mean_delta).powi(2);
     }

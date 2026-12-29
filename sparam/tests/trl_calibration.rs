@@ -293,3 +293,130 @@ fn malformed_standards_and_incompatible_duts_return_typed_errors() {
         TrlError::FrequencyGrid
     );
 }
+
+// Weakly transmitting fixture boxes (|S21| = |S12| = t) with large mismatch.
+// The line response is a small part of each measured reflection, which makes
+// rounding errors in the transfer matrices large.
+struct WeakFixtures {
+    left: Network,
+    right: Network,
+}
+
+impl WeakFixtures {
+    fn new(t: f64) -> Self {
+        let net = |refs: [f64; 2], a, b| {
+            let s = from_rows(&[[a, real(t)], [real(t), b]]);
+            Network::new(vec![1e9], refs.to_vec(), vec![s]).unwrap()
+        };
+        Self {
+            left: net([LINE_Z; 2], c(-0.28, 0.21), c(0.31, 0.13)),
+            right: net([LINE_Z; 2], c(0.46, -0.11), c(-0.35, 0.30)),
+        }
+    }
+
+    fn embed(&self, network: &Network) -> Network {
+        self.left
+            .cascade(network)
+            .unwrap()
+            .cascade(&self.right)
+            .unwrap()
+    }
+
+    /// A matched line of known real transmission.
+    fn line(&self, p: f64) -> Network {
+        let s = from_rows(&[[real(0.0), real(p)], [real(p), real(0.0)]]);
+        self.embed(&Network::new(vec![1e9], vec![LINE_Z; 2], vec![s]).unwrap())
+    }
+
+    fn short(&self) -> Network {
+        let s = from_rows(&[[real(-1.0), real(0.0)], [real(0.0), real(-1.0)]]);
+        self.embed(&Network::new(vec![1e9], vec![LINE_Z; 2], vec![s]).unwrap())
+    }
+}
+
+fn db(loss: f64) -> f64 {
+    10f64.powf(-loss / 20.0)
+}
+
+#[test]
+fn exact_half_wave_behind_weak_fixtures_is_an_error() {
+    // 100 mm at 1 GHz and 2e8 m/s is exactly a half-wave.
+    for t in [0.3, 0.1, 0.03, 0.01, 0.003] {
+        for loss in [0.5, 3.0, 10.0] {
+            let fixture = WeakFixtures::new(t);
+            let thru = fixture.line(1.0);
+            let line = fixture.line(-db(loss));
+            let result = TrlCalibration::solve(
+                standard(&thru, 0.0),
+                &fixture.short(),
+                &[standard(&line, 0.1)],
+                VELOCITY,
+                reference(REFLECT_HINT),
+            );
+            assert_eq!(
+                result.map(|cal| cal.sample(0)).unwrap_err(),
+                TrlError::LinePhase { sample: 0 },
+                "t = {t}, loss = {loss} dB"
+            );
+        }
+    }
+}
+
+#[test]
+fn attenuated_redundant_line_does_not_spoil_multiline() {
+    // 50 mm is a quarter-wave (4 dB); 500 mm is five half-waves (40 dB).
+    let fixture = WeakFixtures::new(0.1);
+    let thru = fixture.line(1.0);
+    let p = Complex::from_polar(db(4.0), -PI / 2.0);
+    let short_line = fixture.embed(
+        &Network::new(
+            vec![1e9],
+            vec![LINE_Z; 2],
+            vec![from_rows(&[[real(0.0), p], [p, real(0.0)]])],
+        )
+        .unwrap(),
+    );
+    let long_line = fixture.line(-db(40.0));
+    let dut = reciprocal_dut(&[1e9]);
+    for lines in [
+        vec![standard(&short_line, 0.05)],
+        vec![standard(&short_line, 0.05), standard(&long_line, 0.5)],
+    ] {
+        let cal = TrlCalibration::solve(
+            standard(&thru, 0.0),
+            &fixture.short(),
+            &lines,
+            VELOCITY,
+            reference(REFLECT_HINT),
+        )
+        .unwrap();
+        assert_recovered(&cal.deembed(&fixture.embed(&dut)).unwrap(), &dut);
+    }
+}
+
+#[test]
+fn reflect_transmission_entries_do_not_affect_the_calibration() {
+    let fixture = Fixtures::new(&[1e9]);
+    let thru = fixture.line(0.0);
+    let line = fixture.line(0.05);
+    let reflect = fixture
+        .reflect(REFLECT_HINT)
+        .renormalize(&[83.0, 37.0])
+        .unwrap();
+    let dut = reciprocal_dut(&[1e9]);
+    for leak in [real(0.0), real(0.001), c(0.5, -0.4)] {
+        let mut s = reflect.matrices()[0].clone();
+        s[(0, 1)] = leak;
+        s[(1, 0)] = leak;
+        let leaky = Network::new(vec![1e9], vec![83.0, 37.0], vec![s]).unwrap();
+        let cal = TrlCalibration::solve(
+            standard(&thru, 0.0),
+            &leaky,
+            &[standard(&line, 0.05)],
+            VELOCITY,
+            reference(REFLECT_HINT),
+        )
+        .unwrap();
+        assert_recovered(&cal.deembed(&fixture.embed(&dut)).unwrap(), &dut);
+    }
+}
