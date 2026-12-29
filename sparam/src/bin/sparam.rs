@@ -1,6 +1,6 @@
-//! `sparam check`, `sparam inductor`, `sparam transformer` and `sparam pi`:
-//! deterministic, bounded JSON reports of a Touchstone file. `sparam fit`: a
-//! passive SPICE subcircuit fitted to it, with its report; see [`fit`].
+//! `sparam check`, `sparam causality`, `sparam inductor`, `sparam transformer`
+//! and `sparam pi`: deterministic, bounded JSON reports of a Touchstone file.
+//! `sparam fit`: a passive SPICE subcircuit fitted to it, with its report; see [`fit`].
 //! [`USAGE`] is the interface; [`SCHEMA_VERSION`] and that of [`fit`] change
 //! when a field is removed or changes meaning.
 
@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
+use sparam::causality::{kramers_kronig_residual, CausalityOptions, CausalityResidual};
 use sparam::checks::{
     self, Passivity, Reciprocity, DEFAULT_MAX_VIOLATIONS, DEFAULT_PASSIVITY_TOLERANCE,
     DEFAULT_RECIPROCITY_TOLERANCE,
@@ -28,6 +29,7 @@ const MAX_VECTOR_PORTS: usize = 64;
 
 const USAGE: &str = "\
 usage: sparam check       <file.sNp> [options]
+       sparam causality   <file.sNp> [causality options]
        sparam inductor    <file.s1p|file.s2p> [--mode se|diff] [options]
        sparam transformer <file.s2p> [options]
        sparam pi          <file.s2p> [options]
@@ -35,6 +37,7 @@ usage: sparam check       <file.sNp> [options]
 
 check       passivity and reciprocity of every sample; for a 2-port also
             K, |Delta|, mu, mu', MSG, MAG and Mason's U
+causality   Kramers-Kronig residual of every entry of the sampled data
 inductor    L, R, Q, Q_max and the self-resonant frequency
 transformer L_1, L_2, R_1, R_2, M, k, n, Q_1, Q_2 and G_max of a two-winding
             transformer: primary on port 1, secondary on port 2
@@ -59,6 +62,19 @@ sample. A number is null if undefined and \"inf\" or \"-inf\" if infinite.
 Gains are linear power ratios. Ports are numbered from 1. In transformer, M
 and k are signed, n is the turns ratio secondary over primary, and G_max is
 the maximum available gain, null unless the sample is unconditionally stable.
+
+causality options:
+  --strict              exit 1 if a residual is significant
+  --subtractions Q      subtraction frequencies counted over both signs: even,
+                        2 to 16 [8]
+  --magnitude-bound M   assumed bound on |S_ij| above the highest sample [1]
+  --max-violations N    most significant residuals listed [20]
+
+causal is true if no residual is significant, i.e. exceeds its error estimate,
+on this grid under the stated bound. It does not prove the data causal. The
+subtraction samples and the highest frequency are not tested. Violations are
+listed in order of sample, row and column; worst has the largest ratio of
+|residual| to estimate, significant or not.
 
 fit options:
   -o, --output FILE     the subcircuit
@@ -86,8 +102,8 @@ in degrees wrapped into (-180, 180]. Entries with |S| below 0.001 in the
 sample or the model have no dB or phase error and are counted.
 
 exit status: 0 output written; 1 a --strict check failed (report written), or
-fit found no acceptable model (nothing written); 2 usage error, unreadable or
-unfittable input, or an output that cannot be written";
+fit found no acceptable model (nothing written); 2 usage error, unreadable,
+untestable or unfittable input, or an output that cannot be written";
 
 struct Options {
     command: Command,
@@ -95,6 +111,8 @@ struct Options {
     mode: Mode,
     strict_passivity: bool,
     strict_reciprocity: bool,
+    strict_causality: bool,
+    causality: CausalityOptions,
     max_violations: usize,
     max_points: usize,
     passivity_tolerance: f64,
@@ -103,6 +121,7 @@ struct Options {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Command {
+    Causality,
     Check,
     Inductor,
     Pi,
@@ -112,6 +131,7 @@ enum Command {
 fn parse(arguments: &[OsString]) -> Result<Options, String> {
     let mut arguments = arguments.iter();
     let command = match arguments.next() {
+        Some(name) if name == "causality" => Command::Causality,
         Some(name) if name == "check" => Command::Check,
         Some(name) if name == "inductor" => Command::Inductor,
         Some(name) if name == "pi" => Command::Pi,
@@ -125,11 +145,14 @@ fn parse(arguments: &[OsString]) -> Result<Options, String> {
         mode: Mode::SingleEnded,
         strict_passivity: false,
         strict_reciprocity: false,
+        strict_causality: false,
+        causality: CausalityOptions::default(),
         max_violations: DEFAULT_MAX_VIOLATIONS,
         max_points: DEFAULT_MAX_POINTS,
         passivity_tolerance: DEFAULT_PASSIVITY_TOLERANCE,
         reciprocity_tolerance: DEFAULT_RECIPROCITY_TOLERANCE,
     };
+    let causality = command == Command::Causality;
     let mut file = None;
     while let Some(argument) = arguments.next() {
         let mut value = || {
@@ -152,14 +175,27 @@ fn parse(arguments: &[OsString]) -> Result<Options, String> {
         };
         // Options are text. The input file is any path the system accepts.
         match argument.to_str().unwrap_or_default() {
+            "--strict" if causality => options.strict_causality = true,
             "--strict" => {
                 options.strict_passivity = true;
                 options.strict_reciprocity = true;
             }
             "--max-violations" => options.max_violations = count(value()?)?,
-            "--max-points" => options.max_points = count(value()?)?,
-            "--passivity-tol" => options.passivity_tolerance = tolerance(value()?)?,
-            "--reciprocity-tol" => options.reciprocity_tolerance = tolerance(value()?)?,
+            "--max-points" if !causality => options.max_points = count(value()?)?,
+            "--passivity-tol" if !causality => {
+                options.passivity_tolerance = tolerance(value()?)?;
+            }
+            "--reciprocity-tol" if !causality => {
+                options.reciprocity_tolerance = tolerance(value()?)?;
+            }
+            "--subtractions" if causality => options.causality.subtractions = count(value()?)?,
+            // The library rejects a bound that is not finite and positive.
+            "--magnitude-bound" if causality => {
+                let text = value()?;
+                options.causality.magnitude_bound = text
+                    .parse()
+                    .map_err(|_| format!("`{text}` is not a number"))?;
+            }
             "--mode" if command == Command::Inductor => {
                 options.mode = match value()? {
                     "se" => Mode::SingleEnded,
@@ -168,7 +204,7 @@ fn parse(arguments: &[OsString]) -> Result<Options, String> {
                 }
             }
             other => {
-                if let Some(checks) = other.strip_prefix("--strict=") {
+                if let Some(checks) = other.strip_prefix("--strict=").filter(|_| !causality) {
                     for check in checks.split(',') {
                         match check {
                             "passivity" => options.strict_passivity = true,
@@ -273,6 +309,64 @@ fn reciprocity_json(report: &Reciprocity, options: &Options) -> Value {
     })
 }
 
+/// The causality report, and whether it has a significant residual.
+fn causality_json(network: &Network, options: &Options) -> Result<(Value, bool), String> {
+    let report =
+        kramers_kronig_residual(network, &options.causality).map_err(|error| error.to_string())?;
+    let frequencies = network.frequencies();
+    let entry = |sample: usize, row: usize, column: usize, r: CausalityResidual| {
+        json!({
+            "ports": [row + 1, column + 1],
+            "frequency_hz": frequencies[sample],
+            "residual_re": number(r.residual.re),
+            "residual_im": number(r.residual.im),
+            "residual_magnitude": number(r.residual.norm()),
+            "truncation": number(r.truncation),
+            "discretization": number(r.discretization),
+            "estimate": number(r.estimate()),
+            "ratio": number(r.residual.norm() / r.estimate()),
+        })
+    };
+    let ports = report.port_count();
+    let mut tested = 0;
+    let mut violations = Vec::new();
+    for sample in 0..report.sample_count() {
+        for row in 0..ports {
+            for column in 0..ports {
+                let Some(residual) = report.residual(sample, row, column) else {
+                    continue;
+                };
+                tested += 1;
+                if residual.is_significant() && violations.len() < options.max_violations {
+                    violations.push(entry(sample, row, column, residual));
+                }
+            }
+        }
+    }
+    let significant = report.significant_count();
+    let subtraction_frequencies: Vec<f64> = report
+        .subtraction_samples()
+        .iter()
+        .map(|&sample| frequencies[sample])
+        .collect();
+    let json = json!({
+        "schema_version": SCHEMA_VERSION,
+        "command": "causality",
+        "ports": ports,
+        "samples": report.sample_count(),
+        "subtractions": options.causality.subtractions,
+        "magnitude_bound": options.causality.magnitude_bound,
+        "max_violations": options.max_violations,
+        "subtraction_frequencies_hz": subtraction_frequencies,
+        "tested_entries": tested,
+        "significant_violations": significant,
+        "causal": significant == 0,
+        "worst": report.worst().map(|(sample, row, column, r)| entry(sample, row, column, r)),
+        "violations": report_list(significant, violations),
+    });
+    Ok((json, significant > 0))
+}
+
 /// The two-port figures of every sample, `None` for other port counts.
 fn stability_json(network: &Network, options: &Options) -> Option<Value> {
     if network.port_count() != 2 {
@@ -370,6 +464,10 @@ fn report(options: &Options) -> Result<(Value, bool), String> {
     let network = read_file(&options.file, None)
         .map_err(|error| error.to_string())?
         .network;
+    if options.command == Command::Causality {
+        let (report, significant) = causality_json(&network, options)?;
+        return Ok((report, options.strict_causality && significant));
+    }
     let passivity = checks::passivity_with_limit(
         &network,
         options.passivity_tolerance,
@@ -394,6 +492,7 @@ fn report(options: &Options) -> Result<(Value, bool), String> {
         "reciprocity": reciprocity_json(&reciprocity, options),
     });
     match options.command {
+        Command::Causality => unreachable!("reported above"),
         Command::Pi => {
             report["command"] = json!("pi");
             pi_json(&mut report, &network, options)?;

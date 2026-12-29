@@ -15,8 +15,9 @@ JSON. `sparam fit` turns a Touchstone file into a passive SPICE subcircuit.
 ### What works
 
 The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
-[command line](#command-line) reports the `checks` and `passives` results and
-runs the fit-to-SPICE chain.
+[command line](#command-line) reports the `checks`, `causality` and `passives`
+results and runs the
+fit-to-SPICE chain.
 
 | Module | Provides |
 |---|---|
@@ -41,6 +42,7 @@ runs the fit-to-SPICE chain.
 
 ```sh
 cargo run -p sparam -- check amplifier.s2p
+cargo run -p sparam -- causality channel.s2p --strict
 cargo run -p sparam -- inductor spiral.s2p --mode diff
 cargo run -p sparam -- pi spiral.s2p
 cargo run -p sparam -- transformer coupled.s2p
@@ -66,6 +68,21 @@ options; the [`checks`](sparam/src/checks.rs) and
 [`passives`](sparam/src/passives.rs) module documentation states the formulas
 and how undefined values are reported; the latter also gives the Π-model
 conditioning metric, Q terminations and resonance convention.
+
+`causality` reports the Kramers-Kronig residual of every S entry at every
+testable frequency: the subtraction frequencies, the number of tested and
+significant (sample, row, column) entries, the worst entry relative to its
+error estimate, and the significant ones, bounded by `--max-violations`
+(default 20). `--subtractions` (even, 2 to 16, default 8) and
+`--magnitude-bound` (the assumed bound on `|S_ij|` above the highest sample,
+default 1) set the analysis. `--strict` exits with status 1 if any residual is
+significant; the report is still written. Invalid options and data that cannot
+be tested, such as too few samples, exit with status 2. `"causal": true` means
+only that there is no significant residual on this grid under the stated bound,
+not that the data is causal: the samples stop at a finite frequency, and
+behaviour between samples is not seen. The
+[`causality` module documentation](sparam/src/causality.rs) states the method
+and these limits.
 
 `fit` defaults to `--formulation admittance`. It requires reciprocal data,
 finite admittance at every sample, and a passive realization with non-negative
@@ -98,8 +115,8 @@ first, as the `passives` module documentation shows.
 ### What does not work yet
 
 - No two-port Π-model extraction or lumped open/short de-embedding (#28, #30).
-- The command line has no causality report, and its sampled checks say nothing
-  about frequencies between samples.
+- The command line's sampled checks, including `causality`, say nothing about
+  frequencies between samples.
 
 ### Limits you may meet first
 
