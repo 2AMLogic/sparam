@@ -142,7 +142,7 @@ fn leading_vector(s: &ComplexMatrix) -> Option<DVector<Complex<f64>>> {
 }
 
 // Hypot preserves very small normalized residues of lightly damped poles.
-fn frobenius(matrix: &ComplexMatrix) -> f64 {
+pub(super) fn frobenius(matrix: &ComplexMatrix) -> f64 {
     matrix.iter().fold(0.0, |norm, v| norm.hypot(v.norm()))
 }
 
