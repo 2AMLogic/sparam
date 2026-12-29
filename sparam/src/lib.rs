@@ -14,7 +14,9 @@
 //!
 //! [`checks`] tests sampled data for passivity and reciprocity and computes
 //! two-port stability and gain figures. [`passives`] extracts inductor figures.
-//! The `sparam` binary reports the checks and inductor figures as JSON.
+//! The `sparam` binary reports the checks and inductor figures as JSON, and its
+//! `fit` command writes a passive SPICE subcircuit fitted to a Touchstone file
+//! with a JSON report of its error against the samples.
 
 pub mod causality;
 pub mod checks;
