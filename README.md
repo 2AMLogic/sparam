@@ -26,6 +26,7 @@ All of it is library API of the [`sparam`](sparam/src/lib.rs) crate.
 | `vecfit` | Stable reciprocal rational admittance fits by vector fitting |
 | `passivity` | Continuous-frequency passivity verification of a fitted model, and repair by residue perturbation |
 | `causality` | Kramers-Kronig residual of sampled data |
+| `time_domain` | Unwrapped phase, group delay, windowed impulse and step responses, reflection TDR impedance |
 | `spice` | SPICE subcircuits from verified passive admittance models |
 
 ### What does not work yet
@@ -45,6 +46,9 @@ All of it is library API of the [`sparam`](sparam/src/lib.rs) crate.
   combining two networks need exactly the same frequency list. Use
   `Network::common_axis` and `Network::resample` to align different sweeps.
 - Mixed-mode conversion takes a four-port with exactly two port pairs (#49).
+- Impulse, step and TDR responses need a uniform grid from DC, or a gap below
+  it of a whole number of steps and an explicit request to extrapolate. The TDR
+  profile does not de-embed multiple reflections.
 - The fit is of admittance, so the data must have an admittance matrix at every
   sample, and it must be reciprocal.
 - Passivity verification and repair have size and conditioning limits: see
@@ -108,9 +112,10 @@ checked with `ngspice` AC and transient runs, which CI does not run yet (see
 [`sparam/tests/touchstone_skrf.rs`](sparam/tests/touchstone_skrf.rs) run
 `scikit-rf` 2.3.0 as a separate process. They compare the S/Z/Y conversions,
 reference renormalization (1 to 4 ports, real references), four-port network
-connections, linear frequency resampling (3 and 4 ports), the rational
-admittance fit, two-port noise (renormalization, spot noise figure and cascade)
-and Touchstone 1.x files. CI requires the checks on
+connections, linear frequency resampling (3 and 4 ports), group delay,
+impulse and step responses, the rational admittance fit, two-port noise
+(renormalization, spot noise figure and cascade) and Touchstone 1.x files. CI
+requires the checks on
 `ubuntu-24.04`. With Python 3.12 or later, from the repository root:
 
 ```sh

@@ -29,6 +29,7 @@ use sparam::network::mixed_mode::PortPair;
 use sparam::network::noise::NoisyTwoPort;
 use sparam::network::resample::Interpolation;
 use sparam::network::{Complex, ComplexMatrix, Network, YParameters, ZParameters};
+use sparam::time_domain::{TimeOptions, Window};
 use sparam::touchstone::NoisePoint;
 use sparam::vecfit::{fit_admittance, FitSettings};
 
@@ -44,6 +45,10 @@ const FIT_TOLERANCE: f64 = 1e-10;
 /// Largest entry error of a resampled matrix, relative to the largest entry
 /// of the oracle's matrix.
 const INTERPOLATION_TOLERANCE: f64 = 1e-12;
+
+/// Largest error of a group delay, impulse or step response or time axis,
+/// relative to the largest magnitude of the oracle's array.
+const TIME_TOLERANCE: f64 = 1e-12;
 
 /// Runs the oracle script and returns the numbers it printed.
 fn oracle(mode: &str, request: &str) -> Vec<f64> {
@@ -622,6 +627,115 @@ fn rational_fits_agree_with_the_known_response_and_each_other() {
         "between the fits: {:e}",
         worst[2]
     );
+}
+
+/// Random 2-ports with unequal references on the given axes. Their phase is
+/// far from linear, so the difference formulas of the group delay show.
+fn random_two_ports(random: &mut Sequence, axes: &[Vec<f64>]) -> Vec<Network> {
+    axes.iter()
+        .map(|axis| {
+            let matrices = axis.iter().map(|_| random.matrix(2, 0.3)).collect();
+            Network::new(axis.clone(), vec![50.0, 75.0], matrices).unwrap()
+        })
+        .collect()
+}
+
+/// Grids from DC with even and odd sample counts.
+fn dc_axes() -> Vec<Vec<f64>> {
+    [2, 3, 16, 101]
+        .map(|samples| (0..samples).map(|m| f64::from(m) * 1.0e8).collect())
+        .to_vec()
+}
+
+fn push_network(request: &mut String, network: &Network) {
+    push_numbers(request, network.reference_impedances());
+    push_numbers(request, network.frequencies());
+    push_matrices(request, network.matrices());
+}
+
+fn assert_series(ours: &[f64], numbers: &mut impl Iterator<Item = f64>, label: &str) {
+    let theirs: Vec<_> = numbers.by_ref().take(ours.len()).collect();
+    assert_eq!(theirs.len(), ours.len(), "{label}: oracle output is short");
+    let scale = theirs.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    for (k, (a, b)) in ours.iter().zip(&theirs).enumerate() {
+        assert!(
+            b.is_finite() && (a - b).abs() <= TIME_TOLERANCE * scale,
+            "{label}, sample {k}: sparam {a:e}, scikit-rf {b:e}"
+        );
+    }
+}
+
+#[test]
+fn group_delay_agrees_with_scikit_rf() {
+    if skipped("group_delay_agrees_with_scikit_rf") {
+        return;
+    }
+    let mut axes = dc_axes();
+    // Non-uniform, above DC.
+    axes.push(vec![0.9e9, 1.0e9, 1.7e9, 2.2e9, 4.0e9, 4.1e9, 7.3e9]);
+    let networks = random_two_ports(&mut Sequence(63), &axes);
+    let mut request = String::new();
+    for network in &networks {
+        writeln!(request, "2 {}", network.sample_count()).unwrap();
+        push_network(&mut request, network);
+    }
+    let mut numbers = oracle("groupdelay", &request).into_iter();
+    for network in &networks {
+        for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let ours: Vec<_> = network
+                .group_delay(i, j)
+                .unwrap()
+                .into_iter()
+                .map(Option::unwrap)
+                .collect();
+            let label = format!("{} samples, S({i}, {j})", ours.len());
+            assert_series(&ours, &mut numbers, &label);
+        }
+    }
+    assert_eq!(numbers.next(), None, "oracle output is too long");
+}
+
+#[test]
+fn impulse_and_step_responses_agree_with_scikit_rf() {
+    if skipped("impulse_and_step_responses_agree_with_scikit_rf") {
+        return;
+    }
+    let windows = [
+        (Window::None, "boxcar", 0.0),
+        (Window::Hann, "hann", 0.0),
+        (Window::Hamming, "hamming", 0.0),
+        (Window::Kaiser(0.0), "kaiser", 0.0),
+        (Window::Kaiser(8.6), "kaiser", 8.6),
+    ];
+    let networks = random_two_ports(&mut Sequence(630), &dc_axes());
+    let mut request = String::new();
+    for (_, name, beta) in windows {
+        for network in &networks {
+            writeln!(request, "2 {} {name} {beta:?}", network.sample_count()).unwrap();
+            push_network(&mut request, network);
+        }
+    }
+    let mut numbers = oracle("time", &request).into_iter();
+    for (window, _, _) in windows {
+        let options = TimeOptions {
+            window,
+            ..TimeOptions::default()
+        };
+        for network in &networks {
+            for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let impulse = network.impulse_response(i, j, &options).unwrap();
+                let step = network.step_response(i, j, &options).unwrap();
+                let label = format!(
+                    "{window:?}, {} samples, S({i}, {j})",
+                    network.sample_count()
+                );
+                assert_series(&impulse.time, &mut numbers, &format!("{label}, time"));
+                assert_series(&impulse.values, &mut numbers, &format!("{label}, impulse"));
+                assert_series(&step.values, &mut numbers, &format!("{label}, step"));
+            }
+        }
+    }
+    assert_eq!(numbers.next(), None, "oracle output is too long");
 }
 
 /// Largest relative error of a noise quantity against the oracle. The oracle
