@@ -549,3 +549,225 @@ fn a_file_name_need_not_be_utf8() {
     assert_eq!(report(&["check"], &file, 0)["ports"], json!(1));
     assert_eq!(report(&["inductor"], &file, 0)["samples"], json!(1));
 }
+
+/// A .sNp of `response(row, column, hertz)` as (re, im) at `samples` points
+/// from 0 Hz in steps of 100 MHz.
+fn sampled(
+    name: &str,
+    ports: usize,
+    samples: usize,
+    response: impl Fn(usize, usize, f64) -> (f64, f64),
+) -> PathBuf {
+    let mut records = String::new();
+    for i in 0..samples {
+        let hertz = i as f64 * 1e8;
+        records.push_str(&hertz.to_string());
+        // A 2-port record is in the order 11, 21, 12, 22.
+        for first in 0..ports {
+            for second in 0..ports {
+                let (row, column) = if ports == 2 {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                let (re, im) = response(row, column, hertz);
+                records.push_str(&format!(" {re} {im}"));
+            }
+            if ports > 2 {
+                records.push('\n');
+            }
+        }
+        records.push('\n');
+    }
+    fixture(name, &records)
+}
+
+/// `magnitude · exp(−j2πf·seconds)`: a delay line, or an advance if negative.
+fn delay(magnitude: f64, seconds: f64, hertz: f64) -> (f64, f64) {
+    let angle = -std::f64::consts::TAU * hertz * seconds;
+    (magnitude * angle.cos(), magnitude * angle.sin())
+}
+
+#[test]
+fn causality_passes_a_delay_line() {
+    let file = sampled("delay.s1p", 1, 101, |_, _, f| delay(0.9, 1e-10, f));
+    let json = report(&["causality", "--strict"], &file, 0);
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["command"], "causality");
+    assert_eq!(json["ports"], 1);
+    assert_eq!(json["samples"], 101);
+    assert_eq!(json["subtractions"], 8);
+    assert_eq!(json["magnitude_bound"], 1.0);
+    assert_eq!(json["max_violations"], 20);
+    // All but the four subtraction samples and the highest.
+    assert_eq!(json["tested_entries"], 96);
+    assert_eq!(json["significant_violations"], 0);
+    assert_eq!(json["causal"], true);
+    assert_eq!(
+        json["violations"],
+        json!({"total": 0, "truncated": false, "items": []})
+    );
+    let subtractions: Vec<f64> =
+        serde_json::from_value(json["subtraction_frequencies_hz"].clone()).unwrap();
+    assert_eq!(subtractions.len(), 4);
+    assert!(subtractions[0] > 0.0);
+    assert!(subtractions.windows(2).all(|pair| pair[0] < pair[1]));
+    // The worst entry is reported although it is not significant.
+    assert!(json["worst"]["ratio"].as_f64().unwrap() <= 1.0);
+    assert_eq!(json["worst"]["ports"], json!([1, 1]));
+
+    let json = report(
+        &[
+            "causality",
+            "--subtractions",
+            "4",
+            "--magnitude-bound",
+            "2.5",
+            "--max-violations",
+            "3",
+        ],
+        &file,
+        0,
+    );
+    assert_eq!(json["subtractions"], 4);
+    assert_eq!(json["magnitude_bound"], 2.5);
+    assert_eq!(json["max_violations"], 3);
+    assert_eq!(json["tested_entries"], 98);
+    assert_eq!(
+        json["subtraction_frequencies_hz"].as_array().unwrap().len(),
+        2
+    );
+}
+
+#[test]
+fn causality_reports_an_advance() {
+    use sparam::causality::{kramers_kronig_residual, CausalityOptions};
+    use sparam::touchstone::read_file;
+
+    // S21 and S12 advance by different amounts; S11 and S22 are delays.
+    let file = sampled("advance.s2p", 2, 101, |row, column, f| {
+        match (row, column) {
+            (1, 0) => delay(0.9, -1e-9, f),
+            (0, 1) => delay(0.5, -5e-10, f),
+            _ => delay(0.1, 1e-10, f),
+        }
+    });
+    let network = read_file(&file, None).unwrap().network;
+    let library = kramers_kronig_residual(&network, &CausalityOptions::default()).unwrap();
+    let total = library.significant_count();
+    assert!(total > 1);
+
+    let all = (total + 1).to_string();
+    let args = ["causality", "--strict", "--max-violations", &all];
+    let first = sparam(&args, &file);
+    assert_eq!(first.stdout, sparam(&args, &file).stdout);
+    let full = report(&args, &file, 1);
+    assert_eq!(full["causal"], false);
+    assert_eq!(full["significant_violations"], total);
+    assert_eq!(full["tested_entries"], 96 * 4);
+    assert_eq!(full["violations"]["total"], total);
+    assert_eq!(full["violations"]["truncated"], false);
+    let items = full["violations"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), total);
+
+    // Exactly the significant entries, by frequency, row and column.
+    let mut expected = Vec::new();
+    for (sample, &hertz) in network.frequencies().iter().enumerate() {
+        for row in 0..2 {
+            for column in 0..2 {
+                if library
+                    .residual(sample, row, column)
+                    .is_some_and(|r| r.is_significant())
+                {
+                    expected.push((json!(hertz), json!([row + 1, column + 1])));
+                }
+            }
+        }
+    }
+    let listed: Vec<_> = items
+        .iter()
+        .map(|item| (item["frequency_hz"].clone(), item["ports"].clone()))
+        .collect();
+    assert_eq!(listed, expected);
+
+    let (sample, row, column, residual) = library.worst().unwrap();
+    let worst = &full["worst"];
+    assert_eq!(worst["ports"], json!([row + 1, column + 1]));
+    assert_eq!(worst["frequency_hz"], network.frequencies()[sample]);
+    // JSON numbers may be read back one unit in the last place off.
+    let close = |key: &str, expected: f64| {
+        let actual = worst[key].as_f64().unwrap();
+        assert!(
+            (actual - expected).abs() <= 1e-12 * expected.abs(),
+            "{key}: {actual} != {expected}"
+        );
+    };
+    close("residual_re", residual.residual.re);
+    close("residual_im", residual.residual.im);
+    close("residual_magnitude", residual.residual.norm());
+    close("truncation", residual.truncation);
+    close("discretization", residual.discretization);
+    close("estimate", residual.estimate());
+    close("ratio", residual.residual.norm() / residual.estimate());
+    assert!(residual.truncation > 0.0);
+
+    for limit in [0, 1] {
+        let limit_text = limit.to_string();
+        let args = ["causality", "--strict", "--max-violations", &limit_text];
+        let json = report(&args, &file, 1);
+        assert_eq!(
+            json["violations"],
+            json!({"total": total, "truncated": true, "items": items[..limit]})
+        );
+        assert_eq!(json["worst"], full["worst"]);
+        for key in ["causal", "significant_violations", "tested_entries"] {
+            assert_eq!(json[key], full[key], "{key}");
+        }
+    }
+
+    // Without --strict the report is the same and the status is 0.
+    assert_eq!(
+        report(&["causality", "--max-violations", &all], &file, 0),
+        full
+    );
+}
+
+#[test]
+fn causality_bad_input_and_usage_exit_2() {
+    let good = sampled("causality-good.s1p", 1, 101, |_, _, f| delay(0.9, 1e-10, f));
+    let short = sampled("causality-short.s1p", 1, 7, |_, _, f| delay(0.9, 1e-10, f));
+    let close = fixture(
+        "causality-close.s1p",
+        "1e9 0 0\n1.0000000000001e9 0 0\n2e9 0 0\n",
+    );
+    for (args, file, message) in [
+        (&["--subtractions", "3"][..], &good, "must be even"),
+        (&["--subtractions", "0"], &good, "must be even"),
+        (&["--subtractions", "18"], &good, "must be even"),
+        (&["--subtractions", "-2"], &good, "non-negative integer"),
+        (&["--magnitude-bound", "0"], &good, "finite and positive"),
+        (&["--magnitude-bound", "-1"], &good, "finite and positive"),
+        (&["--magnitude-bound", "inf"], &good, "finite and positive"),
+        (&["--magnitude-bound", "x"], &good, "not a number"),
+        (&["--strict=causality"], &good, "unknown option"),
+        (&["--max-points", "1"], &good, "unknown option"),
+        (&["--passivity-tol", "1"], &good, "unknown option"),
+        (&["--strict"], &short, "at least 8 frequency samples"),
+        (&["--subtractions", "2"], &close, "too close to resolve"),
+    ] {
+        let args = [&["causality"][..], args].concat();
+        let output = sparam(&args, file);
+        assert_eq!(output.status.code(), Some(2), "{args:?} {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+    }
+    // The causality options belong to that command alone.
+    for args in [
+        &["check", "--subtractions", "4"],
+        &["check", "--magnitude-bound", "1"],
+    ] {
+        let output = sparam(args, &good);
+        assert_eq!(output.status.code(), Some(2), "{args:?} {output:?}");
+    }
+}
