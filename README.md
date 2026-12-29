@@ -18,6 +18,7 @@ All of it is library API of the [`sparam`](sparam/src/lib.rs) crate.
 |---|---|
 | `network` | S/Y/Z conversions, reference renormalization and pairwise port connections for N ports |
 | `network::twoport` | ABCD and T parameters; two-port cascade, series and parallel connection |
+| `network::noise` | Two-port noise correlation matrices, noise figure and circles, noisy cascade, series and parallel composition, passive thermal noise |
 | `network::resample` | Linear frequency resampling and a shared frequency axis for two networks |
 | `network::termination` | Port termination and reduction |
 | `network::mixed_mode` | Differential and common modes of a four-port |
@@ -108,7 +109,8 @@ checked with `ngspice` AC and transient runs, which CI does not run yet (see
 `scikit-rf` 2.3.0 as a separate process. They compare the S/Z/Y conversions,
 reference renormalization (1 to 4 ports, real references), four-port network
 connections, linear frequency resampling (3 and 4 ports), the rational
-admittance fit and Touchstone 1.x files. CI requires the checks on
+admittance fit, two-port noise (renormalization, spot noise figure and cascade)
+and Touchstone 1.x files. CI requires the checks on
 `ubuntu-24.04`. With Python 3.12 or later, from the repository root:
 
 ```sh

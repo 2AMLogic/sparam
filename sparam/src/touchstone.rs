@@ -150,7 +150,8 @@ pub struct NoisePoint {
     pub nf_min_db: f64,
     /// Source reflection coefficient giving the minimum noise figure, relative
     /// to the reference impedance of port 1. Renormalizing the network does not
-    /// change this value; the caller has to.
+    /// change this value; the caller has to, with
+    /// [`renormalize_noise_point`](crate::network::noise::renormalize_noise_point).
     pub gamma_opt: Complex<f64>,
     /// Effective noise resistance in ohms (not normalized).
     pub rn_ohms: f64,
