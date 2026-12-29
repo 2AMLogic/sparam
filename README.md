@@ -111,7 +111,8 @@ says what exists, and [`ROADMAP.md`](ROADMAP.md) what is open.
 Modules are tested against analytical and synthetic cases with known answers.
 Some are also checked against `scikit-rf` (BSD-3-Clause), run as an external
 black-box oracle that shares no source code with `sparam`. SPICE output is also
-checked with `ngspice` AC and transient runs, which CI does not run yet (see
+checked with `ngspice` AC and transient runs, which CI requires on
+`ubuntu-24.04` as well (see
 [the SPICE subcircuit check](#the-spice-subcircuit-check)).
 
 ### The `scikit-rf` check
@@ -154,10 +155,12 @@ SPARAM_REQUIRE_NGSPICE=1 cargo test -p sparam --test spice_synthesis
 
 `SPARAM_NGSPICE` names another `ngspice` executable. Without
 `SPARAM_REQUIRE_NGSPICE` the run is skipped with a `SKIPPED` message when
-`ngspice` is missing; CI does not install it. `capsaicin` does not simulate
-decks yet. `SPARAM_CAPSAICIN` is a hook for when it does: it names an
-executable that accepts `-b -r <raw> <deck>` and writes an ASCII raw file, and
-it gets the same decks and checks.
+`ngspice` is missing. CI installs the `ngspice` package of `ubuntu-24.04` on
+that runner, prints its version in the job log and sets
+`SPARAM_REQUIRE_NGSPICE=1`; the `ubuntu-24.04-arm` runner has no `ngspice` and
+skips. `capsaicin` does not simulate decks yet. `SPARAM_CAPSAICIN` is a hook
+for when it does: it names an executable that accepts `-b -r <raw> <deck>` and
+writes an ASCII raw file, and it gets the same decks and checks.
 
 ## Licence
 
