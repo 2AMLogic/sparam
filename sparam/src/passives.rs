@@ -163,8 +163,8 @@
 //!
 //! `L`, `L_1`, `L_2`, `M` are NaN at `f = 0`, and so are `k` and `n`. A
 //! quotient with a zero denominator is `±∞`, and `0/0` is NaN: `Q` is `±∞`
-//! when `Re Z = 0` and `Im Z ≠ 0`, and NaN when both are zero; `Q_1`, `Q_2`
-//! likewise for a lossless winding, and `k` when one winding has zero
+//! when `Re Z = 0` and `Im Z ≠ 0`, and NaN when both are zero, and `Q_1`, `Q_2`
+//! likewise for a lossless winding. `k` is `±∞` when one winding has zero
 //! inductance and `M ≠ 0`.
 //!
 //! # References

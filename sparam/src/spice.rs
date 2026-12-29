@@ -57,6 +57,11 @@
 //!   that inject the port voltage and, for a pair, couple the two states. A
 //!   residue entry is a `G` element from `pi` controlled by the state node.
 //!
+//! The terminal behaviour is checked for passivity using the admittance
+//! realized by the emitted component values. The circuit uses controlled
+//! sources with signed transconductances. Its admittance follows from the
+//! circuit equations in exact arithmetic, which simulators solve numerically.
+//!
 //! # Scattering realization
 //!
 //! Each port has two internal node voltages, `a` for the incident wave and
@@ -80,7 +85,8 @@ use std::fmt::{self, Write as _};
 
 use crate::network::{Complex, ComplexMatrix};
 use crate::passivity::{
-    verify_passivity, verify_scattering_passivity, PassivityError, Verdict, RELATIVE_TOLERANCE,
+    verify_passivity, verify_scattering_passivity, PassivityError, PassivityReport, Verdict,
+    RELATIVE_TOLERANCE,
 };
 use crate::vecfit::{RationalAdmittance, RationalScattering, RealMatrix};
 
@@ -109,7 +115,7 @@ pub enum SpiceError {
         /// The capacitance the branch would need, in farad.
         value: f64,
     },
-    /// An element value overflows or underflows `f64`.
+    /// An element value or realized model coefficient is outside the `f64` range.
     ElementValue,
 }
 
@@ -126,7 +132,7 @@ impl fmt::Display for SpiceError {
                 f,
                 "unsupported realization: the capacitance branch ({row}, {column}) of E would be {value:e} F"
             ),
-            Self::ElementValue => write!(f, "an element value is outside the f64 range"),
+            Self::ElementValue => write!(f, "an element value or realized coefficient is outside the f64 range"),
         }
     }
 }
@@ -210,8 +216,9 @@ fn capacitors(
     netlist: &mut Netlist,
     proportional: &RealMatrix,
     tolerance: f64,
-) -> Result<(), SpiceError> {
+) -> Result<RealMatrix, SpiceError> {
     let ports = proportional.nrows();
+    let mut realized = RealMatrix::zeros(ports, ports);
     for row in 0..ports {
         for column in row..ports {
             let value = if row == column {
@@ -230,58 +237,93 @@ fn capacitors(
                     format!("p{}", column + 1)
                 };
                 netlist.element('C', &[&first, &second], value)?;
+                realized[(row, row)] += value;
+                if row != column {
+                    realized[(column, column)] += value;
+                    realized[(row, column)] = -value;
+                    realized[(column, row)] = -value;
+                }
             }
         }
     }
-    Ok(())
+    Ok(realized)
 }
 
-/// The state nodes and output sources of every pole term.
+/// The state nodes and output sources of every pole term. Returns the poles and
+/// residues recovered from the same element values.
 fn pole_terms(
     netlist: &mut Netlist,
     poles: &[Complex<f64>],
     residues: &[ComplexMatrix],
     inputs: &[String],
     outputs: &[String],
-) -> Result<(), SpiceError> {
+) -> Result<Vec<(Complex<f64>, ComplexMatrix)>, SpiceError> {
+    let mut realized = Vec::new();
     let mut index = 0;
     while index < poles.len() {
         let pole = poles[index];
         let residue = &residues[index];
         let pair = pole.im != 0.0;
+        let width = if pair { 2 } else { 1 };
+        if residue.iter().all(|entry| *entry == Complex::from(0.0)) {
+            index += width;
+            continue;
+        }
         let rho = pole.norm();
         let capacitance = 1.0 / (rho * STATE_RESISTANCE);
         let resistance = STATE_RESISTANCE * (rho / -pole.re);
         let coupling = pole.im / (rho * STATE_RESISTANCE);
+        let drive = 1.0 / STATE_RESISTANCE;
+        let weight = width as f64;
+        let residue_scale = (drive / weight) / capacitance;
+        let mut realized_residue = ComplexMatrix::zeros(outputs.len(), inputs.len());
         for (k, control) in inputs.iter().enumerate() {
-            if residue.column(k).iter().all(|z| z.norm() == 0.0) {
+            if residue
+                .column(k)
+                .iter()
+                .all(|entry| *entry == Complex::from(0.0))
+            {
                 continue;
             }
             let first = format!("x{}_{}", index + 1, k + 1);
             let second = format!("y{}_{}", index + 1, k + 1);
             netlist.element('C', &[&first, "ref"], capacitance)?;
             netlist.element('R', &[&first, "ref"], resistance)?;
-            netlist.source("ref", &first, control, 1.0 / STATE_RESISTANCE)?;
+            netlist.source("ref", &first, control, drive)?;
             if pair {
                 netlist.element('C', &[&second, "ref"], capacitance)?;
                 netlist.element('R', &[&second, "ref"], resistance)?;
                 netlist.source("ref", &first, &second, coupling)?;
                 netlist.source("ref", &second, &first, -coupling)?;
             }
-            // A conjugate pair contributes twice the real and imaginary parts.
-            let weight = if pair { 2.0 } else { 1.0 };
             for (i, output) in outputs.iter().enumerate() {
                 let entry = residue[(i, k)];
-                netlist.source(output, "ref", &first, weight * entry.re / rho)?;
+                // A pair's real state-space output gains have a factor of two.
+                let gain = entry * weight / rho;
+                netlist.source(output, "ref", &first, gain.re)?;
                 if pair {
-                    netlist.source(output, "ref", &second, weight * entry.im / rho)?;
+                    netlist.source(output, "ref", &second, gain.im)?;
                 }
+                realized_residue[(i, k)] = gain * residue_scale;
             }
         }
+        // The state equation has damping 1/(R·C), rotation coupling/C,
+        // and input gain drive/C.
+        let realized_pole = Complex::new(-resistance.recip() / capacitance, coupling / capacitance);
+        if pair {
+            if realized_pole.im == 0.0 {
+                return Err(SpiceError::ElementValue);
+            }
+            realized.push((
+                realized_pole.conj(),
+                realized_residue.map(|entry| entry.conj()),
+            ));
+        }
+        realized.push((realized_pole, realized_residue));
         // The canonical order puts the conjugate right after its partner.
-        index += if pair { 2 } else { 1 };
+        index += width;
     }
-    Ok(())
+    Ok(realized)
 }
 
 /// The largest negative capacitance that counts as rounding noise: one whose
@@ -337,22 +379,60 @@ pub fn emit_subcircuit(
     name: &str,
     max_sample_frequency_hz: f64,
 ) -> Result<String, SpiceError> {
-    let pins = nodes("p", model.ports());
-    let mut netlist = Netlist::new(name, &pins)?;
-    let report =
-        verify_passivity(model, max_sample_frequency_hz).map_err(SpiceError::Verification)?;
+    Ok(realize_subcircuit(model, name, max_sample_frequency_hz)?.text)
+}
+
+/// A verified subcircuit and the admittance realized by its component values.
+pub struct RealizedSubcircuit {
+    /// SPICE text with the pin order described in the module documentation.
+    pub text: String,
+    /// The terminal admittance of the emitted circuit, including any change
+    /// from omitting small negative capacitor branches.
+    pub model: RationalAdmittance,
+    /// Passivity verification of the realized admittance.
+    pub passivity: PassivityReport,
+}
+
+fn verify(model: &RationalAdmittance, max_frequency: f64) -> Result<PassivityReport, SpiceError> {
+    let report = verify_passivity(model, max_frequency).map_err(SpiceError::Verification)?;
     if report.verdict != Verdict::Passive {
         return Err(SpiceError::NotPassive(report.verdict));
     }
+    Ok(report)
+}
+
+/// Performs [`emit_subcircuit`] and returns the realized admittance for
+/// comparisons against network samples at their original port references.
+///
+/// # Errors
+/// See [`SpiceError`].
+pub fn realize_subcircuit(
+    model: &RationalAdmittance,
+    name: &str,
+    max_sample_frequency_hz: f64,
+) -> Result<RealizedSubcircuit, SpiceError> {
+    let pins = nodes("p", model.ports());
+    let mut netlist = Netlist::new(name, &pins)?;
+    let mut passivity = verify(model, max_sample_frequency_hz)?;
 
     direct_terms(&mut netlist, model.direct(), &pins, &pins)?;
-    capacitors(
+    let proportional = capacitors(
         &mut netlist,
         model.proportional(),
         capacitance_tolerance(model, max_sample_frequency_hz),
     )?;
-    pole_terms(&mut netlist, model.poles(), model.residues(), &pins, &pins)?;
-    Ok(netlist.finish(name))
+    let terms = pole_terms(&mut netlist, model.poles(), model.residues(), &pins, &pins)?;
+    let (poles, residues) = terms.into_iter().unzip();
+    let realized = RationalAdmittance::new(poles, residues, model.direct().clone(), proportional)
+        .map_err(|_| SpiceError::ElementValue)?;
+    if realized != *model {
+        passivity = verify(&realized, max_sample_frequency_hz)?;
+    }
+    Ok(RealizedSubcircuit {
+        text: netlist.finish(name),
+        model: realized,
+        passivity,
+    })
 }
 
 /// Verifies a scattering model from DC to infinity and emits it as

@@ -1,6 +1,8 @@
 //! `sparam check`, `sparam inductor` and `sparam transformer`: deterministic,
-//! bounded JSON reports of a Touchstone file. [`USAGE`] is the interface;
-//! [`SCHEMA_VERSION`] changes when a field is removed or changes meaning.
+//! bounded JSON reports of a Touchstone file. `sparam fit`: a passive SPICE
+//! subcircuit fitted to it, with its report; see [`fit`]. [`USAGE`] is the
+//! interface; [`SCHEMA_VERSION`] and that of [`fit`] change when a field is
+//! removed or changes meaning.
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -16,6 +18,9 @@ use sparam::network::{Complex, Network};
 use sparam::passives::{self, Mode, TwoPortImpedance};
 use sparam::touchstone::read_file;
 
+#[path = "sparam/fit.rs"]
+mod fit;
+
 const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_MAX_POINTS: usize = 1000;
 /// Most ports listed of one singular vector.
@@ -25,14 +30,17 @@ const USAGE: &str = "\
 usage: sparam check       <file.sNp> [options]
        sparam inductor    <file.s1p|file.s2p> [--mode se|diff] [options]
        sparam transformer <file.s2p> [options]
+       sparam fit         <file.sNp> -o <out.sp> --report <fit.json> [fit options]
 
 check       passivity and reciprocity of every sample; for a 2-port also
             K, |Delta|, mu, mu', MSG, MAG and Mason's U
 inductor    L, R, Q, Q_max and the self-resonant frequency
 transformer L_1, L_2, R_1, R_2, M, k, n, Q_1, Q_2 and G_max of a two-winding
             transformer: primary on port 1, secondary on port 2
+fit         fit an admittance model, enforce passivity and write it as a SPICE
+            subcircuit (pins p1 .. pN ref) with a JSON report
 
-options:
+options of check, inductor and transformer:
   --strict[=CHECKS]     exit 1 if a check fails. CHECKS is a comma-separated
                         list of `passivity` and `reciprocity`; default both.
                         Stability never fails. For an active device, use
@@ -48,8 +56,29 @@ Gains are linear power ratios. Ports are numbered from 1. In transformer, M
 and k are signed, n is the turns ratio secondary over primary, and G_max is
 the maximum available gain, null unless the sample is unconditionally stable.
 
-exit status: 0 report written, 1 a --strict check failed (report written),
-2 usage error or unreadable input";
+fit options:
+  -o, --output FILE     the subcircuit
+  --report FILE         the JSON report
+  --name NAME           subcircuit name [sparam_fit]
+  --real-poles N        fit order N + 2 * M from N real starting poles and
+  --pole-pairs M        M conjugate pairs; an omitted count is 0
+
+Without --real-poles and --pole-pairs the order is chosen deterministically:
+orders 1 to 20 in turn, each as conjugate pairs (and one real pole if odd),
+then from order 2 as real poles only, up to the first with an RMS S error of
+at most 0.001, else the successful one with the smallest error. The report
+records the order.
+
+fit writes both files only if the emitted circuit has an RMS error
+|S_model - S_sample| of at most 0.01 (over all samples and entries, at the
+input's references); otherwise neither is created or changed. The report also
+has the maximum of that error, the magnitude error in dB and the phase error
+in degrees wrapped into (-180, 180]. Entries with |S| below 0.001 in the
+sample or the model have no dB or phase error and are counted.
+
+exit status: 0 output written; 1 a --strict check failed (report written), or
+fit found no acceptable model (nothing written); 2 usage error, unreadable or
+unfittable input, or an output that cannot be written";
 
 struct Options {
     command: Command,
@@ -384,6 +413,18 @@ fn main() -> ExitCode {
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     if arguments.iter().any(|a| a == "-h" || a == "--help") {
         return print(USAGE, ExitCode::SUCCESS);
+    }
+    if arguments.first().is_some_and(|name| name == "fit") {
+        return match fit::run(&arguments[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(failure) => {
+                eprintln!("sparam: {}", failure.message);
+                if failure.usage {
+                    eprintln!("\n{USAGE}");
+                }
+                ExitCode::from(failure.status)
+            }
+        };
     }
     let options = match parse(&arguments) {
         Ok(options) => options,

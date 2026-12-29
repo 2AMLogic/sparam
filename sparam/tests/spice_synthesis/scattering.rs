@@ -116,7 +116,7 @@ fn scattering_checks_the_name_and_returns_the_verifiers_verdict() {
 }
 
 pub(super) fn check_simulator(tag: &str, program: &str, options: &[&str]) {
-    let directory = scratch_directory();
+    let directory = scratch_directory("spice_synthesis");
     for (name, model) in fixtures() {
         let subcircuit = emit_scattering_subcircuit(&model, name).unwrap();
         let pins = pins(model.ports());
