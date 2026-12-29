@@ -3,55 +3,23 @@
 //! Each fixture is a small pole-residue model whose `Re Y(jω)`, and therefore
 //! whose violation band, follows in closed form.
 
-use sparam::network::{Complex, ComplexMatrix};
+mod common;
+
+use common::c;
+use common::rational::{complex, model, resonance, TAU};
 use sparam::passivity::{
     verify_passivity, PassivityError, PassivityReport, Unresolved, Verdict, MAX_STATES,
     MAX_VIOLATIONS, SWEEP_POINTS,
 };
-use sparam::vecfit::{RationalAdmittance, RealMatrix};
+use sparam::vecfit::RationalAdmittance;
 
-const TAU: f64 = 2.0 * std::f64::consts::PI;
 /// Sweep spacing is `F_MAX/200` = 5 MHz.
 const F_MAX: f64 = 1.0e9;
 /// Relative bound on reported crossover frequencies.
 const FREQUENCY_TOLERANCE: f64 = 1.0e-6;
 
-fn c(re: f64, im: f64) -> Complex<f64> {
-    Complex::new(re, im)
-}
-
-fn square(rows: &[f64]) -> RealMatrix {
-    let ports = if rows.len() == 1 { 1 } else { 2 };
-    RealMatrix::from_row_slice(ports, ports, rows)
-}
-
-fn complex(rows: &[f64], factor: Complex<f64>) -> ComplexMatrix {
-    square(rows).map(|value| factor * value)
-}
-
-fn model(
-    terms: Vec<(Complex<f64>, ComplexMatrix)>,
-    direct: &[f64],
-    proportional: &[f64],
-) -> RationalAdmittance {
-    let (poles, residues) = terms.into_iter().unzip();
-    RationalAdmittance::new(poles, residues, square(direct), square(proportional)).unwrap()
-}
-
 fn verify(model: &RationalAdmittance) -> PassivityReport {
     verify_passivity(model, F_MAX).unwrap()
-}
-
-/// The two terms of `weights · 2σs/(s² + 2σs + ω₀²)`, whose real part on the
-/// axis is `weights · u(ω)`, `u = 4σ²ω²/((ω₀² − ω²)² + 4σ²ω²)`, `u(ω₀) = 1`.
-fn resonance(f0: f64, width_hz: f64, weights: &[f64]) -> Vec<(Complex<f64>, ComplexMatrix)> {
-    let (w0, sigma) = (TAU * f0, TAU * width_hz);
-    let pole = c(-sigma, (w0 * w0 - sigma * sigma).sqrt());
-    let factor = pole * (2.0 * sigma) / (pole - pole.conj());
-    vec![
-        (pole, complex(weights, factor)),
-        (pole.conj(), complex(weights, factor.conj())),
-    ]
 }
 
 /// Where `u(ω) > ratio`, in hertz: `|ω₀² − ω²| < 2σωk`, `k² = 1/ratio − 1`.
