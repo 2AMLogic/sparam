@@ -175,6 +175,10 @@ fn checked(point: &NoisePoint, reference: f64) -> Result<f64, NetworkError> {
     }
     // 4·R_n·G_opt ≥ F_min − 1, multiplied through by |1 + Γ_opt|².
     let weight = (ONE + gamma_opt).norm_sqr();
+    // A short as the optimum source leaves no finite C_A for any R_n > 0.
+    if weight == 0.0 && rn > 0.0 {
+        return Err(NON_PHYSICAL);
+    }
     let available = 4.0 * rn * (1.0 - gamma_opt.norm_sqr());
     if available < excess * weight - TOLERANCE * (1.0 + excess) {
         return Err(NON_PHYSICAL);
@@ -184,7 +188,8 @@ fn checked(point: &NoisePoint, reference: f64) -> Result<f64, NetworkError> {
 
 /// Checks that one noise sample is physical for the port 0 reference:
 /// `F_min ≥ 1`, `R_n ≥ 0`, `|Γ_opt| ≤ 1` and `4·R_n·G_opt ≥ F_min − 1`, which
-/// together are positive semidefiniteness of `C_A`. Fails with
+/// together are positive semidefiniteness of `C_A`. `Γ_opt = −1` with `R_n > 0`
+/// is rejected too: it has no finite `C_A`. Fails with
 /// [`NetworkError::NonPhysicalNoise`].
 pub fn check_noise_point(point: &NoisePoint, reference: f64) -> Result<(), NetworkError> {
     checked(point, reference).map(drop)
@@ -213,9 +218,8 @@ pub fn renormalize_noise_point(
 }
 
 /// The chain correlation matrix `C_A` of one noise sample given for the port 0
-/// reference. A sample with `R_n = 0` and `F_min = 1` is noiseless. One with
-/// `Γ_opt = −1` and `R_n > 0` has no finite matrix and is reported as
-/// [`NetworkError::NonPhysicalNoise`].
+/// reference. A sample with `R_n = 0` and `F_min = 1` is noiseless. An
+/// unphysical sample is [`NetworkError::NonPhysicalNoise`].
 pub fn chain_correlation(
     point: &NoisePoint,
     reference: f64,
@@ -227,9 +231,6 @@ pub fn chain_correlation(
     }
     let gamma = point.gamma_opt;
     let weight = (ONE + gamma).norm_sqr();
-    if weight == 0.0 {
-        return Err(NON_PHYSICAL);
-    }
     let y = Complex::new((1.0 - gamma.norm_sqr()).max(0.0), -2.0 * gamma.im)
         .unscale(weight)
         .unscale(reference);

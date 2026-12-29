@@ -187,8 +187,8 @@ fn renormalization_keeps_the_noise_factor_of_every_source() {
         );
     }
     // The open and short endpoints stay where they are.
-    for gamma in [1.0, -1.0] {
-        let end = point(0.0, real(gamma), 5.0);
+    for (gamma, rn) in [(1.0, 5.0), (-1.0, 0.0)] {
+        let end = point(0.0, real(gamma), rn);
         let renormalized = renormalize_noise_point(&end, 50.0, 10.0).unwrap();
         assert_eq!(renormalized.gamma_opt, real(gamma));
     }
