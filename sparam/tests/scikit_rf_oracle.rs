@@ -26,9 +26,11 @@ use std::process::Stdio;
 use common::oracle::{python, skipped};
 use common::{c, max_abs_error};
 use sparam::network::mixed_mode::PortPair;
+use sparam::network::noise::NoisyTwoPort;
 use sparam::network::resample::Interpolation;
 use sparam::network::{Complex, ComplexMatrix, Network, YParameters, ZParameters};
 use sparam::time_domain::{TimeOptions, Window};
+use sparam::touchstone::NoisePoint;
 use sparam::vecfit::{fit_admittance, FitSettings};
 
 /// Largest entry error of a conversion, relative to the largest entry of the
@@ -734,4 +736,117 @@ fn impulse_and_step_responses_agree_with_scikit_rf() {
         }
     }
     assert_eq!(numbers.next(), None, "oracle output is too long");
+}
+
+/// Largest relative error of a noise quantity against the oracle. The oracle
+/// takes square roots of differences in its correlation matrix.
+const NOISE_TOLERANCE: f64 = 1e-10;
+
+const NOISE_FREQUENCIES: [f64; 3] = [1.0e9, 2.0e9, 4.0e9];
+
+/// Source impedances in ohms, as real and imaginary parts.
+const NOISE_SOURCES: [[f64; 2]; 4] = [[50.0, 0.0], [12.0, 35.0], [200.0, -80.0], [5.0, 2.0]];
+
+/// An active, non-reciprocal two-port whose matrix and noise vary with the
+/// sample; `base` is (nf_min_db, |gamma_opt|, rn_ohms).
+fn noisy_stage(references: [f64; 2], phase: f64, base: [f64; 3]) -> (Network, Vec<NoisePoint>) {
+    let mut matrices = Vec::new();
+    let mut noise = Vec::new();
+    for (index, &frequency_hz) in NOISE_FREQUENCIES.iter().enumerate() {
+        let k = index as f64;
+        let angle = phase + 0.7 * k;
+        matrices.push(ComplexMatrix::from_row_slice(
+            2,
+            2,
+            &[
+                Complex::from_polar(0.35, angle),
+                Complex::from_polar(0.08, 1.9 * angle),
+                Complex::from_polar(3.0 - 0.6 * k, 2.0 - angle),
+                Complex::from_polar(0.45, -angle),
+            ],
+        ));
+        noise.push(NoisePoint {
+            frequency_hz,
+            nf_min_db: base[0] + 0.3 * k,
+            gamma_opt: Complex::from_polar(base[1], 1.3 * angle),
+            rn_ohms: base[2] + 2.0 * k,
+        });
+    }
+    let network = Network::new(NOISE_FREQUENCIES.to_vec(), references.to_vec(), matrices).unwrap();
+    (network, noise)
+}
+
+/// The noise parameters and noise factors the oracle printed for one network.
+fn assert_noise_matches(ours: &NoisyTwoPort, theirs: &mut impl Iterator<Item = f64>, what: &str) {
+    let mut next = || theirs.next().expect("oracle output is too short");
+    let close = |actual: f64, expected: f64, quantity: &str| {
+        assert!(
+            (actual - expected).abs() <= NOISE_TOLERANCE * expected.abs().max(1.0),
+            "{what}: {quantity}: sparam {actual}, scikit-rf {expected}"
+        );
+    };
+    for point in ours.noise_points().unwrap() {
+        close(point.nf_min_db, next(), "nf_min_db");
+        close(point.gamma_opt.re, next(), "Re gamma_opt");
+        close(point.gamma_opt.im, next(), "Im gamma_opt");
+        close(point.rn_ohms, next(), "rn_ohms");
+    }
+    let z0 = ours.network().reference_impedances()[0];
+    for [re, im] in NOISE_SOURCES {
+        let gamma = (c(re, im) - z0) / (c(re, im) + z0);
+        for sample in 0..NOISE_FREQUENCIES.len() {
+            let factor = ours.noise_factor(sample, gamma).unwrap();
+            close(factor, next(), "noise factor");
+        }
+    }
+}
+
+#[test]
+fn noise_renormalization_figure_and_cascade_agree_with_the_oracle() {
+    if skipped("noise_renormalization_figure_and_cascade_agree_with_the_oracle") {
+        return;
+    }
+    // Equal and unequal references, including a mismatch at the joint.
+    let cases = [
+        ([50.0, 50.0], [50.0, 50.0], [75.0, 75.0]),
+        ([50.0, 75.0], [30.0, 40.0], [20.0, 110.0]),
+    ];
+    for (first, second, new) in cases {
+        let (a, a_noise) = noisy_stage(first, 0.4, [0.9, 0.35, 12.0]);
+        let (b, b_noise) = noisy_stage(second, -1.1, [2.2, 0.5, 30.0]);
+        let mut request = format!("{} {}\n", NOISE_FREQUENCIES.len(), NOISE_SOURCES.len());
+        push_numbers(&mut request, &NOISE_FREQUENCIES);
+        for (network, noise) in [(&a, &a_noise), (&b, &b_noise)] {
+            push_numbers(&mut request, network.reference_impedances());
+            push_matrices(&mut request, network.matrices());
+            for point in noise {
+                push_numbers(
+                    &mut request,
+                    &[
+                        point.nf_min_db,
+                        point.gamma_opt.re,
+                        point.gamma_opt.im,
+                        point.rn_ohms,
+                    ],
+                );
+            }
+        }
+        push_numbers(&mut request, &new);
+        for source in NOISE_SOURCES {
+            push_numbers(&mut request, &source);
+        }
+        let mut numbers = oracle("noise", &request).into_iter();
+
+        let a = NoisyTwoPort::new(a, &a_noise).unwrap();
+        let b = NoisyTwoPort::new(b, &b_noise).unwrap();
+        let renormalized = a.renormalize(&new).unwrap();
+        assert_noise_matches(&renormalized, &mut numbers, "renormalized");
+        let cascade = a.cascade(&b).unwrap();
+        assert_noise_matches(&cascade, &mut numbers, "cascade");
+        let theirs = read_matrices(&mut numbers, NOISE_FREQUENCIES.len(), 2);
+        for (ours, theirs) in cascade.network().matrices().iter().zip(&theirs) {
+            assert!(relative_error(ours, theirs) <= CONVERSION_TOLERANCE);
+        }
+        assert_eq!(numbers.next(), None, "oracle output is too long");
+    }
 }
