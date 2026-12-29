@@ -107,7 +107,8 @@
 //! [`Network::inner_connect`] wires two ports of the same network.
 //! [`twoport`] covers ABCD and T parameters and cascade, series and parallel
 //! composition. [`termination`] reduces loaded ports and [`mixed_mode`]
-//! transforms a single-ended 4-port to differential and common modes.
+//! converts single-ended ports to differential and common modes and back, for
+//! any number of pairs and single-ended ports.
 //!
 //! # References
 //!
@@ -177,7 +178,7 @@ pub enum ConversionStep {
     LoadReflection,
     /// Port termination; inverts `I − S_tt·Γ` over the terminated ports.
     Termination,
-    /// Single-ended to mixed-mode transform; inverts nothing.
+    /// Single-ended to mixed-mode transform or its inverse; inverts nothing.
     MixedMode,
 }
 
@@ -334,6 +335,22 @@ pub enum NetworkError {
         /// Reference of the negative port in ohms.
         negative: f64,
     },
+    /// A port is neither in a mixed-mode pair nor listed as single-ended.
+    UnassignedPort {
+        /// 0-based index of the lowest such port.
+        port: usize,
+    },
+    /// The mode references of a pair are not those of equal single-ended
+    /// references: the differential one is not 4 × the common one. The forward
+    /// transform reports it when rounding prevents that ratio.
+    ModeReference {
+        /// 0-based index of the offending pair.
+        pair: usize,
+        /// Reference of the differential mode in ohms.
+        differential: f64,
+        /// Reference of the common mode in ohms.
+        common: f64,
+    },
 }
 
 impl NetworkError {
@@ -432,6 +449,14 @@ impl fmt::Display for NetworkError {
             Self::PairReference { pair, positive, negative } => write!(
                 f,
                 "ports of mixed-mode pair {pair} have different references: {positive} and {negative} ohms; renormalize first"
+            ),
+            Self::UnassignedPort { port } => write!(
+                f,
+                "port {port} is neither in a mixed-mode pair nor listed as single-ended"
+            ),
+            Self::ModeReference { pair, differential, common } => write!(
+                f,
+                "mixed-mode pair {pair} has differential reference {differential} ohms, not 4 times its common reference {common} ohms; renormalize first"
             ),
         }
     }

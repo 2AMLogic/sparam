@@ -25,6 +25,7 @@ use std::process::Stdio;
 
 use common::oracle::{python, skipped};
 use common::{c, max_abs_error};
+use sparam::network::mixed_mode::PortPair;
 use sparam::network::{Complex, ComplexMatrix, Network, YParameters, ZParameters};
 use sparam::vecfit::{fit_admittance, FitSettings};
 
@@ -237,6 +238,52 @@ fn conversion_cases(
         .collect()
 }
 
+/// The mixed-mode transform of four pairs and `singles` single-ended ports.
+///
+/// scikit-rf's `se2gmm(p)` takes ports (0, 1), (2, 3), … as the pairs, lower
+/// port positive, returns `[d…, c…]` and leaves ports from `2p` single-ended.
+/// So the oracle is given the network with its ports permuted into that order.
+fn mixed_mode_case(random: &mut Sequence, singles: usize) -> Case {
+    let ports = 8 + singles;
+    let pairs = [(5, 2), (0, 7), (6, 4), (1, 3)]
+        .map(|(positive, negative)| PortPair { positive, negative });
+    let single_ended: Vec<_> = (8..ports).collect();
+    // The oracle's port `i` is our port `order[i]`.
+    let order: Vec<_> = pairs
+        .iter()
+        .flat_map(|p| [p.positive, p.negative])
+        .chain(single_ended.iter().copied())
+        .collect();
+    let mut references = vec![65.0; ports];
+    for (pair, reference) in pairs.iter().zip([50.0, 42.5, 75.0, 10.0]) {
+        references[pair.positive] = reference;
+        references[pair.negative] = reference;
+    }
+    let scattering: Vec<_> = (0..SAMPLES)
+        .map(|_| random.matrix(ports, 0.6 / ports as f64))
+        .collect();
+    let mixed = Network::new(
+        vec![1.0e9, 2.0e9, 3.0e9],
+        references.clone(),
+        scattering.clone(),
+    )
+    .unwrap()
+    .to_mixed_mode_n(&pairs, &single_ended)
+    .unwrap();
+    Case {
+        label: format!("se2gmm, {ports} ports"),
+        operation: "se2gmm",
+        references: order.iter().map(|&i| references[i]).collect(),
+        // The mode references, which the oracle script checks.
+        new_references: mixed.reference_impedances().to_vec(),
+        input: scattering
+            .iter()
+            .map(|s| ComplexMatrix::from_fn(ports, ports, |i, j| s[(order[i], order[j])]))
+            .collect(),
+        ours: mixed.matrices().to_vec(),
+    }
+}
+
 #[test]
 fn conversions_agree_with_scikit_rf() {
     if skipped("conversions_agree_with_scikit_rf") {
@@ -261,6 +308,10 @@ fn conversions_agree_with_scikit_rf() {
             cases.extend(conversion_cases(&mut random, references, new_references));
         }
     }
+
+    // Four pairs, and four pairs with one port left single-ended.
+    cases.push(mixed_mode_case(&mut random, 0));
+    cases.push(mixed_mode_case(&mut random, 1));
 
     for (case, theirs) in cases.iter().zip(ask(&cases)) {
         for (sample, (ours, theirs)) in case.ours.iter().zip(&theirs).enumerate() {
