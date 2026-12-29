@@ -3,8 +3,8 @@
 //! scattering models ([`RationalScattering`], [`fit_scattering_direct`]).
 //!
 //! [`crate::passivity::verify_scattering_passivity`] checks a scattering fit
-//! from DC to infinity. Passivity repair and [`crate::spice`] take admittance
-//! models.
+//! from DC to infinity. [`crate::passivity::enforce_scattering_passivity`]
+//! repairs a violating scattering fit. [`crate::spice`] emits admittance models.
 //!
 //! # Model
 //!

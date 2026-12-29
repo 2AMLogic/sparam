@@ -26,7 +26,7 @@ The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
 | `network::mixed_mode` | Differential and common modes of a four-port |
 | `touchstone` | Touchstone 1.x read and write, including two-port noise data |
 | `vecfit` | Stable rational fits of reciprocal admittance models and reciprocal or non-reciprocal scattering models |
-| `passivity` | Continuous-frequency passivity verification of fitted admittance and scattering models, and residue repair for admittance models |
+| `passivity` | Continuous-frequency passivity verification and repair of fitted admittance and scattering models |
 | `causality` | Kramers-Kronig residual of sampled data |
 | `trl` | Two-port thru-reflect-line and multiline calibration, fixture de-embedding and line propagation constant |
 | `time_domain` | Unwrapped phase, group delay, windowed impulse and step responses, reflection TDR impedance |
@@ -91,7 +91,15 @@ increasing sample frequencies for resonance interpolation.
   in hertz. An absent upper edge means the band extends to infinity. Check
   `bands_complete` before treating the list as exhaustive. An unstable,
   oversized or numerically inconclusive model has no passive verdict.
-  Residue repair and SPICE emission take admittance models only.
+- `passivity::enforce_scattering_passivity(&model, frequencies_hz, max_iterations)`
+  repairs a violating scattering fit by scaling all residues and the direct
+  term together. A strong violation can attenuate every port and band. The
+  result preserves poles and port references and reports the Frobenius norms
+  of the stacked residue changes and the direct-term change, plus the largest
+  Frobenius response change on the supplied frequencies. An empty frequency
+  slice skips that measurement. Each update requires continuous verification.
+  The cap is 1 to 64 updates and the verifier's pencil order limit is 600.
+  SPICE emission takes verified passive admittance models.
 - Passivity verification and repair have size and conditioning limits: see
   `MAX_STATES`, `MAX_POLE_SPREAD` and `MAX_WORKING_SET_BYTES`.
 - There is no release. The workspace version is `0.0.0`, so depend on the Git
