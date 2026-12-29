@@ -2,9 +2,9 @@
 //! frequency samples by vector fitting: admittance models, described here, and
 //! scattering models ([`RationalScattering`], [`fit_scattering_direct`]).
 //!
-//! **Scattering models are not passivity-verified and cannot be emitted to
-//! SPICE.** [`crate::passivity`] and [`crate::spice`] take admittance models
-//! only.
+//! [`crate::passivity::verify_scattering_passivity`] checks a scattering fit
+//! from DC to infinity. Passivity repair and [`crate::spice`] take admittance
+//! models.
 //!
 //! # Model
 //!
@@ -38,9 +38,9 @@
 //! # Scattering models
 //!
 //! [`RationalScattering`] is `S(s) = D + Σ_m R_m / (s − p_m)` with one real
-//! reference impedance per port: `D` and `R_m` are dimensionless and there is
-//! no `s·E` term. The pole rules and the canonical order are those above; the
-//! matrices are symmetric only for a reciprocal model.
+//! reference impedance per port. `D` is dimensionless, `R_m` is in s⁻¹, and
+//! there is no `s·E` term. The same pole rules and canonical order apply.
+//! Only reciprocal models require symmetric matrices.
 //! [`fit_scattering_direct`] fits it to `S(jω)` itself, with no conversion
 //! through `Y` or `Z`, so it accepts networks that have no admittance matrix
 //! and, with [`Reciprocity::General`], non-reciprocal ones. The fitter below
