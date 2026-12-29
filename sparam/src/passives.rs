@@ -32,6 +32,9 @@
 //!
 //! # Undefined values
 //!
+//! The impedance is evaluated exactly from the binary scattering entries and
+//! rounded once.
+//!
 //! A sample has no impedance if the needed matrix does not exist (`S = 1` for
 //! a one-port, a short-circuit mode for `Y`) or if the admittance to be
 //! inverted is zero. `L` is NaN at `f = 0`. `Q` is `±∞` when `Re Z = 0` and
@@ -39,9 +42,7 @@
 
 use std::f64::consts::PI;
 
-use crate::network::{
-    balanced_impedance, s_to_y, s_to_z, Complex, ComplexMatrix, Network, NetworkError,
-};
+use crate::network::{driving_point_impedance, Complex, ComplexMatrix, Network, NetworkError};
 
 /// How a two-port is driven; see the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -96,16 +97,7 @@ pub fn input_impedance(
             actual: ports,
         });
     }
-    let converted = match mode {
-        Mode::Differential => balanced_impedance(scattering, references),
-        Mode::SingleEnded if one_port => s_to_z(scattering, references).map(|z| Some(z[(0, 0)])),
-        Mode::SingleEnded => s_to_y(scattering, references).map(|y| Some(y[(0, 0)].finv())),
-    };
-    match converted {
-        Ok(impedance) => Ok(impedance.filter(|z| z.is_finite())),
-        Err(NetworkError::Singular { .. } | NetworkError::NonFiniteResult { .. }) => Ok(None),
-        Err(error) => Err(error),
-    }
+    driving_point_impedance(scattering, references, mode == Mode::Differential)
 }
 
 fn point(frequency_hz: f64, impedance: Option<Complex<f64>>) -> Point {

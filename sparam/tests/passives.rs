@@ -193,6 +193,66 @@ fn large_common_mode_admittance_preserves_differential_impedance() {
 }
 
 #[test]
+fn differential_reference_scaling_is_consistent() {
+    // The null-space argument above, with the reference ratio 1:4 at two levels.
+    let x = Complex::new((-0.2_f64).next_up(), 0.0);
+    let s = ComplexMatrix::from_row_slice(2, 2, &[x, 2.0 * x, 2.0 * x, 4.0 * x]);
+    for (references, ohms) in [([25.0, 100.0], 80.0), ([50.0, 200.0], 160.0)] {
+        let z = sparam::passives::input_impedance(&s, &references, Mode::Differential).unwrap();
+        assert_eq!(z, Some(Complex::new(ohms, 0.0)));
+    }
+}
+
+#[test]
+fn a_resistive_differential_response_has_no_resonance() {
+    // S annihilates the differential drive, so Z is exactly 100 Ω.
+    let a = Complex::new(0.125, 0.25);
+    let samples = vec![
+        ComplexMatrix::from_element(2, 2, a),
+        ComplexMatrix::from_element(2, 2, a.conj()),
+    ];
+    let network = sparam::network::Network::new(vec![1e9, 2e9], vec![50.0; 2], samples).unwrap();
+    let extraction = extract(&network, Mode::Differential).unwrap();
+    for p in &extraction.points {
+        assert_eq!(p.impedance, Some(Complex::new(100.0, 0.0)));
+    }
+    assert_eq!(extraction.srf_hz, None);
+    assert_eq!(extraction.q_max, None);
+}
+
+#[test]
+fn a_reactive_differential_response_has_infinite_q() {
+    let h = Complex::new(0.0, 0.5);
+    let s = ComplexMatrix::from_row_slice(2, 2, &[h, -h, -h, h]);
+    let network = sparam::network::Network::new(vec![1e9], vec![50.0; 2], vec![s]).unwrap();
+    let extraction = extract(&network, Mode::Differential).unwrap();
+    assert_eq!(
+        extraction.points[0].impedance,
+        Some(Complex::new(0.0, 100.0))
+    );
+    assert_eq!(extraction.points[0].q, f64::INFINITY);
+    assert_eq!(extraction.q_max, Some((f64::INFINITY, 1e9)));
+}
+
+#[test]
+fn an_open_single_ended_input_has_no_impedance() {
+    // (1 − S11)(1 + S22) + S12·S21 is exactly zero and det(I + S) = 2.5.
+    let c = |re, im| Complex::new(re, im);
+    let s = ComplexMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            c(0.82421875, 0.0),
+            c(0.0, 0.46875),
+            c(0.0, 0.46875),
+            c(0.25, 0.0),
+        ],
+    );
+    let z = sparam::passives::input_impedance(&s, &[50.0; 2], Mode::SingleEnded).unwrap();
+    assert_eq!(z, None);
+}
+
+#[test]
 fn port_counts_are_checked() {
     let one = one_port(&[1e9], C);
     assert!(one.srf_hz.is_none());

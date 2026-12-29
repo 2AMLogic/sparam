@@ -1098,15 +1098,6 @@ fn scattering_to_physical_exact(
     references: &[f64],
     step: ConversionStep,
 ) -> Result<ComplexMatrix, NetworkError> {
-    let result = physical_rationals(scattering, references, step)?;
-    rounded_exact(&result, step)
-}
-
-fn physical_rationals(
-    scattering: &ComplexMatrix,
-    references: &[f64],
-    step: ConversionStep,
-) -> Result<ExactMatrix, NetworkError> {
     let ports = scattering.nrows();
     let waves = exact_matrix(scattering);
     let identity = exact_matrix(&ComplexMatrix::identity(ports, ports));
@@ -1129,38 +1120,57 @@ fn physical_rationals(
             }
         }
     }
-    Ok(result)
+    rounded_exact(&result, step)
 }
 
-/// Input impedance for a balanced two-port drive.
-pub(crate) fn balanced_impedance(
+/// The driving-point impedance of a one-port, or of a two-port with port 2
+/// shorted or, if `differential`, under a balanced voltage drive. `Ok(None)`
+/// if the needed matrix does not exist or the driving-point admittance is zero.
+/// The caller checks that the port count suits the drive.
+///
+/// Each quotient is evaluated in closed form with rational arithmetic and
+/// rounded once, so that roundoff cannot create or destroy a zero in the real
+/// part, the imaginary part or the denominator.
+pub(crate) fn driving_point_impedance(
     scattering: &ComplexMatrix,
     references: &[f64],
+    differential: bool,
 ) -> Result<Option<Complex<f64>>, NetworkError> {
-    // The ordinary conversion validates both inputs and detects singular Y.
-    // If the sum loses half the working precision, or Y itself overflows,
-    // contract the exact admittance with the drive before rounding.
-    match s_to_y(scattering, references) {
-        Ok(y) => {
-            let sum = y[(0, 0)] + y[(1, 1)] - y[(0, 1)] - y[(1, 0)];
-            let peak = y.iter().map(|v| v.norm()).fold(0.0, f64::max);
-            if sum.norm() > f64::EPSILON.sqrt() * peak {
-                return Ok(Some(twoport::quotient(Complex::from(4.0), sum)));
-            }
+    let ports = validate_matrix(scattering)?;
+    validate_references(references, ports)?;
+    let s = exact_matrix(scattering);
+    let one = Complex::new(rational(1.0), rational(0.0));
+    let reference = rational(references[0]);
+    let (numerator, denominator) = if ports == 1 {
+        let s11 = &s[(0, 0)];
+        ((&one + s11) * reference, &one - s11)
+    } else {
+        let (s11, s12, s21, s22) = (&s[(0, 0)], &s[(0, 1)], &s[(1, 0)], &s[(1, 1)]);
+        let coupling = s12 * s21;
+        // det(I + S); the admittance matrix does not exist where it is zero.
+        let determinant = (&one + s11) * (&one + s22) - &coupling;
+        if determinant.is_zero() {
+            return Ok(None);
         }
-        Err(NetworkError::NonFiniteResult { .. }) => {}
-        Err(error) => return Err(error),
-    }
-    let y = physical_rationals(
-        scattering,
-        references,
-        ConversionStep::ScatteringToAdmittance,
-    )?;
-    let sum = &y[(0, 0)] + &y[(1, 1)] - &y[(0, 1)] - &y[(1, 0)];
-    if sum.is_zero() {
+        // det(I + S) times the diagonal of (I − S)(I + S)⁻¹.
+        let n11 = (&one - s11) * (&one + s22) + &coupling;
+        if differential {
+            let n22 = (&one + s11) * (&one - s22) + &coupling;
+            // The drive in units of port 1 is (1, −t), t = √(R1/R2). One value
+            // of t serves the cross terms and t², so that its rounding cannot
+            // leak a large common-mode admittance into the differential one.
+            let t = rational(references[0].sqrt()) / rational(references[1].sqrt());
+            let sum = n11 + n22 * (&t * &t) + (s12 + s21) * (t * rational(2.0));
+            (determinant * (reference * rational(4.0)), sum)
+        } else {
+            (determinant * reference, n11)
+        }
+    };
+    if denominator.is_zero() {
         return Ok(None);
     }
-    Ok(Some(rounded_complex(&(sum.inv() * rational(4.0)))))
+    let impedance = rounded_complex(&(numerator / denominator));
+    Ok(Some(impedance).filter(|z| z.is_finite()))
 }
 
 fn physical_to_scattering_exact(

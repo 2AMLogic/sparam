@@ -2,7 +2,9 @@
 //! a Touchstone file. [`USAGE`] is the interface; [`SCHEMA_VERSION`] changes
 //! when a field is removed or changes meaning.
 
+use std::ffi::OsString;
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
@@ -46,7 +48,7 @@ exit status: 0 report written, 1 a --strict check failed (report written),
 
 struct Options {
     command: Command,
-    file: String,
+    file: PathBuf,
     mode: Mode,
     strict_passivity: bool,
     strict_reciprocity: bool,
@@ -62,17 +64,17 @@ enum Command {
     Inductor,
 }
 
-fn parse(arguments: &[String]) -> Result<Options, String> {
+fn parse(arguments: &[OsString]) -> Result<Options, String> {
     let mut arguments = arguments.iter();
-    let command = match arguments.next().map(String::as_str) {
-        Some("check") => Command::Check,
-        Some("inductor") => Command::Inductor,
-        Some(other) => return Err(format!("unknown command `{other}`")),
+    let command = match arguments.next() {
+        Some(name) if name == "check" => Command::Check,
+        Some(name) if name == "inductor" => Command::Inductor,
+        Some(other) => return Err(format!("unknown command `{}`", other.to_string_lossy())),
         None => return Err("missing command".to_owned()),
     };
     let mut options = Options {
         command,
-        file: String::new(),
+        file: PathBuf::new(),
         mode: Mode::SingleEnded,
         strict_passivity: false,
         strict_reciprocity: false,
@@ -84,21 +86,25 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     let mut file = None;
     while let Some(argument) = arguments.next() {
         let mut value = || {
-            arguments
+            let value = arguments
                 .next()
-                .ok_or_else(|| format!("{argument} needs a value"))
+                .ok_or_else(|| format!("{} needs a value", argument.to_string_lossy()))?;
+            value
+                .to_str()
+                .ok_or_else(|| format!("`{}` is not valid UTF-8", value.to_string_lossy()))
         };
-        let count = |text: &String| {
+        let count = |text: &str| {
             text.parse::<usize>()
                 .map_err(|_| format!("`{text}` is not a non-negative integer"))
         };
-        let tolerance = |text: &String| {
+        let tolerance = |text: &str| {
             text.parse::<f64>()
                 .ok()
                 .filter(|x| x.is_finite() && *x >= 0.0)
                 .ok_or_else(|| format!("`{text}` is not a finite non-negative number"))
         };
-        match argument.as_str() {
+        // Options are text. The input file is any path the system accepts.
+        match argument.to_str().unwrap_or_default() {
             "--strict" => {
                 options.strict_passivity = true;
                 options.strict_reciprocity = true;
@@ -108,7 +114,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             "--passivity-tol" => options.passivity_tolerance = tolerance(value()?)?,
             "--reciprocity-tol" => options.reciprocity_tolerance = tolerance(value()?)?,
             "--mode" if command == Command::Inductor => {
-                options.mode = match value()?.as_str() {
+                options.mode = match value()? {
                     "se" => Mode::SingleEnded,
                     "diff" => Mode::Differential,
                     other => return Err(format!("unknown mode `{other}`")),
@@ -123,9 +129,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                             _ => return Err(format!("unknown check `{check}`")),
                         }
                     }
-                } else if other.starts_with('-') {
-                    return Err(format!("unknown option `{other}`"));
-                } else if file.replace(other.to_owned()).is_some() {
+                } else if argument.as_encoded_bytes().starts_with(b"-") {
+                    return Err(format!("unknown option `{}`", argument.to_string_lossy()));
+                } else if file.replace(PathBuf::from(argument)).is_some() {
                     return Err("more than one input file".to_owned());
                 }
             }
@@ -313,7 +319,7 @@ fn report(options: &Options) -> Result<(Value, bool), String> {
 }
 
 fn main() -> ExitCode {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     if arguments.iter().any(|a| a == "-h" || a == "--help") {
         return print(USAGE, ExitCode::SUCCESS);
     }

@@ -171,3 +171,15 @@ fn bad_input_and_usage_exit_2() {
         assert!(output.stdout.is_empty() && !output.stderr.is_empty());
     }
 }
+
+// Linux filenames are arbitrary bytes; macOS rejects ones that are not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_name_need_not_be_utf8() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let name = std::ffi::OsStr::from_bytes(b"non-utf8-\xff.s1p");
+    let file = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&file, "# Hz S RI R 50\n1e9 0 0\n").unwrap();
+    assert_eq!(report(&["check"], &file, 0)["ports"], json!(1));
+    assert_eq!(report(&["inductor"], &file, 0)["samples"], json!(1));
+}
