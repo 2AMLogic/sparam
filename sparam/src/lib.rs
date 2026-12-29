@@ -17,6 +17,7 @@ pub mod causality;
 pub mod network;
 pub mod passivity;
 pub mod spice;
+mod svd;
 pub mod time_domain;
 pub mod touchstone;
 pub mod trl;

@@ -1064,3 +1064,30 @@ fn model_stores_poles_in_canonical_order() {
     assert_eq!(model.direct(), &square_real(&DIRECT));
     assert_eq!(model.proportional(), &square_real(&PROPORTIONAL));
 }
+
+/// A resistive three-port with 1 pF at each port: every response is a
+/// constant plus `jωC`, so the pole-residue columns of the fit are dependent.
+/// With unchecked nalgebra 0.35.0 factors this returned, without an error, a
+/// model whose RMS admittance error was about 4e-5 S.
+#[test]
+fn rank_deficient_fit_of_a_resistive_three_port_is_exact() {
+    let conductance = [0.04, 0.03, -0.03, 0.03, -0.06, 0.03, -0.03, 0.03, -0.08];
+    let frequencies: Vec<f64> = (1..=12).map(|k| f64::from(k) * 1.0e8).collect();
+    let matrices = frequencies
+        .iter()
+        .map(|&frequency| {
+            ComplexMatrix::from_fn(3, 3, |row, column| {
+                let capacitance = if row == column { 1.0e-12 } else { 0.0 };
+                c(conductance[3 * row + column], 0.0) + s_at(frequency) * capacitance
+            })
+        })
+        .collect();
+    let samples = YParameters::new(frequencies, matrices).unwrap();
+    let settings = FitSettings {
+        max_iterations: 2,
+        tolerance: 1.0e-9,
+        ..settings(3, 4)
+    };
+    let fit = fit_admittance(&samples, &settings).unwrap();
+    assert!(fit.rms_error() < 1.0e-10, "RMS {}", fit.rms_error());
+}

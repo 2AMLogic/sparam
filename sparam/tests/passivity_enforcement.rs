@@ -16,7 +16,7 @@ use sparam::passivity::{
     enforce_passivity, verify_passivity, EnforcementError, EnforcementResult, EnforcementSettings,
     PassivityError, Unresolved, Verdict, MAX_STATES, SWEEP_POINTS,
 };
-use sparam::vecfit::{RationalAdmittance, RealMatrix};
+use sparam::vecfit::{fit_admittance, FitSettings, RationalAdmittance, RealMatrix};
 
 /// Largest sample frequency of the fixtures, in hertz.
 const F_MAX: f64 = 1.0e10;
@@ -558,4 +558,29 @@ fn extreme_errors_keep_their_magnitude() {
         assert_eq!(result.original_rms_error(), magnitude);
         assert_eq!(result.corrected_rms_error(), magnitude);
     }
+}
+
+/// The fit of a pure 1 pF capacitor has dependent columns. Its residue
+/// repair used to cycle between tight constraints on aarch64.
+#[test]
+fn rank_deficient_repair_of_a_capacitor_fit_converges() {
+    let frequencies: Vec<f64> = (1..=15).map(|k| f64::from(k) * 1.0e8).collect();
+    let matrices = frequencies
+        .iter()
+        .map(|&frequency| ComplexMatrix::from_element(1, 1, c(0.0, TAU * frequency * 1.0e-12)))
+        .collect();
+    let samples = YParameters::new(frequencies, matrices).unwrap();
+    let settings = FitSettings {
+        real_poles: 4,
+        conjugate_pairs: 2,
+        max_iterations: 4,
+        tolerance: 1.0e-9,
+        reciprocity_tolerance: 1.0e-6,
+    };
+    let fit = fit_admittance(&samples, &settings).unwrap();
+    let network = samples.to_scattering(&[50.0]).unwrap();
+    let result = enforce_passivity(fit.model(), &network, &SETTINGS).unwrap();
+    assert!(result.iterations() > 0);
+    assert_eq!(result.report().verdict, Verdict::Passive);
+    assert!(result.corrected_rms_error() < 1.0e-10);
 }
