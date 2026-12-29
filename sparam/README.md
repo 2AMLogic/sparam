@@ -3,9 +3,9 @@
 A from-scratch, MIT-licensed Rust library and command-line tool for N-port
 Touchstone (`.sNp`) S-parameter networks: Touchstone 1.x files, network
 conversions, rational admittance and scattering fits, continuous-frequency
-passivity verification, SPICE subcircuits for verified passive admittance
-models, sampled passivity, reciprocity and causality checks, and two-port
-stability, inductor and transformer figures. The `sparam check`,
+passivity verification, SPICE subcircuits for verified passive admittance and
+scattering models, sampled passivity, reciprocity and causality checks, and
+two-port stability, inductor and transformer figures. The `sparam check`,
 `sparam inductor` and `sparam transformer` commands report JSON. Nothing is
 released.
 
