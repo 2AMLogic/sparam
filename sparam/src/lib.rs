@@ -5,12 +5,15 @@
 //! rational admittance macromodels, which [`passivity`] verifies at every
 //! frequency and, when they violate, repairs by perturbing their residues;
 //! [`causality`] reports the Kramers-Kronig residual of sampled data and
-//! [`spice`] emits a verified passive model as a SPICE subcircuit. RF
-//! figure extraction follows the workspace plan in
-//! the repository README.
+//! [`spice`] emits a verified passive model as a SPICE subcircuit.
+//! [`checks`] tests sampled data for passivity and reciprocity and computes
+//! two-port stability and gain figures, and [`passives`] extracts inductor
+//! figures. The `sparam` binary reports both as JSON.
 
 pub mod causality;
+pub mod checks;
 pub mod network;
+pub mod passives;
 pub mod passivity;
 pub mod spice;
 pub mod touchstone;

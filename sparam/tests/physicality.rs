@@ -1,0 +1,249 @@
+//! `sparam::checks` against closed forms. The two-port references are written
+//! in Y parameters or Smith-chart geometry, not with the implementation's
+//! S-parameter expressions.
+
+use sparam::checks::{
+    dominant_singular, passivity, reciprocity, two_port_figures, DEFAULT_PASSIVITY_TOLERANCE,
+    DEFAULT_RECIPROCITY_TOLERANCE,
+};
+use sparam::network::{s_to_y, z_to_s, Complex, ComplexMatrix, Network};
+
+fn c(re: f64, im: f64) -> Complex<f64> {
+    Complex::new(re, im)
+}
+
+fn polar(magnitude: f64, degrees: f64) -> Complex<f64> {
+    Complex::from_polar(magnitude, degrees.to_radians())
+}
+
+/// Entries in row-major order.
+fn matrix(n: usize, entries: &[Complex<f64>]) -> ComplexMatrix {
+    ComplexMatrix::from_row_slice(n, n, entries)
+}
+
+fn sweep(references: &[f64], matrices: Vec<ComplexMatrix>) -> Network {
+    let frequencies = (1..=matrices.len()).map(|k| k as f64 * 1e9).collect();
+    Network::new(frequencies, references.to_vec(), matrices).unwrap()
+}
+
+#[track_caller]
+fn close(actual: f64, expected: f64) {
+    assert!(
+        (actual - expected).abs() <= 1e-10 * expected.abs().max(1.0),
+        "{actual} != {expected}"
+    );
+}
+
+#[test]
+fn reflection_above_one_is_reported_at_its_frequency() {
+    let one = |m: f64| matrix(1, &[polar(m, 40.0)]);
+    let network = sweep(&[50.0], vec![one(0.9), one(1.02), one(0.9)]);
+    let report = passivity(&network, DEFAULT_PASSIVITY_TOLERANCE);
+    assert!(!report.passive);
+    assert_eq!(report.violating_samples, 1);
+    let (hertz, worst) = report.worst.unwrap();
+    assert_eq!(hertz, 2e9);
+    close(worst.sigma, 1.02);
+    assert_eq!(report.intervals.len(), 1);
+    assert_eq!(
+        (report.intervals[0].start_hz, report.intervals[0].stop_hz),
+        (2e9, 2e9)
+    );
+
+    let passive = sweep(&[50.0], vec![one(0.9), one(1.0), one(0.0)]);
+    let report = passivity(&passive, DEFAULT_PASSIVITY_TOLERANCE);
+    assert!(report.passive && report.worst.is_none() && report.intervals.is_empty());
+}
+
+#[test]
+fn intervals_are_runs_of_consecutive_violating_samples() {
+    let one = |m: f64| matrix(1, &[c(m, 0.0)]);
+    let magnitudes = [1.1, 1.3, 0.5, 1.2];
+    let report = passivity(&sweep(&[50.0], magnitudes.map(one).to_vec()), 0.0);
+    let runs: Vec<_> = report
+        .intervals
+        .iter()
+        .map(|i| (i.start_hz, i.stop_hz, i.samples, i.max_sigma_hz))
+        .collect();
+    assert_eq!(runs, [(1e9, 2e9, 2, 2e9), (4e9, 4e9, 1, 4e9)]);
+}
+
+#[test]
+fn multiport_with_bounded_entries_can_still_be_active() {
+    // The all-0.6 three-port has σmax = 1.8 along (1, 1, 1)/√3.
+    let s = matrix(3, &[c(0.6, 0.0); 9]);
+    let report = passivity(
+        &sweep(&[50.0; 3], vec![s.clone()]),
+        DEFAULT_PASSIVITY_TOLERANCE,
+    );
+    let (_, worst) = report.worst.unwrap();
+    close(worst.sigma, 1.8);
+    for wave in worst.input.iter().chain(&worst.output) {
+        close(wave.re, 1.0 / 3f64.sqrt());
+        close(wave.im, 0.0);
+    }
+}
+
+#[test]
+fn rank_deficient_matrices_have_the_right_norm() {
+    // S = x·yᵀ has σmax = |x|·|y|.
+    for n in [2, 3, 4, 8, 16, 70] {
+        let x = ComplexMatrix::from_fn(n, 1, |i, _| polar(0.1, 37.0 * i as f64));
+        let y = ComplexMatrix::from_fn(n, 1, |i, _| polar(0.2 + 0.01 * i as f64, 11.0 * i as f64));
+        let dominant = dominant_singular(&(&x * y.transpose())).unwrap();
+        close(dominant.sigma, x.norm() * y.norm());
+        let uniform = dominant_singular(&ComplexMatrix::from_element(n, n, c(0.1, 0.0))).unwrap();
+        close(uniform.sigma, 0.1 * n as f64);
+    }
+}
+
+#[test]
+fn singular_vectors_satisfy_their_definition_and_are_canonical() {
+    let s = matrix(2, &[c(0.3, 0.4), c(-0.2, 0.9), c(1.1, -0.5), c(0.05, -0.3)]);
+    let dominant = dominant_singular(&s).unwrap();
+    // σ² is the larger eigenvalue of the 2×2 Hermitian matrix S^H·S.
+    let h = s.adjoint() * &s;
+    let (a, d, b) = (h[(0, 0)].re, h[(1, 1)].re, h[(0, 1)].norm_sqr());
+    let lambda = 0.5 * (a + d) + (0.25 * (a - d).powi(2) + b).sqrt();
+    close(dominant.sigma, lambda.sqrt());
+    for i in 0..2 {
+        let sv = s[(i, 0)] * dominant.input[0] + s[(i, 1)] * dominant.input[1];
+        assert!((sv - dominant.output[i] * dominant.sigma).norm() < 1e-12);
+    }
+    assert!(dominant.input.iter().any(|w| w.im == 0.0 && w.re > 0.0));
+
+    // Every vector is a singular vector of a repeated σ; the first port wins.
+    let repeated = matrix(2, &[c(0.0, 0.0), c(0.0, 2.0), c(2.0, 0.0), c(0.0, 0.0)]);
+    let dominant = dominant_singular(&repeated).unwrap();
+    close(dominant.sigma, 2.0);
+    assert!((dominant.input[0] - c(1.0, 0.0)).norm() < 1e-12);
+    assert!((dominant.output[1] - c(1.0, 0.0)).norm() < 1e-12);
+}
+
+#[test]
+fn reciprocity_with_equal_and_unequal_references() {
+    // A reciprocal impedance matrix described with references 50 Ω and 75 Ω.
+    let z = matrix(
+        2,
+        &[c(30.0, 5.0), c(10.0, -4.0), c(10.0, -4.0), c(80.0, 9.0)],
+    );
+    let s = z_to_s(&z, &[50.0, 75.0]).unwrap();
+    assert!(
+        reciprocity(
+            &sweep(&[50.0, 75.0], vec![s]),
+            DEFAULT_RECIPROCITY_TOLERANCE
+        )
+        .reciprocal
+    );
+
+    let symmetric = matrix(2, &[c(0.1, 0.0), c(0.5, 0.2), c(0.5, 0.2), c(0.3, 0.0)]);
+    let mut asymmetric = symmetric.clone();
+    asymmetric[(1, 0)] = c(0.5, 0.3);
+    let report = reciprocity(
+        &sweep(&[50.0, 50.0], vec![symmetric, asymmetric]),
+        DEFAULT_RECIPROCITY_TOLERANCE,
+    );
+    assert!(!report.reciprocal);
+    assert_eq!(report.violations.len(), 1);
+    assert_eq!(report.violations[0].frequency_hz, 2e9);
+    assert_eq!(report.violations[0].ports, (0, 1));
+    close(report.violations[0].magnitude, 0.1);
+}
+
+/// Rollett's K and Mason's U in admittance parameters.
+fn admittance_forms(s: &ComplexMatrix) -> (f64, f64) {
+    let y = s_to_y(s, &[50.0, 50.0]).unwrap();
+    let (y11, y12, y21, y22) = (y[(0, 0)], y[(0, 1)], y[(1, 0)], y[(1, 1)]);
+    let k = (2.0 * y11.re * y22.re - (y12 * y21).re) / (y12 * y21).norm();
+    let u = (y21 - y12).norm_sqr() / (4.0 * (y11.re * y22.re - y12.re * y21.re));
+    (k, u)
+}
+
+/// The distance of the load stability circle from the chart centre,
+/// `|C_L| − r_L`, which is μ when the centre is outside the circle.
+fn circle_distance(s: &ComplexMatrix) -> f64 {
+    let delta = s[(0, 0)] * s[(1, 1)] - s[(0, 1)] * s[(1, 0)];
+    let denominator = s[(1, 1)].norm_sqr() - delta.norm_sqr();
+    let centre = (s[(1, 1)] - delta * s[(0, 0)].conj()).conj() / denominator;
+    let radius = (s[(0, 1)] * s[(1, 0)] / denominator).norm();
+    centre.norm() - radius
+}
+
+fn check_bilateral(s: &ComplexMatrix, stable: bool) {
+    let figures = two_port_figures(s).unwrap();
+    let (k, u) = admittance_forms(s);
+    close(figures.k, k);
+    close(figures.u, u);
+    close(
+        figures.delta_magnitude,
+        (s[(0, 0)] * s[(1, 1)] - s[(0, 1)] * s[(1, 0)]).norm(),
+    );
+    close(figures.mu, circle_distance(s));
+    // μ′ is μ of the port-swapped device.
+    let swapped = matrix(2, &[s[(1, 1)], s[(1, 0)], s[(0, 1)], s[(0, 0)]]);
+    close(figures.mu_prime, circle_distance(&swapped));
+    let msg = s[(1, 0)].norm() / s[(0, 1)].norm();
+    close(figures.msg, msg);
+    assert_eq!(figures.unconditionally_stable, stable);
+    assert_eq!(figures.mu_prime > 1.0, stable);
+    match figures.mag {
+        Some(mag) => {
+            assert!(stable);
+            close(mag, msg * (k - (k * k - 1.0).sqrt()));
+        }
+        None => assert!(!stable),
+    }
+}
+
+#[test]
+fn bilateral_two_ports() {
+    let stable = matrix(
+        2,
+        &[
+            polar(0.3, 140.0),
+            polar(0.05, 60.0),
+            polar(3.0, 80.0),
+            polar(0.4, -40.0),
+        ],
+    );
+    check_bilateral(&stable, true);
+    let conditional = matrix(
+        2,
+        &[
+            polar(0.6, -120.0),
+            polar(0.15, 30.0),
+            polar(3.0, 80.0),
+            polar(0.5, -60.0),
+        ],
+    );
+    check_bilateral(&conditional, false);
+}
+
+#[test]
+fn unilateral_two_ports() {
+    let unilateral = |s11: f64, s22: f64| {
+        matrix(
+            2,
+            &[c(s11, 0.0), c(0.0, 0.0), polar(3.0, 70.0), c(0.0, s22)],
+        )
+    };
+    let gain = 9.0 / ((1.0 - 0.36) * (1.0 - 0.25));
+    let stable = two_port_figures(&unilateral(0.6, 0.5)).unwrap();
+    assert_eq!((stable.k, stable.msg), (f64::INFINITY, f64::INFINITY));
+    close(stable.delta_magnitude, 0.3);
+    close(stable.mu, 2.0);
+    close(stable.mu_prime, 1.0 / 0.6);
+    close(stable.mag.unwrap(), gain);
+    close(stable.u, gain);
+
+    // |S22| > 1: a passive load cannot be chosen freely.
+    let conditional = two_port_figures(&unilateral(0.6, 1.25)).unwrap();
+    close(conditional.mu, 0.8);
+    assert!(conditional.mu_prime < 0.0);
+    assert!(!conditional.unconditionally_stable && conditional.mag.is_none());
+}
+
+#[test]
+fn two_port_figures_need_two_ports() {
+    assert!(two_port_figures(&ComplexMatrix::zeros(3, 3)).is_err());
+}
