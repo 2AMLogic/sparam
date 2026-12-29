@@ -1,4 +1,5 @@
-//! Inductor and resonator figures from sampled one- and two-port data.
+//! Inductor, resonator and transformer figures from sampled one- and two-port
+//! data.
 //!
 //! # Input impedance
 //!
@@ -30,22 +31,159 @@
 //! Extraction requires strictly increasing frequencies so each interpolation
 //! bracket has a unique lower and upper sample.
 //!
+//! # Two-winding transformer
+//!
+//! [`extract_transformer`] reads a two-port as a transformer with the primary
+//! on port 1 and the secondary on port 2, each described with the current
+//! into the port and the voltage against the common node of the
+//! [`network`](crate::network) module. Coupled windings `i` with series loss
+//! `R_i` and mutual inductance `M`, the linear model of Long (2000), give
+//!
+//! ```text
+//! Z11 = R1 + jωL1     Z22 = R2 + jωL2     Z12 = Z21 = jωM        ω = 2πf
+//! ```
+//!
+//! `M` is signed: it is positive when the dotted terminals are both at the
+//! positive ports, and reversing one winding flips it and leaves `Z11` and
+//! `Z22` alone. Per sample:
+//!
+//! | figure | definition | unit |
+//! |---|---|---|
+//! | `L_1`, `L_2` | `Im Z11 / ω`, `Im Z22 / ω` | H |
+//! | `R_1`, `R_2` | `Re Z11`, `Re Z22` | Ω |
+//! | `M` | `Im Z21 / ω`, signed | H |
+//! | `k` | `M / sqrt(|L_1·L_2|)`, signed | — |
+//! | `Q_1`, `Q_2` | `Im Z11 / Re Z11`, `Im Z22 / Re Z22` | — |
+//! | `n` | `M / L_1 = Im Z21 / Im Z11` | — |
+//! | `G_max` | maximum available gain of the sample | power ratio |
+//!
+//! `L_i` is the apparent series inductance, negative where winding `i` is
+//! capacitive, and `R_i` its series loss. `M` is read from `Z21`; the
+//! reciprocity check of [`checks`](crate::checks) says whether `Z12` agrees.
+//!
+//! **Turns ratio.** `n` is the open-circuit voltage ratio of the reactive
+//! parts with the primary driven: a lossless pair has `V2/V1 = Z21/Z11 = M/L_1`
+//! at `I2 = 0`. It is oriented secondary over primary. A perfectly coupled
+//! pair has `L_2 = n²·L_1`, and leakage scales the ratio to `k·sqrt(|L_2/L_1|)`.
+//!
+//! **Power transfer.** `G_max` is the maximum available gain of the sample as
+//! [`two_port_figures`](crate::checks::two_port_figures) reports it (Rollett;
+//! Pozar ch. 12): the transducer power gain `P_L/P_AVS` as a linear ratio, the
+//! largest over all passive source and load impedances, attained at a
+//! simultaneous conjugate match of both ports. `P_AVS` is the available power
+//! of the source and `P_L` the power dissipated in the load. With a source
+//! `Z_s` on the primary and a load `Z_L` on the secondary,
+//!
+//! ```text
+//! P_L / P_AVS = 4·Re(Z_s)·Re(Z_L)·|Z21|² / |(Z_s + Z11)(Z_L + Z22) − Z12·Z21|²
+//! ```
+//!
+//! and for coupled inductors with `Q_i = ωL_i/R_i` its maximum is
+//!
+//! ```text
+//! G_max = k²·Q_1·Q_2 / (1 + sqrt(1 + k²·Q_1·Q_2))²
+//! ```
+//!
+//! with `Z_s = R_1·sqrt(1 + k²Q_1Q_2) − jωL_1` and
+//! `Z_L = R_2·sqrt(1 + k²Q_1Q_2) − jωL_2`: each side resonates its winding
+//! with a series reactance and sees `sqrt(1 + k²Q_1Q_2)` times its loss. An
+//! uncoupled pair with positive losses transfers nothing, `G_max = 0`.
+//! `G_max` is computed from the scattering matrix alone, so it is also reported
+//! where `Z` does not exist, and is `None` unless the sample is
+//! unconditionally stable (`μ > 1`). A lossless pair has `μ = 1` and none.
+//!
+//! Samples are reported in input order; the frequency axis need not be
+//! increasing.
+//!
+//! # Four-port data
+//!
+//! A transformer measured between four single-ended terminals is reduced by
+//! the caller: [`Network::to_mixed_mode`] pairs the terminals into windings
+//! and [`Network::terminate`] loads the common-mode ports. Here the common
+//! mode sees its reference, so every terminal sees `Z0` to ground; a
+//! [`Load::Open`] leaves it floating. What remains is the differential
+//! two-port of the windings, referred to `2·Z0`, which is the extractor's
+//! input.
+//!
+//! ```
+//! use std::f64::consts::PI;
+//! use sparam::network::mixed_mode::PortPair;
+//! use sparam::network::termination::Load;
+//! use sparam::network::{z_to_y, Complex, ComplexMatrix, YParameters};
+//! use sparam::passives::extract_transformer;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! // A 1 nH primary and a 2 nH secondary with k = 0.7 at 1 GHz, measured
+//! // between terminals 1, 2 (primary) and 3, 4 (secondary), the lower-numbered
+//! // terminal of each winding dotted.
+//! let omega = 2.0 * PI * 1e9;
+//! let mutual = 0.7 * (1e-9_f64 * 2e-9).sqrt();
+//! let windings = ComplexMatrix::from_row_slice(2, 2, &[
+//!     Complex::new(0.0, omega * 1e-9),
+//!     Complex::new(0.0, omega * mutual),
+//!     Complex::new(0.0, omega * mutual),
+//!     Complex::new(0.0, omega * 2e-9),
+//! ]);
+//! // A floating winding carries equal and opposite currents at its terminals.
+//! let (sign, pair) = ([1.0, -1.0, 1.0, -1.0], [0, 0, 1, 1]);
+//! let admittance = z_to_y(&windings)?;
+//! let four_port = ComplexMatrix::from_fn(4, 4, |i, j| {
+//!     Complex::from(sign[i] * sign[j]) * admittance[(pair[i], pair[j])]
+//! });
+//! let network = YParameters::new(vec![1e9], vec![four_port])?.to_scattering(&[50.0; 4])?;
+//!
+//! // The ports become the modes [d1, d2, c1, c2].
+//! let mixed = network.to_mixed_mode([
+//!     PortPair { positive: 0, negative: 1 },
+//!     PortPair { positive: 2, negative: 3 },
+//! ])?;
+//! let differential = mixed.terminate(&[(2, Load::Matched), (3, Load::Matched)])?;
+//!
+//! let point = extract_transformer(&differential)?.points[0];
+//! assert!((point.l1_h - 1e-9).abs() < 1e-20);
+//! assert!((point.k - 0.7).abs() < 1e-12);
+//! assert!((point.n - 0.7 * 2f64.sqrt()).abs() < 1e-12);
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Undefined values
 //!
-//! The impedance is evaluated exactly from the binary scattering entries and
-//! rounded once.
+//! The inductor impedance is evaluated exactly from the binary scattering
+//! entries and rounded once; the transformer impedance matrix is the
+//! [`s_to_z`](crate::network::s_to_z) conversion of the sample.
 //!
-//! A sample has no impedance if the needed matrix does not exist (`S = 1` for
-//! a one-port, a short-circuit mode for `Y`) or if the admittance to be
-//! inverted is zero. `L` is NaN at `f = 0`. `Q` is `±∞` when `Re Z = 0` and
-//! `Im Z ≠ 0`, and NaN when both are zero.
+//! An inductor sample has no impedance if the needed matrix does not exist
+//! (`S = 1` for a one-port, a short-circuit mode for `Y`) or if the admittance
+//! to be inverted is zero. A transformer sample has no impedance matrix if
+//! `I − S` is singular, an open-circuit mode; every figure of that sample but
+//! `G_max` is NaN and it is counted in
+//! [`TransformerExtraction::undefined_samples`]. A sample whose impedance
+//! exists but is not representable is an error.
+//!
+//! `L`, `L_1`, `L_2`, `M` are NaN at `f = 0`, and so are `k` and `n`. A
+//! quotient with a zero denominator is `±∞`, and `0/0` is NaN: `Q` is `±∞`
+//! when `Re Z = 0` and `Im Z ≠ 0`, and NaN when both are zero, and `Q_1`, `Q_2`
+//! likewise for a lossless winding. `k` is `±∞` when one winding has zero
+//! inductance and `M ≠ 0`.
+//!
+//! # References
+//!
+//! * J. R. Long, "Monolithic transformers and their application in a
+//!   differential CMOS RF low-noise amplifier," *IEEE J. Solid-State
+//!   Circuits*, vol. 35, no. 9, pp. 1369–1378, 2000: the coupled-inductor
+//!   model of two windings with series loss.
+//! * D. M. Pozar, *Microwave Engineering*, 4th ed. Wiley, 2012, ch. 12:
+//!   maximum available gain and the simultaneous conjugate match. The gain is
+//!   that of [`checks`](crate::checks), whose references apply.
 
 use std::f64::consts::PI;
 
 use num_traits::ToPrimitive;
 
+use crate::checks::two_port_figures;
 use crate::network::{
-    driving_point_impedance, rational, Complex, ComplexMatrix, Network, NetworkError,
+    driving_point_impedance, rational, s_to_z, Complex, ComplexMatrix, Network, NetworkError,
 };
 
 /// How a two-port is driven; see the module documentation.
@@ -193,5 +331,153 @@ pub fn extract_with_limit(
         points,
         q_max,
         srf_hz,
+    })
+}
+
+/// The impedance matrix of one two-port sample in ohms, `V = Z·I` with the
+/// current into each port; see [`extract_transformer`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TwoPortImpedance {
+    /// `Z11` in ohms.
+    pub z11: Complex<f64>,
+    /// `Z12` in ohms.
+    pub z12: Complex<f64>,
+    /// `Z21` in ohms.
+    pub z21: Complex<f64>,
+    /// `Z22` in ohms.
+    pub z22: Complex<f64>,
+}
+
+/// The transformer figures of one sample; see the module documentation.
+/// Undefined values are NaN, and [`Self::g_max`] is `None` when undefined.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransformerPoint {
+    /// Frequency in hertz.
+    pub frequency_hz: f64,
+    /// Impedance matrix in ohms, `None` if the sample has none.
+    pub impedance: Option<TwoPortImpedance>,
+    /// `Im Z11 / 2πf` in henries.
+    pub l1_h: f64,
+    /// `Im Z22 / 2πf` in henries.
+    pub l2_h: f64,
+    /// `Re Z11` in ohms.
+    pub r1_ohm: f64,
+    /// `Re Z22` in ohms.
+    pub r2_ohm: f64,
+    /// `Im Z21 / 2πf` in henries, signed.
+    pub m_h: f64,
+    /// `M / sqrt(|L_1·L_2|)`, signed.
+    pub k: f64,
+    /// `M / L_1`.
+    pub n: f64,
+    /// `Im Z11 / Re Z11`.
+    pub q1: f64,
+    /// `Im Z22 / Re Z22`.
+    pub q2: f64,
+    /// Maximum available gain as a linear power ratio, `None` unless the
+    /// sample is unconditionally stable.
+    pub g_max: Option<f64>,
+}
+
+/// Result of [`extract_transformer`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransformerExtraction {
+    /// Number of samples in the full sweep.
+    pub total_points: usize,
+    /// Per-sample figures, in input order, up to the requested limit.
+    pub points: Vec<TransformerPoint>,
+    /// Samples without an impedance matrix.
+    pub undefined_samples: usize,
+    /// Samples that are not unconditionally stable, where `g_max` is `None`.
+    pub undefined_g_max_samples: usize,
+}
+
+fn transformer_point(
+    frequency_hz: f64,
+    impedance: Option<TwoPortImpedance>,
+    g_max: Option<f64>,
+) -> TransformerPoint {
+    let nan = Complex::new(f64::NAN, f64::NAN);
+    let z = impedance.unwrap_or(TwoPortImpedance {
+        z11: nan,
+        z12: nan,
+        z21: nan,
+        z22: nan,
+    });
+    let omega = 2.0 * PI * frequency_hz;
+    let (l1, l2, m) = if frequency_hz > 0.0 {
+        (z.z11.im / omega, z.z22.im / omega, z.z21.im / omega)
+    } else {
+        (f64::NAN, f64::NAN, f64::NAN)
+    };
+    // The sign of a zero real part carries no information.
+    let q = |reactance: f64, resistance: f64| {
+        reactance / if resistance == 0.0 { 0.0 } else { resistance }
+    };
+    TransformerPoint {
+        frequency_hz,
+        impedance,
+        l1_h: l1,
+        l2_h: l2,
+        r1_ohm: z.z11.re,
+        r2_ohm: z.z22.re,
+        m_h: m,
+        // Square roots first: |L_1·L_2| can overflow or underflow where k is finite.
+        k: m / (l1.abs().sqrt() * l2.abs().sqrt()),
+        n: m / if l1 == 0.0 { 0.0 } else { l1 },
+        q1: q(z.z11.im, z.z11.re),
+        q2: q(z.z22.im, z.z22.re),
+        g_max,
+    }
+}
+
+/// Extracts the transformer figures of every sample of a two-port, in input
+/// order; see the module documentation. Returns [`NetworkError::PortCount`]
+/// for any other port count.
+pub fn extract_transformer(network: &Network) -> Result<TransformerExtraction, NetworkError> {
+    extract_transformer_with_limit(network, network.sample_count())
+}
+
+/// As [`extract_transformer`], retaining only the first `max_points` samples.
+/// The counts always cover the full sweep, even for a limit of zero. A sample
+/// whose impedance matrix does not exist is kept with undefined figures.
+pub fn extract_transformer_with_limit(
+    network: &Network,
+    max_points: usize,
+) -> Result<TransformerExtraction, NetworkError> {
+    if network.port_count() != 2 {
+        return Err(NetworkError::PortCount {
+            expected: 2,
+            actual: network.port_count(),
+        });
+    }
+    let references = network.reference_impedances();
+    let mut points = Vec::with_capacity(max_points.min(network.sample_count()));
+    let mut undefined_samples = 0;
+    let mut undefined_g_max_samples = 0;
+    for (&hertz, s) in network.frequencies().iter().zip(network.matrices()) {
+        let impedance = match s_to_z(s, references) {
+            Ok(z) => Some(TwoPortImpedance {
+                z11: z[(0, 0)],
+                z12: z[(0, 1)],
+                z21: z[(1, 0)],
+                z22: z[(1, 1)],
+            }),
+            // An open-circuit mode: Z does not exist at this sample.
+            Err(NetworkError::Singular { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        let g_max = two_port_figures(s)?.mag;
+        undefined_samples += usize::from(impedance.is_none());
+        undefined_g_max_samples += usize::from(g_max.is_none());
+        if points.len() < max_points {
+            points.push(transformer_point(hertz, impedance, g_max));
+        }
+    }
+    Ok(TransformerExtraction {
+        total_points: network.sample_count(),
+        points,
+        undefined_samples,
+        undefined_g_max_samples,
     })
 }
