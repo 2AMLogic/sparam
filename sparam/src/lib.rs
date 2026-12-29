@@ -13,11 +13,11 @@
 //! [`trl`] removes distributed two-port fixtures using thru-reflect-line standards.
 //!
 //! [`checks`] tests sampled data for passivity and reciprocity and computes
-//! two-port stability and gain figures. [`passives`] extracts inductor figures
-//! and Π-model branches.
-//! The `sparam` binary reports the checks, inductor figures and Π model as JSON, and its
-//! `fit` command writes a passive SPICE subcircuit fitted to a Touchstone file
-//! with a JSON report of its error against the samples.
+//! two-port stability and gain figures. [`passives`] extracts inductor and
+//! transformer figures and Π-model branches. The `sparam` binary reports the
+//! checks, inductor and transformer figures and Π model as JSON, and its `fit`
+//! command writes a passive SPICE subcircuit fitted to a Touchstone file with a
+//! JSON report of its error against the samples.
 
 pub mod causality;
 pub mod checks;

@@ -5,10 +5,11 @@ Touchstone (`.sNp`) S-parameter networks: Touchstone 1.x files, network
 conversions, rational admittance and scattering fits, continuous-frequency
 passivity verification, SPICE subcircuits for verified passive admittance and
 scattering models, sampled passivity, reciprocity and causality checks, and
-two-port stability, inductor figures and Π-model extraction. The
-`sparam check`, `sparam inductor` and `sparam pi` commands report JSON; `sparam fit <in.sNp> -o <out.sp>
---report <fit.json>` writes a passive SPICE subcircuit fitted to the file, with
-an error report. Nothing is released.
+two-port stability, inductor and transformer figures and Π-model extraction.
+The `sparam check`, `sparam inductor`, `sparam transformer` and `sparam pi`
+commands report JSON; `sparam fit <in.sNp> -o <out.sp> --report <fit.json>`
+writes a passive SPICE subcircuit fitted to the file, with an error report.
+Nothing is released.
 
 See the [workspace README](../README.md) for the status, limits, an example and
 the plan.
