@@ -1,6 +1,6 @@
 """Run scikit-rf as an external oracle for the tests of sparam.
 
-Usage: scikit_rf_oracle.py {convert|connect|innerconnect|interpolate|fit} < request > response
+Usage: scikit_rf_oracle.py {convert|connect|innerconnect|interpolate|groupdelay|time|fit} < request > response
 
 Requests and responses are whitespace-separated text. A matrix is N*N
 "real imaginary" pairs in row-major order, rows being response ports.
@@ -26,6 +26,18 @@ with KIND linear, or polar for linear interpolation of magnitude and phase
 (scikit-rf's default coordinates are "cart"). The request must be increasing,
 scikit-rf rejects any other order. The response holds the REQUESTS result
 matrices of every record in order.
+
+groupdelay: any number of records
+    N SAMPLES  z0[N]  frequency_hz[SAMPLES]  matrix[SAMPLES]
+The response holds, for every entry of every record in row-major order, the
+SAMPLES group delays in seconds.
+
+time: any number of records
+    N SAMPLES WINDOW BETA  z0[N]  frequency_hz[SAMPLES]  matrix[SAMPLES]
+with WINDOW boxcar, hann, hamming or kaiser (BETA is read by kaiser only). The
+frequencies must start at DC. The response holds, for every entry of every
+record in row-major order, the time axis, the impulse response and the step
+response, unpadded, 2 * SAMPLES - 1 numbers each.
 
 fit: one record of admittance samples
     N SAMPLES REAL_POLES POLE_PAIRS  z0[N]  frequency_hz[SAMPLES]  matrix[SAMPLES]
@@ -163,6 +175,49 @@ def interpolate(tokens):
         write(result.s)
 
 
+def entries(tokens, ports, samples):
+    """One 1-port network per matrix entry, in row-major order."""
+    z0 = tokens.reals(ports)
+    hz = tokens.reals(samples)
+    matrix = tokens.matrices(samples, ports)
+    for i in range(ports):
+        for j in range(ports):
+            yield skrf.Network(
+                f=hz, f_unit="hz", s=matrix[:, i, j], z0=z0[i], s_def=S_DEF
+            )
+
+
+def write_reals(values):
+    for value in np.asarray(values).ravel():
+        print(repr(float(value.real)))
+
+
+def group_delay(tokens):
+    while not tokens.done():
+        ports, samples = tokens.integers(2)
+        for net in entries(tokens, ports, samples):
+            write_reals(net.group_delay)
+
+
+def time_domain(tokens):
+    while not tokens.done():
+        ports, samples = tokens.integers(2)
+        window = tokens.take(1)[0]
+        beta = tokens.reals(1)[0]
+        if window == "kaiser":
+            window = ("kaiser", beta)
+        for net in entries(tokens, ports, samples):
+            if net.f[0] != 0:
+                raise ValueError("the time-domain grid must start at DC")
+            time, impulse = net.impulse_response(window=window, pad=0)
+            step_time, step = net.step_response(window=window, pad=0)
+            if not np.array_equal(time, step_time):
+                raise ValueError("impulse and step time axes differ")
+            write_reals(time)
+            write_reals(impulse)
+            write_reals(step)
+
+
 def fit(tokens):
     ports, samples, real_poles, pole_pairs = tokens.integers(4)
     z0 = tokens.reals(ports)
@@ -203,4 +258,10 @@ if __name__ == "__main__":
     if mode in ("connect", "innerconnect"):
         connection(tokens, inner=(mode == "innerconnect"))
     else:
-        {"convert": convert, "interpolate": interpolate, "fit": fit}[mode](tokens)
+        {
+            "convert": convert,
+            "interpolate": interpolate,
+            "groupdelay": group_delay,
+            "time": time_domain,
+            "fit": fit,
+        }[mode](tokens)
