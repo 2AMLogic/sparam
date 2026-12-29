@@ -73,8 +73,6 @@
 //!
 //! [`extract`] takes its impedance from the drive:
 //!
-//! # Input impedance
-//!
 //! | ports | [`Mode`] | impedance |
 //! |---|---|---|
 //! | 1 | single-ended | `Z11` |
