@@ -45,6 +45,7 @@ cargo run -p sparam -- inductor spiral.s2p --mode diff
 cargo run -p sparam -- pi spiral.s2p
 cargo run -p sparam -- transformer coupled.s2p
 cargo run -p sparam -- fit spiral.s2p -o spiral.sp --report spiral.json
+cargo run -p sparam -- fit isolator.s2p -o isolator.sp --report isolator.json --formulation scattering
 ```
 
 `check` reports passivity, reciprocity and, for a two-port, stability and gain.
@@ -66,18 +67,24 @@ options; the [`checks`](sparam/src/checks.rs) and
 and how undefined values are reported; the latter also gives the Π-model
 conditioning metric, Q terminations and resonance convention.
 
-`fit` reads the file with its per-port references, fits a reciprocal admittance
-model, enforces passivity and writes a `.SUBCKT` (pins `p1` … `pN` `ref`) and a
-JSON report with its own `schema_version` 1: the fit order, references,
-passivity verdict, enforcement iterations, and the RMS and maximum error of the
-emitted circuit in linear S, dB and degrees. The order is searched
-deterministically, or set with `--real-poles` and `--pole-pairs`. Both files are
-written only if the RMS `|S_model - S_sample|` is at most 0.01; otherwise the
-command exits nonzero and leaves both paths as they were. The
-[`fit` module documentation](sparam/src/bin/sparam/fit.rs) defines the search
-and the metrics. The input must have an admittance matrix at every sample and be
-reciprocal. Data that needs a negative direct or proportional term, or a
-negative capacitor, is refused.
+`fit` defaults to `--formulation admittance`. It requires reciprocal data,
+finite admittance at every sample, and a passive realization with non-negative
+capacitor branches. Its residue repair requires the direct and proportional
+terms to be positive semidefinite within tolerance. Use
+`--formulation scattering` to fit the S entries directly, including
+directional networks and ideal throughs. Both formulations use the input's
+per-port references, repair passivity when needed and verify the model from DC
+through infinity.
+
+`fit` writes a `.SUBCKT` with pins `p1` … `pN` `ref` and a schema-version-1
+JSON report. The report records the formulation, references, order, fit and
+enforcement iterations, passivity verdict and tolerance. It gives the RMS S
+error before repair and the emitted circuit's RMS and maximum errors in
+linear S, dB and degrees. Use `--real-poles` and `--pole-pairs` to set the
+order or let the command search deterministically. Publication requires an RMS
+`|S_model - S_sample|` of at most 0.01. The
+[`fit` module documentation](sparam/src/bin/sparam/fit.rs) defines the search,
+error metrics and paired output behavior.
 
 The library's sampled passivity and reciprocity reports retain the first 20
 violating intervals and samples, respectively. `passivity_with_limit` and

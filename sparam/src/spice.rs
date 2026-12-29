@@ -85,8 +85,8 @@ use std::fmt::{self, Write as _};
 
 use crate::network::{Complex, ComplexMatrix};
 use crate::passivity::{
-    verify_passivity, verify_scattering_passivity, PassivityError, PassivityReport, Verdict,
-    RELATIVE_TOLERANCE,
+    verify_passivity, verify_scattering_passivity, PassivityError, PassivityReport,
+    ScatteringPassivityReport, Verdict, RELATIVE_TOLERANCE,
 };
 use crate::vecfit::{RationalAdmittance, RationalScattering, RealMatrix};
 
@@ -382,15 +382,15 @@ pub fn emit_subcircuit(
     Ok(realize_subcircuit(model, name, max_sample_frequency_hz)?.text)
 }
 
-/// A verified subcircuit and the admittance realized by its component values.
-pub struct RealizedSubcircuit {
+/// A verified subcircuit and the terminal model realized by its component values.
+pub struct RealizedSubcircuit<Model = RationalAdmittance, Report = PassivityReport> {
     /// SPICE text with the pin order described in the module documentation.
     pub text: String,
-    /// The terminal admittance of the emitted circuit, including any change
-    /// from omitting small negative capacitor branches.
-    pub model: RationalAdmittance,
-    /// Passivity verification of the realized admittance.
-    pub passivity: PassivityReport,
+    /// The terminal response, including any change from component rounding
+    /// or omitted branches.
+    pub model: Model,
+    /// Passivity verification of the realized model.
+    pub passivity: Report,
 }
 
 fn verify(model: &RationalAdmittance, max_frequency: f64) -> Result<PassivityReport, SpiceError> {
@@ -446,13 +446,30 @@ pub fn emit_scattering_subcircuit(
     model: &RationalScattering,
     name: &str,
 ) -> Result<String, SpiceError> {
+    Ok(realize_scattering_subcircuit(model, name)?.text)
+}
+
+/// Emits the power-wave subcircuit and returns its verified scattering model
+/// for comparison with samples at the original port references.
+///
+/// # Errors
+/// See [`emit_scattering_subcircuit`].
+pub fn realize_scattering_subcircuit(
+    model: &RationalScattering,
+    name: &str,
+) -> Result<RealizedSubcircuit<RationalScattering, ScatteringPassivityReport>, SpiceError> {
     let ports = model.ports();
     let pins = nodes("p", ports);
     let mut netlist = Netlist::new(name, &pins)?;
-    let verdict = verify_scattering_passivity(model).verdict;
-    if verdict != Verdict::Passive {
-        return Err(SpiceError::NotPassive(verdict));
-    }
+    let verify = |model: &RationalScattering| {
+        let report = verify_scattering_passivity(model);
+        if report.verdict == Verdict::Passive {
+            Ok(report)
+        } else {
+            Err(SpiceError::NotPassive(report.verdict))
+        }
+    };
+    let mut passivity = verify(model)?;
 
     let incident = nodes("a", ports);
     let difference = nodes("q", ports);
@@ -465,12 +482,27 @@ pub fn emit_scattering_subcircuit(
         netlist.source(pin, "ref", q, gain)?;
     }
     direct_terms(&mut netlist, model.direct(), &incident, &difference)?;
-    pole_terms(
+    let terms = pole_terms(
         &mut netlist,
         model.poles(),
         model.residues(),
         &incident,
         &difference,
     )?;
-    Ok(netlist.finish(name))
+    let (poles, residues) = terms.into_iter().unzip();
+    let realized = RationalScattering::new(
+        poles,
+        residues,
+        model.direct().clone(),
+        model.reference_impedances().to_vec(),
+    )
+    .map_err(|_| SpiceError::ElementValue)?;
+    if realized != *model {
+        passivity = verify(&realized)?;
+    }
+    Ok(RealizedSubcircuit {
+        text: netlist.finish(name),
+        model: realized,
+        passivity,
+    })
 }

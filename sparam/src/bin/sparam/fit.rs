@@ -3,9 +3,15 @@
 //!
 //! # Steps
 //!
-//! The file is read with its per-port references, an admittance model is
-//! fitted, passivity is enforced, the model is emitted as a subcircuit and the
-//! admittance realized by the emitted deck is compared with the samples.
+//! The default `--formulation admittance` fits a reciprocal admittance and
+//! requires finite Y at every sample and a realizable capacitance matrix.
+//! `--formulation scattering` fits every S entry directly, including
+//! nonreciprocal networks and ideal throughs. It uses the input's per-port
+//! references and verifies the power-wave gain from DC through infinity.
+//! Both paths enforce passivity and compare the emitted circuit with the
+//! original samples. `enforcement.rms_s_before` measures the fit before repair.
+//! `passivity.tolerance` is in siemens for admittance and is an absolute
+//! tolerance on the largest singular value of S for scattering.
 //! Nothing is written unless every step succeeds and the RMS S error is at
 //! most [`MAX_RMS_S_ERROR`].
 //!
@@ -55,10 +61,14 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use sparam::network::{y_to_s, ComplexMatrix, Network};
-use sparam::passivity::{enforce_passivity, EnforcementResult, EnforcementSettings};
-use sparam::spice::{realize_subcircuit, SpiceError};
+use sparam::passivity::scattering::GAIN_TOLERANCE;
+use sparam::passivity::{enforce_passivity, enforce_scattering_passivity, EnforcementSettings};
+use sparam::spice::{realize_scattering_subcircuit, realize_subcircuit, SpiceError};
 use sparam::touchstone::read_file;
-use sparam::vecfit::{fit_scattering, FitError, FitSettings, RationalAdmittance};
+use sparam::vecfit::{
+    fit_scattering, fit_scattering_direct, FitError, FitSettings, RationalAdmittance,
+    RationalScattering, Reciprocity,
+};
 
 const SCHEMA_VERSION: u32 = 1;
 /// Largest RMS S error of an accepted model.
@@ -77,12 +87,28 @@ const RECIPROCITY_TOLERANCE: f64 = 1e-6;
 const ENFORCEMENT_ITERATIONS: usize = 50;
 const DEFAULT_NAME: &str = "sparam_fit";
 
+#[derive(Debug, Clone, Copy)]
+enum Formulation {
+    Admittance,
+    Scattering,
+}
+
+impl Formulation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Admittance => "admittance",
+            Self::Scattering => "scattering",
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Options {
     input: PathBuf,
     deck: PathBuf,
     report: PathBuf,
     name: String,
+    formulation: Formulation,
     /// Real poles and conjugate pairs; `None` searches.
     order: Option<(usize, usize)>,
 }
@@ -119,6 +145,7 @@ fn parse(arguments: &[OsString]) -> Result<Options, String> {
     let (mut input, mut deck, mut report) = (None, None, None);
     let (mut real_poles, mut pole_pairs) = (None, None);
     let mut name = DEFAULT_NAME.to_owned();
+    let mut formulation = Formulation::Admittance;
     while let Some(argument) = arguments.next() {
         let option = argument.to_str().unwrap_or_default();
         let mut value = || {
@@ -139,6 +166,13 @@ fn parse(arguments: &[OsString]) -> Result<Options, String> {
             "--real-poles" => real_poles = Some(count(value()?)?),
             "--pole-pairs" => pole_pairs = Some(count(value()?)?),
             "--name" => name = value()?.to_string_lossy().into_owned(),
+            "--formulation" => {
+                formulation = match value()?.to_str() {
+                    Some("admittance") => Formulation::Admittance,
+                    Some("scattering") => Formulation::Scattering,
+                    _ => return Err("--formulation must be admittance or scattering".into()),
+                };
+            }
             _ if argument.as_encoded_bytes().starts_with(b"-") => {
                 return Err(format!("unknown option `{}`", argument.to_string_lossy()));
             }
@@ -158,16 +192,18 @@ fn parse(arguments: &[OsString]) -> Result<Options, String> {
         deck: deck.ok_or("missing -o <out.sp>")?,
         report: report.ok_or("missing --report <fit.json>")?,
         name,
+        formulation,
         order,
     })
 }
 
 /// A model that passed every step.
 struct Candidate {
-    real_poles: usize,
-    conjugate_pairs: usize,
+    settings: FitSettings,
+    model_real_poles: usize,
     fit_iterations: usize,
-    enforcement: EnforcementResult,
+    enforcement_iterations: usize,
+    rms_s_before: f64,
     deck: String,
     passivity_tolerance: f64,
     errors: Errors,
@@ -222,9 +258,83 @@ impl Rejection {
     }
 }
 
-fn attempt(
+impl From<FitError> for Rejection {
+    fn from(error: FitError) -> Self {
+        match error {
+            FitError::NonReciprocal { .. }
+            | FitError::Network(_)
+            | FitError::DegenerateBand { .. } => Rejection::Input(input_failure(format!(
+                "the input cannot be fitted: {error}"
+            ))),
+            FitError::TooFewSamples { .. } => Rejection::TooFewSamples(error.to_string()),
+            _ => Rejection::Fit(error.to_string()),
+        }
+    }
+}
+
+impl From<SpiceError> for Rejection {
+    fn from(error: SpiceError) -> Self {
+        match error {
+            SpiceError::Name(_) => Rejection::Input(input_failure(error.to_string())),
+            _ => Rejection::Synthesis(error.to_string()),
+        }
+    }
+}
+
+fn admittance_candidate(
     network: &Network,
     name: &str,
+    settings: FitSettings,
+) -> Result<Candidate, Rejection> {
+    let fit = fit_scattering(network, &settings)?;
+    let enforcement = enforce_passivity(
+        fit.model(),
+        network,
+        &EnforcementSettings {
+            max_iterations: ENFORCEMENT_ITERATIONS,
+        },
+    )
+    .map_err(|error| Rejection::Repair(error.to_string()))?;
+    let max_frequency = network.frequencies().iter().copied().fold(0.0, f64::max);
+    let realized = realize_subcircuit(enforcement.model(), name, max_frequency)?;
+    let errors = admittance_errors(&realized.model, network).map_err(Rejection::Synthesis)?;
+    Ok(Candidate {
+        settings,
+        model_real_poles: fit.model().poles().iter().filter(|p| p.im == 0.0).count(),
+        fit_iterations: fit.iterations(),
+        enforcement_iterations: enforcement.iterations(),
+        rms_s_before: enforcement.original_rms_error(),
+        deck: realized.text,
+        passivity_tolerance: realized.passivity.tolerance,
+        errors,
+    })
+}
+
+fn scattering_candidate(
+    network: &Network,
+    name: &str,
+    settings: FitSettings,
+) -> Result<Candidate, Rejection> {
+    let fit = fit_scattering_direct(network, &settings, Reciprocity::General)?;
+    let enforcement =
+        enforce_scattering_passivity(fit.model(), network.frequencies(), ENFORCEMENT_ITERATIONS)
+            .map_err(|error| Rejection::Repair(error.to_string()))?;
+    let realized = realize_scattering_subcircuit(&enforcement.model, name)?;
+    Ok(Candidate {
+        settings,
+        model_real_poles: fit.model().poles().iter().filter(|p| p.im == 0.0).count(),
+        fit_iterations: fit.iterations(),
+        enforcement_iterations: enforcement.iterations,
+        rms_s_before: scattering_errors(fit.model(), network).rms_s,
+        deck: realized.text,
+        passivity_tolerance: GAIN_TOLERANCE,
+        errors: scattering_errors(&realized.model, network),
+    })
+}
+
+fn attempt(
+    network: &Network,
+    options: &Options,
     real_poles: usize,
     conjugate_pairs: usize,
 ) -> Result<Candidate, Rejection> {
@@ -235,53 +345,22 @@ fn attempt(
         tolerance: FIT_TOLERANCE,
         reciprocity_tolerance: RECIPROCITY_TOLERANCE,
     };
-    let fit = fit_scattering(network, &settings).map_err(|error| match error {
-        FitError::NonReciprocal { .. } | FitError::Network(_) | FitError::DegenerateBand { .. } => {
-            Rejection::Input(input_failure(format!(
-                "the input cannot be fitted: {error}"
-            )))
-        }
-        FitError::TooFewSamples { .. } => Rejection::TooFewSamples(error.to_string()),
-        _ => Rejection::Fit(error.to_string()),
-    })?;
-    let enforcement = enforce_passivity(
-        fit.model(),
-        network,
-        &EnforcementSettings {
-            max_iterations: ENFORCEMENT_ITERATIONS,
-        },
-    )
-    .map_err(|error| Rejection::Repair(error.to_string()))?;
-    let max_frequency = network.frequencies().iter().copied().fold(0.0, f64::max);
-    let realized =
-        realize_subcircuit(enforcement.model(), name, max_frequency).map_err(|error| {
-            if matches!(error, SpiceError::Name(_)) {
-                Rejection::Input(input_failure(error.to_string()))
-            } else {
-                Rejection::Synthesis(error.to_string())
-            }
-        })?;
-    let errors = errors_of(&realized.model, network).map_err(Rejection::Synthesis)?;
+    let candidate = match options.formulation {
+        Formulation::Admittance => admittance_candidate(network, &options.name, settings)?,
+        Formulation::Scattering => scattering_candidate(network, &options.name, settings)?,
+    };
     // A NaN fails this test too.
-    let accurate = errors.rms_s <= MAX_RMS_S_ERROR;
-    if !accurate {
-        return Err(Rejection::Accuracy(errors.rms_s));
+    if candidate.errors.rms_s <= MAX_RMS_S_ERROR {
+        Ok(candidate)
+    } else {
+        Err(Rejection::Accuracy(candidate.errors.rms_s))
     }
-    Ok(Candidate {
-        real_poles,
-        conjugate_pairs,
-        fit_iterations: fit.iterations(),
-        enforcement,
-        deck: realized.text,
-        passivity_tolerance: realized.passivity.tolerance,
-        errors,
-    })
 }
 
 /// The chosen model and the number of orders tried.
 fn choose(network: &Network, options: &Options) -> Result<(Candidate, usize), Failure> {
     if let Some((real_poles, pairs)) = options.order {
-        return attempt(network, &options.name, real_poles, pairs)
+        return attempt(network, options, real_poles, pairs)
             .map(|candidate| (candidate, 1))
             .map_err(Rejection::into_failure);
     }
@@ -294,7 +373,7 @@ fn choose(network: &Network, options: &Options) -> Result<(Candidate, usize), Fa
     let mut tried = 0;
     for (real_poles, pairs) in orders {
         tried += 1;
-        match attempt(network, &options.name, real_poles, pairs) {
+        match attempt(network, options, real_poles, pairs) {
             Ok(candidate) => {
                 let done = candidate.errors.rms_s <= TARGET_RMS_S_ERROR;
                 if best
@@ -402,7 +481,7 @@ fn compare<'a>(pairs: impl Iterator<Item = (&'a ComplexMatrix, ComplexMatrix)>) 
     }
 }
 
-fn errors_of(model: &RationalAdmittance, network: &Network) -> Result<Errors, String> {
+fn admittance_errors(model: &RationalAdmittance, network: &Network) -> Result<Errors, String> {
     let scattering = network
         .frequencies()
         .iter()
@@ -412,14 +491,19 @@ fn errors_of(model: &RationalAdmittance, network: &Network) -> Result<Errors, St
     Ok(compare(network.matrices().iter().zip(scattering)))
 }
 
+fn scattering_errors(model: &RationalScattering, network: &Network) -> Errors {
+    let scattering = network.frequencies().iter().map(|&f| model.evaluate(f));
+    compare(network.matrices().iter().zip(scattering))
+}
+
 fn report_json(network: &Network, options: &Options, chosen: &Candidate, tried: usize) -> Value {
     let references = network.reference_impedances();
-    let model = chosen.enforcement.model();
-    let real = model.poles().iter().filter(|pole| pole.im == 0.0).count();
+    let order = chosen.settings.real_poles + 2 * chosen.settings.conjugate_pairs;
     let errors = &chosen.errors;
     json!({
         "schema_version": SCHEMA_VERSION,
         "command": "fit",
+        "formulation": options.formulation.as_str(),
         "ports": network.port_count(),
         "samples": network.sample_count(),
         "subcircuit": options.name,
@@ -431,22 +515,22 @@ fn report_json(network: &Network, options: &Options, chosen: &Candidate, tried: 
         "order": {
             "selection": if options.order.is_some() { "requested" } else { "automatic" },
             "candidates_tried": tried,
-            "real_poles": chosen.real_poles,
-            "conjugate_pairs": chosen.conjugate_pairs,
-            "order": model.poles().len(),
+            "real_poles": chosen.settings.real_poles,
+            "conjugate_pairs": chosen.settings.conjugate_pairs,
+            "order": order,
             // Pole relocation may change the split.
-            "model_real_poles": real,
-            "model_conjugate_pairs": (model.poles().len() - real) / 2,
+            "model_real_poles": chosen.model_real_poles,
+            "model_conjugate_pairs": (order - chosen.model_real_poles) / 2,
             "fit_iterations": chosen.fit_iterations,
         },
         "passivity": {
-            // `realize_subcircuit` requires the realized model to pass.
+            // Both emitters verify the realized model.
             "verdict": "passive",
             "tolerance": chosen.passivity_tolerance,
         },
         "enforcement": {
-            "iterations": chosen.enforcement.iterations(),
-            "rms_s_before": chosen.enforcement.original_rms_error(),
+            "iterations": chosen.enforcement_iterations,
+            "rms_s_before": chosen.rms_s_before,
         },
         "errors": {
             "rms_s": errors.rms_s,
@@ -777,6 +861,7 @@ mod tests {
             deck: directory.join("out.sp"),
             report: other_directory.join("fit.json"),
             name: DEFAULT_NAME.to_owned(),
+            formulation: Formulation::Admittance,
             order: None,
         };
         fs::write(&options.deck, "old deck").unwrap();

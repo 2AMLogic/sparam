@@ -43,8 +43,10 @@ use super::{realization, Unresolved, Verdict, MAX_POLE_SPREAD, MAX_STATES, MAX_V
 use crate::network::{Complex, ComplexMatrix};
 use crate::vecfit::{RationalScattering, RealMatrix};
 
-/// Dimensionless singular-value threshold, including an absolute tolerance of 10⁻⁹.
-pub const GAIN_THRESHOLD: f64 = 1.0 + 1.0e-9;
+/// Absolute tolerance on the largest power-wave singular value.
+pub const GAIN_TOLERANCE: f64 = 1.0e-9;
+/// Dimensionless singular-value threshold, including the gain tolerance.
+pub const GAIN_THRESHOLD: f64 = 1.0 + GAIN_TOLERANCE;
 
 const MAX_SUBDIVISIONS: usize = 4096;
 // Relative width in `t` below which a crossing bracket is not subdivided.

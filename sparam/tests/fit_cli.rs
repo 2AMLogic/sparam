@@ -13,6 +13,9 @@
 //! * `spiral_refs.ts`: Touchstone 2.0, the same with series resistance
 //!   `3·sqrt(1 + jf/1 GHz)` Ω, referenced to 50 Ω and 75 Ω.
 //!
+//! The direct scattering cases generate a matched one-way low-pass and an
+//! ideal through at 40 frequencies from 10 to 400 MHz.
+//!
 //! Step runs: a 0 to 1 V, 20 ps source behind the driven port's reference and
 //! every other port terminated in its own.
 
@@ -77,6 +80,44 @@ fn fixture_path(file: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/fit")
         .join(file)
+}
+
+/// Two analytic networks for matched-port measurements. Also return their
+/// exact DC scattering matrices for checking step settling.
+fn scattering_fixtures(directory: &Path) -> [(Fixture, ComplexMatrix); 2] {
+    let write = |file, references: &'static [f64], response: fn(f64) -> ComplexMatrix| {
+        let frequencies: Vec<_> = (1..=40).map(|i| f64::from(i) * 1.0e7).collect();
+        let matrices = frequencies.iter().copied().map(response).collect();
+        let network = Network::new(frequencies, references.to_vec(), matrices).unwrap();
+        write_file(
+            directory.join(file),
+            &network.into(),
+            WriteOptions {
+                version: Version::V2,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        let fixture = Fixture {
+            file,
+            references,
+            stop: 25.0e-9,
+            max_step: 20.0e-12,
+            minimum: -0.001,
+            maximum: 0.501,
+        };
+        (fixture, response(0.0))
+    };
+    [
+        write("one_way.ts", &[25.0, 100.0], |f| {
+            let mut s = ComplexMatrix::zeros(2, 2);
+            s[(1, 0)] = 0.5 / c(1.0, f / 1.0e8);
+            s
+        }),
+        write("through.ts", &[50.0, 50.0], |_| {
+            ComplexMatrix::from_row_slice(2, 2, &[real(0.0), real(1.0), real(1.0), real(0.0)])
+        }),
+    ]
 }
 
 fn sparam(arguments: &[&str]) -> Output {
@@ -165,6 +206,7 @@ fn every_fixture_fits_and_the_report_agrees_with_the_deck() {
 
         assert_eq!(report["schema_version"], 1);
         assert_eq!(report["command"], "fit");
+        assert_eq!(report["formulation"], "admittance");
         assert_eq!(report["ports"], ports);
         assert_eq!(report["samples"], samples.sample_count());
         assert_eq!(
@@ -193,7 +235,12 @@ fn assert_deck_metrics(label: &str, deck: &str, samples: &Network, report: &Valu
         .iter()
         .map(|&f| scattering(&solve(deck, f, pins), samples.reference_impedances()))
         .collect();
-    let ([linear, db, phase], excluded) = metrics(samples, &model);
+    assert_metrics(label, samples, &model, report)
+}
+
+fn assert_metrics(label: &str, samples: &Network, model: &[ComplexMatrix], report: &Value) -> f64 {
+    assert_eq!(model.len(), samples.sample_count());
+    let ([linear, db, phase], excluded) = metrics(samples, model);
     assert!(linear[0] <= 0.01, "{label}: RMS {}", linear[0]);
 
     let errors = &report["errors"];
@@ -214,7 +261,7 @@ fn assert_deck_metrics(label: &str, deck: &str, samples: &Network, report: &Valu
     assert_eq!(errors["excluded_entries"], excluded);
     assert_eq!(
         errors["compared_entries"],
-        samples.sample_count() * ports * ports - excluded
+        samples.sample_count() * samples.port_count().pow(2) - excluded
     );
     linear[0]
 }
@@ -280,6 +327,10 @@ fn two_runs_give_identical_outputs_and_an_order_can_be_requested() {
     let first = fit(&directory, &input, &[]);
     // The second run replaces the files of the first.
     assert_eq!(first, fit(&directory, &input, &[]));
+    assert_eq!(
+        first,
+        fit(&directory, &input, &["--formulation", "admittance"])
+    );
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
 
     let (deck, report) = fit(&directory, &input, &["--real-poles", "4", "--name", "coil"]);
@@ -291,6 +342,80 @@ fn two_runs_give_identical_outputs_and_an_order_can_be_requested() {
     assert_eq!(report["order"]["real_poles"], 4);
     assert_eq!(report["order"]["conjugate_pairs"], 0);
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn scattering_accepts_directional_and_ideal_networks_at_their_own_references() {
+    let directory = scratch_directory("fit_cli");
+    let [(one_way, _), (through, _)] = scattering_fixtures(&directory);
+    for (fixture, pole_option, cause) in [
+        (one_way, "--real-poles", "not reciprocal"),
+        (through, "--pole-pairs", "no admittance"),
+    ] {
+        let input = directory.join(fixture.file);
+        refused(
+            &directory,
+            &input,
+            &["--formulation", "admittance"],
+            2,
+            cause,
+        );
+        let requested = [
+            "--formulation",
+            "scattering",
+            "--name",
+            "device",
+            pole_option,
+            "1",
+        ];
+        for (options, selection) in [
+            (&requested[..4], "automatic"),
+            (&requested[..], "requested"),
+        ] {
+            let first = fit(&directory, &input, options);
+            assert_eq!(first, fit(&directory, &input, options));
+            let (deck, report) = first;
+            assert!(deck.starts_with(".SUBCKT device p1 p2 ref\n"));
+            let report: Value = serde_json::from_str(&report).unwrap();
+            assert_eq!(report["schema_version"], 1);
+            assert_eq!(report["formulation"], "scattering");
+            assert_eq!(report["subcircuit"], "device");
+            assert_eq!(report["references_ohm"]["items"], json!(fixture.references));
+            assert_eq!(report["order"]["selection"], selection);
+            assert_eq!(report["order"]["candidates_tried"], 1);
+            let pair = selection == "requested" && pole_option == "--pole-pairs";
+            assert_eq!(report["order"]["real_poles"], u8::from(!pair));
+            assert_eq!(report["order"]["conjugate_pairs"], u8::from(pair));
+            assert_eq!(report["order"]["order"], if pair { 2 } else { 1 });
+            assert!(report["order"]["fit_iterations"].as_u64().unwrap() >= 1);
+            assert_eq!(report["passivity"]["verdict"], "passive");
+            assert_eq!(report["passivity"]["tolerance"], 1e-9);
+            assert_eq!(report["enforcement"]["iterations"], 0);
+            assert!(report["errors"]["rms_s"].as_f64().unwrap() <= 0.001);
+        }
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn scattering_reports_the_error_before_and_after_repair() {
+    let directory = scratch_directory("fit_cli");
+    let input = directory.join("gain.s1p");
+    let options = ["--formulation", "scattering"];
+    // The first order fits the constant exactly. Repair brings the gain down
+    // to one. Order two cannot be identified with only two samples.
+    std::fs::write(&input, "# Hz S RI R 50\n1e8 1.005 0\n2e8 1.005 0\n").unwrap();
+    let (_, report) = fit(&directory, &input, &options);
+    let report: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["order"]["candidates_tried"], 2);
+    assert_eq!(report["order"]["order"], 1);
+    assert!(report["enforcement"]["iterations"].as_u64().unwrap() > 0);
+    assert!(report["enforcement"]["rms_s_before"].as_f64().unwrap() < 1e-9);
+    assert!((report["errors"]["rms_s"].as_f64().unwrap() - 0.005).abs() < 1e-9);
+
+    std::fs::write(&input, "# Hz S RI R 50\n1e8 1.1 0\n2e8 1.1 0\n").unwrap();
+    refused(&directory, &input, &options, 1, "final RMS S error");
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A Touchstone file of hertz, real/imaginary, 50 Ω data from an admittance.
@@ -396,6 +521,27 @@ fn every_failure_is_named_and_writes_nothing() {
     );
     refused(&directory, &good, &["--name", "1x"], 2, "subcircuit name");
     refused(&directory, &good, &["--real-poles", "x"], 2, "integer");
+    refused(
+        &directory,
+        &good,
+        &["--formulation"],
+        2,
+        "--formulation needs a value",
+    );
+    refused(
+        &directory,
+        &good,
+        &["--formulation", "impedance"],
+        2,
+        "--formulation must be",
+    );
+    refused(
+        &directory,
+        &malformed,
+        &["--formulation", "scattering"],
+        2,
+        "nonsense",
+    );
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -560,27 +706,37 @@ fn usage_errors_and_help() {
 
 /// AC and step runs of the deck of one fixture; `false` when the simulator is
 /// absent.
-fn check_simulator(fixture: &Fixture, program: &str) -> bool {
+fn check_simulator(
+    fixture: &Fixture,
+    program: &str,
+    input: &Path,
+    formulation: &str,
+    dc: Option<&ComplexMatrix>,
+) -> bool {
     let directory = scratch_directory("fit_cli");
-    let input = fixture_path(fixture.file);
-    let (subcircuit, _) = fit(&directory, &input, &[]);
-    let samples = read_file(&input, None).unwrap().network;
+    let (subcircuit, report) = fit(&directory, input, &["--formulation", formulation]);
+    let report = serde_json::from_str(&report).unwrap();
+    let samples = read_file(input, None).unwrap().network;
     let frequencies = samples.frequencies();
     let ports = fixture.references.len();
     let nodes: Vec<String> = (1..=ports).map(|port| format!("n{port}")).collect();
     let instance = format!("X1 {} 0 sparam_fit", nodes.join(" "));
     let run = |label: &str, deck: &str| simulate(program, &["-n"], &directory, label, deck);
 
-    let mut columns = Vec::new();
-    for driven in 0..ports {
-        let sources: String = (0..ports)
-            .map(|port| {
-                let ac = u8::from(port == driven);
-                format!("V{0} n{0} 0 DC 0 AC {ac}\n", port + 1)
+    let mut measured = vec![ComplexMatrix::zeros(ports, ports); frequencies.len()];
+    for (driven, &z_drive) in fixture.references.iter().enumerate() {
+        let terminations: String = nodes
+            .iter()
+            .zip(fixture.references)
+            .enumerate()
+            .map(|(port, (node, z))| {
+                let other = if port == driven { "src" } else { "0" };
+                format!("RT{port} {node} {other} {z}\n")
             })
             .collect();
+        let circuit = format!("{subcircuit}{instance}\n{terminations}");
         let deck = format!(
-            "* AC\n{subcircuit}{instance}\n{sources}.ac lin {} {:e} {:e}\n.end\n",
+            "* AC\n{circuit}VS src 0 DC 0 AC 1\n.ac lin {} {:e} {:e}\n.end\n",
             frequencies.len(),
             frequencies[0],
             frequencies[frequencies.len() - 1]
@@ -589,42 +745,26 @@ fn check_simulator(fixture: &Fixture, program: &str) -> bool {
             std::fs::remove_dir_all(&directory).unwrap();
             return false;
         };
-        columns.push(vectors);
-    }
-    assert_eq!(columns[0]["frequency"].len(), frequencies.len());
-    let model: Vec<ComplexMatrix> = frequencies
-        .iter()
-        .enumerate()
-        .map(|(point, &f)| {
-            assert!((columns[0]["frequency"][point].re / f - 1.0).abs() < 1.0e-9);
-            let y = ComplexMatrix::from_fn(ports, ports, |row, column| {
-                -columns[column][&format!("i(v{})", row + 1)][point]
-            });
-            scattering(&y, fixture.references)
-        })
-        .collect();
-    let rms = metrics(&samples, &model).0[0][0];
-    assert!(rms <= 0.01, "{}: ngspice RMS {rms}", fixture.file);
-
-    for driven in 0..ports {
-        let terminations: String = (0..ports)
-            .map(|port| {
-                let (n, z) = (port + 1, fixture.references[port]);
-                if port == driven {
-                    format!("V1 in 0 PULSE(0 1 0 20p 20p 1 2)\nRS in n{n} {z}\n")
-                } else {
-                    format!("RL{n} n{n} 0 {z}\n")
-                }
-            })
-            .collect();
+        assert_eq!(vectors["frequency"].len(), frequencies.len());
+        for (point, &f) in frequencies.iter().enumerate() {
+            assert!((vectors["frequency"][point].re / f - 1.0).abs() < 1.0e-9);
+            for (row, node) in nodes.iter().enumerate() {
+                // With a 1 V matched source, a_drive = 1/(2√Z_drive).
+                let v = vectors[&format!("v({node})")][point];
+                measured[point][(row, driven)] = v
+                    * (2.0 * (z_drive / fixture.references[row]).sqrt())
+                    - f64::from(row == driven);
+            }
+        }
         let deck = format!(
-            "* step\n{subcircuit}{instance}\n{terminations}.tran {:e} {:e} 0 {:e}\n.end\n",
+            "* step\n{circuit}VS src 0 PULSE(0 1 0 20p 20p 1 2)\n.tran {:e} {:e} 0 {:e}\n.end\n",
             fixture.max_step, fixture.stop, fixture.max_step
         );
         let vectors = run(&format!("step{}", driven + 1), &deck).unwrap();
         assert!((vectors["time"].last().unwrap().re / fixture.stop - 1.0).abs() < 1.0e-6);
-        for node in &nodes {
-            for sample in &vectors[&format!("v({node})")] {
+        for (row, node) in nodes.iter().enumerate() {
+            let voltage = &vectors[&format!("v({node})")];
+            for sample in voltage {
                 let v = sample.re;
                 assert!(
                     v.is_finite() && v >= fixture.minimum && v <= fixture.maximum,
@@ -633,8 +773,29 @@ fn check_simulator(fixture: &Fixture, program: &str) -> bool {
                     driven + 1
                 );
             }
+            if let Some(dc) = dc {
+                let expected = 0.5
+                    * (f64::from(row == driven)
+                        + dc[(row, driven)].re * (fixture.references[row] / z_drive).sqrt());
+                for (t, v) in vectors["time"]
+                    .iter()
+                    .zip(voltage)
+                    .rev()
+                    .take_while(|(t, _)| t.re >= 0.9 * fixture.stop)
+                {
+                    assert!(
+                        (v.re - expected).abs() <= 1e-3,
+                        "{} drive {} at {} s: v({node}) = {}, expected {expected}",
+                        fixture.file,
+                        driven + 1,
+                        t.re,
+                        v.re
+                    );
+                }
+            }
         }
     }
+    assert_metrics(fixture.file, &samples, &measured, &report);
     std::fs::remove_dir_all(&directory).unwrap();
     true
 }
@@ -642,14 +803,22 @@ fn check_simulator(fixture: &Fixture, program: &str) -> bool {
 #[test]
 fn ngspice_confirms_the_fitted_decks() {
     let program = std::env::var("SPARAM_NGSPICE").unwrap_or_else(|_| "ngspice".into());
-    for fixture in FIXTURES {
-        if !check_simulator(&fixture, &program) {
+    let directory = scratch_directory("fit_cli");
+    let admittance = FIXTURES
+        .into_iter()
+        .map(|f| (fixture_path(f.file), f, "admittance", None));
+    let scattering = scattering_fixtures(&directory)
+        .into_iter()
+        .map(|(f, dc)| (directory.join(f.file), f, "scattering", Some(dc)));
+    for (input, fixture, formulation, dc) in admittance.chain(scattering) {
+        if !check_simulator(&fixture, &program, &input, formulation, dc.as_ref()) {
             assert!(
                 std::env::var_os("SPARAM_REQUIRE_NGSPICE").is_none(),
                 "SPARAM_REQUIRE_NGSPICE is set but {program} was not found"
             );
             skip("ngspice_confirms_the_fitted_decks: ngspice is not available");
-            return;
+            break;
         }
     }
+    std::fs::remove_dir_all(directory).unwrap();
 }
