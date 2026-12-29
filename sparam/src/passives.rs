@@ -27,8 +27,8 @@
 //!   between. An undefined impedance breaks the bracket. The search resumes
 //!   at the next inductive sample.
 //!
-//! Samples are taken in the order given, which is increasing frequency in a
-//! Touchstone file.
+//! Extraction requires strictly increasing frequencies so each interpolation
+//! bracket has a unique lower and upper sample.
 //!
 //! # Undefined values
 //!
@@ -42,7 +42,11 @@
 
 use std::f64::consts::PI;
 
-use crate::network::{driving_point_impedance, Complex, ComplexMatrix, Network, NetworkError};
+use num_traits::ToPrimitive;
+
+use crate::network::{
+    driving_point_impedance, rational, Complex, ComplexMatrix, Network, NetworkError,
+};
 
 /// How a two-port is driven; see the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -72,7 +76,9 @@ pub struct Point {
 /// Result of [`extract`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Extraction {
-    /// One per sample.
+    /// Number of samples in the full sweep.
+    pub total_points: usize,
+    /// Per-sample figures, in frequency order, up to the requested limit.
     pub points: Vec<Point>,
     /// `(Q_max, f_Qmax)`, `None` if no sample is inductive.
     pub q_max: Option<(f64, f64)>,
@@ -116,49 +122,74 @@ fn point(frequency_hz: f64, impedance: Option<Complex<f64>>) -> Point {
     }
 }
 
-fn self_resonance(points: &[Point]) -> Option<f64> {
-    // The last inductive sample and the first zero after it.
-    let mut inductive: Option<(f64, f64)> = None;
-    let mut zero = None;
-    for p in points {
+/// The last inductive sample and the first zero after it.
+#[derive(Default)]
+struct ResonanceBracket {
+    inductive: Option<(f64, f64)>,
+    zero: Option<f64>,
+}
+
+impl ResonanceBracket {
+    fn crossing(&mut self, p: &Point) -> Option<f64> {
         let Some(z) = p.impedance else {
-            inductive = None;
-            zero = None;
-            continue;
+            *self = Self::default();
+            return None;
         };
         if z.im > 0.0 {
-            inductive = Some((p.frequency_hz, z.im));
-            zero = None;
-        } else if let Some((f0, x0)) = inductive {
+            self.inductive = Some((p.frequency_hz, z.im));
+            self.zero = None;
+        } else if let Some((f0, x0)) = self.inductive {
             if z.im < 0.0 {
-                let fraction = x0 / (x0 - z.im);
-                return Some(zero.unwrap_or(f0 + (p.frequency_hz - f0) * fraction));
+                return self.zero.or_else(|| {
+                    // Form the single interpolation in exact arithmetic. Even
+                    // two finite reactances of opposite sign can overflow x0−x1.
+                    let x0 = rational(x0);
+                    let f0 = rational(f0);
+                    let offset = (rational(p.frequency_hz) - &f0) * &x0 / (&x0 - rational(z.im));
+                    (f0 + offset).to_f64()
+                });
             }
-            zero.get_or_insert(p.frequency_hz);
+            self.zero.get_or_insert(p.frequency_hz);
         }
+        None
     }
-    None
 }
 
 /// Extracts the figures of every sample, `Q_max` and the self-resonant
-/// frequency. Fails as [`input_impedance`] does.
+/// frequency. Returns [`NetworkError::FrequencyOrder`] at the first
+/// non-increasing frequency, or an error from [`input_impedance`].
 pub fn extract(network: &Network, mode: Mode) -> Result<Extraction, NetworkError> {
+    extract_with_limit(network, mode, network.sample_count())
+}
+
+/// As [`extract`], retaining only the first `max_points` samples. The peak Q
+/// and first resonance always use the full sweep, even for a limit of zero.
+pub fn extract_with_limit(
+    network: &Network,
+    mode: Mode,
+    max_points: usize,
+) -> Result<Extraction, NetworkError> {
+    if let Some(i) = network.frequencies().windows(2).position(|f| f[1] <= f[0]) {
+        return Err(NetworkError::FrequencyOrder { sample: i + 1 });
+    }
     let references = network.reference_impedances();
-    let points = network
-        .frequencies()
-        .iter()
-        .zip(network.matrices())
-        .map(|(&hertz, s)| Ok(point(hertz, input_impedance(s, references, mode)?)))
-        .collect::<Result<Vec<_>, NetworkError>>()?;
+    let mut points = Vec::with_capacity(max_points.min(network.sample_count()));
     let mut q_max: Option<(f64, f64)> = None;
-    for p in &points {
+    let mut bracket = ResonanceBracket::default();
+    let mut srf_hz = None;
+    for (&hertz, s) in network.frequencies().iter().zip(network.matrices()) {
+        let p = point(hertz, input_impedance(s, references, mode)?);
         let inductive = p.impedance.is_some_and(|z| z.im > 0.0 && z.re >= 0.0);
         if inductive && q_max.is_none_or(|(q, _)| p.q > q) {
             q_max = Some((p.q, p.frequency_hz));
         }
+        srf_hz = srf_hz.or_else(|| bracket.crossing(&p));
+        if points.len() < max_points {
+            points.push(p);
+        }
     }
-    let srf_hz = self_resonance(&points);
     Ok(Extraction {
+        total_points: network.sample_count(),
         points,
         q_max,
         srf_hz,

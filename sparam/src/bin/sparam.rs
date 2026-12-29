@@ -9,14 +9,14 @@ use std::process::ExitCode;
 
 use serde_json::{json, Value};
 use sparam::checks::{
-    self, Passivity, Reciprocity, DEFAULT_PASSIVITY_TOLERANCE, DEFAULT_RECIPROCITY_TOLERANCE,
+    self, Passivity, Reciprocity, DEFAULT_MAX_VIOLATIONS, DEFAULT_PASSIVITY_TOLERANCE,
+    DEFAULT_RECIPROCITY_TOLERANCE,
 };
 use sparam::network::{Complex, Network};
 use sparam::passives::{self, Mode};
 use sparam::touchstone::read_file;
 
 const SCHEMA_VERSION: u32 = 1;
-const DEFAULT_MAX_VIOLATIONS: usize = 20;
 const DEFAULT_MAX_POINTS: usize = 1000;
 /// Most ports listed of one singular vector.
 const MAX_VECTOR_PORTS: usize = 64;
@@ -153,12 +153,12 @@ fn number(value: f64) -> Value {
     }
 }
 
-/// The first `limit` items, with the total and whether any were left out.
-fn list<T>(items: &[T], limit: usize, item: impl Fn(&T) -> Value) -> Value {
+/// The retained items, with the total and whether any were left out.
+fn report_list(total: usize, items: Vec<Value>) -> Value {
     json!({
-        "total": items.len(),
-        "truncated": items.len() > limit,
-        "items": items.iter().take(limit).map(item).collect::<Vec<_>>(),
+        "total": total,
+        "truncated": items.len() < total,
+        "items": items,
     })
 }
 
@@ -198,7 +198,7 @@ fn passivity_json(report: &Passivity, options: &Options) -> Value {
         "violating_samples": report.violating_samples,
         "undetermined_samples": report.undetermined_samples,
         "worst_violation": worst,
-        "intervals": list(&report.intervals, options.max_violations, |run| {
+        "intervals": report_list(report.total_intervals, report.intervals.iter().map(|run| {
             json!({
                 "start_hz": run.start_hz,
                 "stop_hz": run.stop_hz,
@@ -206,7 +206,7 @@ fn passivity_json(report: &Passivity, options: &Options) -> Value {
                 "max_sigma": number(run.max_sigma),
                 "max_sigma_hz": run.max_sigma_hz,
             })
-        }),
+        }).collect()),
     })
 }
 
@@ -222,7 +222,7 @@ fn reciprocity_json(report: &Reciprocity, options: &Options) -> Value {
         "reciprocal": report.reciprocal,
         "tolerance": options.reciprocity_tolerance,
         "worst": report.worst.as_ref().map(asymmetry),
-        "violations": list(&report.violations, options.max_violations, asymmetry),
+        "violations": report_list(report.violating_samples, report.violations.iter().map(asymmetry).collect()),
     })
 }
 
@@ -231,27 +231,17 @@ fn stability_json(network: &Network, options: &Options) -> Option<Value> {
     if network.port_count() != 2 {
         return None;
     }
-    let figures: Vec<_> = network
-        .frequencies()
-        .iter()
-        .zip(network.matrices())
-        .filter_map(|(&hertz, s)| Some((hertz, checks::two_port_figures(s).ok()?)))
-        .collect();
-    let not_stable = figures
-        .iter()
-        .filter(|(_, f)| !f.unconditionally_stable)
-        .count();
-    let min_mu = figures
-        .iter()
-        .filter(|(_, f)| !f.mu.is_nan())
-        .min_by(|a, b| a.1.mu.total_cmp(&b.1.mu))
-        .map(|(hertz, f)| json!({"mu": number(f.mu), "frequency_hz": hertz}));
-    Some(json!({
-        "unconditionally_stable": not_stable == 0,
-        "samples_not_unconditionally_stable": not_stable,
-        "min_mu": min_mu,
-        "points": list(&figures, options.max_points, |(hertz, f)| {
-            json!({
+    let mut points = Vec::new();
+    let mut not_stable = 0;
+    let mut min_mu: Option<(f64, f64)> = None;
+    for (&hertz, s) in network.frequencies().iter().zip(network.matrices()) {
+        let f = checks::two_port_figures(s).ok()?;
+        not_stable += usize::from(!f.unconditionally_stable);
+        if !f.mu.is_nan() && min_mu.is_none_or(|(mu, _)| f.mu.total_cmp(&mu).is_lt()) {
+            min_mu = Some((f.mu, hertz));
+        }
+        if points.len() < options.max_points {
+            points.push(json!({
                 "frequency_hz": hertz,
                 "k": number(f.k),
                 "delta_magnitude": number(f.delta_magnitude),
@@ -261,8 +251,14 @@ fn stability_json(network: &Network, options: &Options) -> Option<Value> {
                 "msg": number(f.msg),
                 "mag": f.mag.map(number),
                 "u": number(f.u),
-            })
-        }),
+            }));
+        }
+    }
+    Some(json!({
+        "unconditionally_stable": not_stable == 0,
+        "samples_not_unconditionally_stable": not_stable,
+        "min_mu": min_mu.map(|(mu, hz)| json!({"mu": number(mu), "frequency_hz": hz})),
+        "points": report_list(network.sample_count(), points),
     }))
 }
 
@@ -271,10 +267,18 @@ fn report(options: &Options) -> Result<(Value, bool), String> {
     let network = read_file(&options.file, None)
         .map_err(|error| error.to_string())?
         .network;
-    let passivity = checks::passivity(&network, options.passivity_tolerance)
-        .map_err(|error| error.to_string())?;
-    let reciprocity = checks::reciprocity(&network, options.reciprocity_tolerance)
-        .map_err(|error| error.to_string())?;
+    let passivity = checks::passivity_with_limit(
+        &network,
+        options.passivity_tolerance,
+        options.max_violations,
+    )
+    .map_err(|error| error.to_string())?;
+    let reciprocity = checks::reciprocity_with_limit(
+        &network,
+        options.reciprocity_tolerance,
+        options.max_violations,
+    )
+    .map_err(|error| error.to_string())?;
     let failed = (options.strict_passivity && !passivity.passive)
         || (options.strict_reciprocity && !reciprocity.reciprocal);
     let mut report = json!({
@@ -293,7 +297,8 @@ fn report(options: &Options) -> Result<(Value, bool), String> {
         }
         Command::Inductor => {
             let extraction =
-                passives::extract(&network, options.mode).map_err(|error| error.to_string())?;
+                passives::extract_with_limit(&network, options.mode, options.max_points)
+                    .map_err(|error| error.to_string())?;
             report["command"] = json!("inductor");
             report["mode"] = json!(match options.mode {
                 Mode::SingleEnded => "se",
@@ -303,16 +308,23 @@ fn report(options: &Options) -> Result<(Value, bool), String> {
                 .q_max
                 .map(|(q, hertz)| json!({"q": number(q), "frequency_hz": hertz})));
             report["srf_hz"] = json!(extraction.srf_hz);
-            report["points"] = list(&extraction.points, options.max_points, |p| {
-                json!({
-                    "frequency_hz": p.frequency_hz,
-                    "z_re_ohm": p.impedance.map(|z| number(z.re)),
-                    "z_im_ohm": p.impedance.map(|z| number(z.im)),
-                    "l_h": number(p.inductance_h),
-                    "r_ohm": number(p.resistance_ohm),
-                    "q": number(p.q),
-                })
-            });
+            report["points"] = report_list(
+                extraction.total_points,
+                extraction
+                    .points
+                    .iter()
+                    .map(|p| {
+                        json!({
+                            "frequency_hz": p.frequency_hz,
+                            "z_re_ohm": p.impedance.map(|z| number(z.re)),
+                            "z_im_ohm": p.impedance.map(|z| number(z.im)),
+                            "l_h": number(p.inductance_h),
+                            "r_ohm": number(p.resistance_ohm),
+                            "q": number(p.q),
+                        })
+                    })
+                    .collect(),
+            );
         }
     }
     Ok((report, failed))

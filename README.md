@@ -49,6 +49,12 @@ options; the [`checks`](sparam/src/checks.rs) and
 [`passives`](sparam/src/passives.rs) module documentation states the formulas
 and how undefined values are reported.
 
+The library's sampled passivity and reciprocity reports retain the first 20
+violating intervals and samples, respectively. `passivity_with_limit` and
+`reciprocity_with_limit` accept a different limit, including zero. Counts and
+worst samples cover the full sweep. Inductor extraction requires strictly
+increasing sample frequencies for resonance interpolation.
+
 ### What does not work yet
 
 - No transformer figures or de-embedding (#26).

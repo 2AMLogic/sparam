@@ -221,6 +221,99 @@ fn a_resistive_differential_response_has_no_resonance() {
 }
 
 #[test]
+fn unequal_references_preserve_zero_differential_reactance() {
+    // The port susceptances are −1/50 and (4/5)/40. Their sum is zero.
+    let mut s = ComplexMatrix::zeros(2, 2);
+    s[(0, 0)] = j(1.0);
+    s[(1, 1)] = j(-0.5);
+    let network = sparam::network::Network::new(
+        vec![1e9, 2e9],
+        vec![50.0, 40.0],
+        vec![s.clone(), s.conjugate()],
+    )
+    .unwrap();
+    let result = extract(&network, Mode::Differential).unwrap();
+    for point in result.points {
+        assert_eq!(point.impedance, Some(Complex::new(800.0 / 3.0, 0.0)));
+    }
+    assert_eq!(result.srf_hz, None);
+}
+
+#[test]
+fn unequal_references_preserve_an_open_differential_drive() {
+    // With references in the ratio 1:9 the balanced incident wave is (3, −1).
+    // It is a +1 eigenvector, hence the applied voltage draws no current.
+    let s =
+        ComplexMatrix::from_row_slice(2, 2, &[0.875, -0.375, -0.375, -0.125].map(Complex::from));
+    assert_eq!(
+        sparam::passives::input_impedance(&s, &[75.0, 675.0], Mode::Differential).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn irrational_reference_factor_preserves_both_sides_of_an_open_drive() {
+    // With R1 = 2, R2 = 1 and only S12 = x nonzero, Z = 8/(3 + 2x√2).
+    // Neighboring binary x straddle the pole. Expected values were evaluated
+    // from that expression with the exact binary input and 130 decimal digits.
+    let x = -1.0606601717798212_f64;
+    for (s12, ohms) in [
+        (x, 3.008044889622308e16),
+        (x.next_down(), -2.2094350823251068e16),
+    ] {
+        let mut s = ComplexMatrix::zeros(2, 2);
+        s[(0, 1)] = Complex::from(s12);
+        assert_eq!(
+            sparam::passives::input_impedance(&s, &[2.0, 1.0], Mode::Differential).unwrap(),
+            Some(Complex::new(ohms, 0.0))
+        );
+    }
+    // With S12 = j, Z = (24 − 16j√2)/17.
+    let mut s = ComplexMatrix::zeros(2, 2);
+    s[(0, 1)] = j(1.0);
+    let z = sparam::passives::input_impedance(&s, &[2.0, 1.0], Mode::Differential)
+        .unwrap()
+        .unwrap();
+    assert_eq!(z.re, 24.0 / 17.0);
+    close(z.im, -16.0 * 2f64.sqrt() / 17.0, f64::EPSILON);
+}
+
+#[test]
+fn extraction_rejects_a_reversed_or_duplicate_frequency() {
+    for frequencies in [vec![3.0, 1.0], vec![1.0, 1.0]] {
+        let network = sparam::network::Network::new(
+            frequencies,
+            vec![50.0],
+            [j(1.0), j(-1.0)]
+                .map(|s| ComplexMatrix::from_element(1, 1, s))
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(matches!(
+            extract(&network, Mode::SingleEnded),
+            Err(NetworkError::FrequencyOrder { sample: 1 })
+        ));
+    }
+}
+
+#[test]
+fn a_valid_resonance_bracket_can_span_extreme_reactances() {
+    // At S11 = ±j the reactances are ±R. Their difference overflows f64.
+    let network = sparam::network::Network::new(
+        vec![1.0, 3.0],
+        vec![1e308],
+        [j(1.0), j(-1.0)]
+            .map(|s| ComplexMatrix::from_element(1, 1, s))
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        extract(&network, Mode::SingleEnded).unwrap().srf_hz,
+        Some(2.0)
+    );
+}
+
+#[test]
 fn a_reactive_differential_response_has_infinite_q() {
     let h = Complex::new(0.0, 0.5);
     let s = ComplexMatrix::from_row_slice(2, 2, &[h, -h, -h, h]);

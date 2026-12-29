@@ -16,6 +16,9 @@
 //! sample whose decomposition does not converge, does not reproduce the
 //! Gram matrix, or gives an excitation that misses the reported gain is
 //! *undetermined*: it is counted apart and the data is not reported as passive.
+//! Near the decision threshold the check uses the exact Gram matrix of the
+//! stored scattering entries. It reports the least `f64` upper bound on
+//! `σmax` there, so the reported value preserves the strict comparison.
 //!
 //! # Reciprocity
 //!
@@ -57,6 +60,8 @@
 //!   Circuit Theory*, vol. 1, no. 2, pp. 20–25, 1954.
 //! * D. M. Pozar, *Microwave Engineering*, 4th ed. Wiley, 2012, §4.3, ch. 12.
 
+use std::cmp::Ordering;
+
 use libm::{frexp, scalbn};
 use nalgebra::{DMatrix, SymmetricEigen};
 use num_rational::BigRational;
@@ -71,6 +76,9 @@ pub const DEFAULT_PASSIVITY_TOLERANCE: f64 = 1e-8;
 
 /// Default tolerance on `max |S − Sᵀ|`.
 pub const DEFAULT_RECIPROCITY_TOLERANCE: f64 = 1e-6;
+
+/// Default maximum number of intervals or violating samples retained per check.
+pub const DEFAULT_MAX_VIOLATIONS: usize = 20;
 
 /// A check tolerance must be finite and nonnegative.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -114,6 +122,10 @@ pub struct Dominant {
 /// port excitation that lies closest to it (the lowest such port on a tie), so
 /// that port's entry is real and positive.
 pub fn dominant_singular(matrix: &ComplexMatrix) -> Option<Dominant> {
+    dominant_with_error(matrix).map(|(dominant, _)| dominant)
+}
+
+fn dominant_with_error(matrix: &ComplexMatrix) -> Option<(Dominant, f64)> {
     let n = matrix.nrows();
     if n == 0 || matrix.ncols() != n {
         return None;
@@ -147,7 +159,8 @@ pub fn dominant_singular(matrix: &ComplexMatrix) -> Option<Dominant> {
 
     // Allow for the reconstruction error of both eigenvalues and rounding
     // in the Gram matrix itself.
-    let gap = 2.0 * residual.norm() + f64::EPSILON * square;
+    let reconstruction_error = residual.norm();
+    let gap = 2.0 * reconstruction_error + f64::EPSILON * square;
     // The projector onto the dominant right singular subspace. Each complex
     // dimension appears twice in the real matrix, hence the half.
     let mut projector = ComplexMatrix::zeros(n, n);
@@ -178,11 +191,108 @@ pub fn dominant_singular(matrix: &ComplexMatrix) -> Option<Dominant> {
     if gain > 0.0 {
         output.unscale_mut(gain);
     }
-    Some(Dominant {
-        sigma,
-        input: input.iter().copied().collect(),
-        output: output.iter().copied().collect(),
-    })
+    // Convert the Gram reconstruction residual to singular-value units.
+    // Dot products of length 2n incur O(n ε) componentwise error, with up
+    // to another factor n for the Gram matrix norm and the eigensystem.
+    let sigma_error = if scaled_sigma > 0.0 {
+        (reconstruction_error / scaled_sigma + roundoff * n as f64 * scaled_sigma) * scale
+    } else {
+        0.0
+    };
+    Some((
+        Dominant {
+            sigma,
+            input: input.iter().copied().collect(),
+            output: output.iter().copied().collect(),
+        },
+        sigma_error,
+    ))
+}
+
+/// Compare σmax with a nonnegative bound by testing bound²I − SᴴS.
+/// A positive pivot leaves a Hermitian Schur complement. A zero pivot is
+/// allowed only if its remaining column is zero (every 2×2 principal minor
+/// of a positive semidefinite matrix must be nonnegative).
+fn compare_sigma(gram: &DMatrix<Complex<BigRational>>, bound: f64) -> Ordering {
+    let n = gram.nrows();
+    let mut h = -gram;
+    let square = rational(bound).pow(2);
+    for i in 0..n {
+        h[(i, i)].re += &square;
+    }
+    let mut order = Ordering::Less;
+    for k in 0..n {
+        let pivot = h[(k, k)].re.clone();
+        if pivot.is_negative() {
+            return Ordering::Greater;
+        }
+        if pivot.is_zero() {
+            if (k + 1..n).any(|i| !h[(i, k)].is_zero()) {
+                return Ordering::Greater;
+            }
+            order = Ordering::Equal;
+            continue;
+        }
+        for j in k + 1..n {
+            if h[(j, k)].is_zero() {
+                continue;
+            }
+            let multiplier = h[(j, k)].conj() / &pivot;
+            for i in j..n {
+                let correction = &h[(i, k)] * &multiplier;
+                h[(i, j)] -= correction;
+            }
+        }
+    }
+    order
+}
+
+/// Find the least representable upper bound. Try the estimate and its error
+/// interval first, then bisect representable values. The exact comparisons
+/// keep the bracket valid even if the initial interval was too narrow.
+fn resolved_sigma(matrix: &ComplexMatrix, estimate: f64, error: f64, threshold: f64) -> f64 {
+    let s = exact_matrix(matrix);
+    // Each scattering row contributes an outer product. The semidefinite
+    // test uses only its lower triangle, including for sparse ideal networks.
+    let n = s.nrows();
+    let mut gram = DMatrix::zeros(n, n);
+    for row in s.row_iter() {
+        for i in 0..n {
+            if row[i].is_zero() {
+                continue;
+            }
+            let left = row[i].conj();
+            for j in 0..=i {
+                if !row[j].is_zero() {
+                    gram[(i, j)] += &left * &row[j];
+                }
+            }
+        }
+    }
+    // Nonnegative f64 bit patterns are ordered by value.
+    let mut low = 0u64;
+    let mut high = f64::INFINITY.to_bits();
+    let guesses = [
+        threshold,
+        estimate,
+        estimate.next_down().max(0.0),
+        estimate.next_up(),
+        (estimate - error).max(0.0),
+        estimate + error,
+    ];
+    let mut guesses = guesses.into_iter().map(f64::to_bits);
+    while high - low > 1 {
+        let probe = guesses
+            .find(|&bits| low < bits && bits < high)
+            .unwrap_or_else(|| low + (high - low) / 2);
+        let value = f64::from_bits(probe);
+        match compare_sigma(&gram, value) {
+            Ordering::Greater => low = probe,
+            Ordering::Equal => return value,
+            Ordering::Less => high = probe,
+        }
+    }
+    f64::from_bits(high)
 }
 
 /// A run of consecutive violating samples.
@@ -215,13 +325,33 @@ pub struct Passivity {
     /// Frequency and singular vectors of the violating sample with the largest
     /// `σmax`.
     pub worst: Option<(f64, Dominant)>,
-    /// Violating runs in sample order.
+    /// Total number of violating runs, including omitted runs.
+    pub total_intervals: usize,
+    /// First violating runs in sample order, up to the requested limit.
     pub intervals: Vec<Interval>,
 }
 
+impl Passivity {
+    /// Whether any violating runs were left out of [`Self::intervals`].
+    pub fn intervals_truncated(&self) -> bool {
+        self.intervals.len() < self.total_intervals
+    }
+}
+
 /// Checks `σmax(S) ≤ 1 + tolerance` at every sample.
+/// Retains at most [`DEFAULT_MAX_VIOLATIONS`] violating runs.
 /// Returns [`InvalidTolerance`] for a negative or nonfinite tolerance.
 pub fn passivity(network: &Network, tolerance: f64) -> Result<Passivity, InvalidTolerance> {
+    passivity_with_limit(network, tolerance, DEFAULT_MAX_VIOLATIONS)
+}
+
+/// As [`passivity`], with an explicit limit on the number of stored intervals.
+/// Counts, extrema and the worst excitation cover the entire sweep at any limit.
+pub fn passivity_with_limit(
+    network: &Network,
+    tolerance: f64,
+    max_intervals: usize,
+) -> Result<Passivity, InvalidTolerance> {
     validate_tolerance(tolerance)?;
     let mut report = Passivity {
         passive: true,
@@ -229,42 +359,49 @@ pub fn passivity(network: &Network, tolerance: f64) -> Result<Passivity, Invalid
         violating_samples: 0,
         undetermined_samples: 0,
         worst: None,
+        total_intervals: 0,
         intervals: Vec::new(),
     };
     let mut in_run = false;
+    let threshold = 1.0 + tolerance;
     for (&hertz, matrix) in network.frequencies().iter().zip(network.matrices()) {
-        let Some(dominant) = dominant_singular(matrix) else {
+        let Some((mut dominant, error)) = dominant_with_error(matrix) else {
             report.undetermined_samples += 1;
             report.passive = false;
             in_run = false;
             continue;
         };
+        if (dominant.sigma - threshold).abs() <= error {
+            dominant.sigma = resolved_sigma(matrix, dominant.sigma, error, threshold);
+        }
         let sigma = dominant.sigma;
         if report.max_sigma.is_none_or(|(max, _)| sigma > max) {
             report.max_sigma = Some((sigma, hertz));
         }
-        if sigma <= 1.0 + tolerance {
+        if sigma <= threshold {
             in_run = false;
             continue;
         }
         report.passive = false;
         report.violating_samples += 1;
-        match report.intervals.last_mut() {
-            Some(run) if in_run => {
-                run.stop_hz = hertz;
-                run.samples += 1;
-                if sigma > run.max_sigma {
-                    run.max_sigma = sigma;
-                    run.max_sigma_hz = hertz;
-                }
+        if !in_run {
+            report.total_intervals += 1;
+            if report.intervals.len() < max_intervals {
+                report.intervals.push(Interval {
+                    start_hz: hertz,
+                    stop_hz: hertz,
+                    samples: 1,
+                    max_sigma: sigma,
+                    max_sigma_hz: hertz,
+                });
             }
-            _ => report.intervals.push(Interval {
-                start_hz: hertz,
-                stop_hz: hertz,
-                samples: 1,
-                max_sigma: sigma,
-                max_sigma_hz: hertz,
-            }),
+        } else if let Some(run) = report.intervals.get_mut(report.total_intervals - 1) {
+            run.stop_hz = hertz;
+            run.samples += 1;
+            if sigma > run.max_sigma {
+                run.max_sigma = sigma;
+                run.max_sigma_hz = hertz;
+            }
         }
         in_run = true;
         if report
@@ -296,16 +433,37 @@ pub struct Reciprocity {
     pub reciprocal: bool,
     /// The largest asymmetry of the sweep; `None` for a one-port.
     pub worst: Option<Asymmetry>,
-    /// Each violating sample, in sample order.
+    /// Total number of violating samples, including omitted samples.
+    pub violating_samples: usize,
+    /// First violating samples, in sample order, up to the requested limit.
     pub violations: Vec<Asymmetry>,
 }
 
+impl Reciprocity {
+    /// Whether any violating samples were left out of [`Self::violations`].
+    pub fn violations_truncated(&self) -> bool {
+        self.violations.len() < self.violating_samples
+    }
+}
+
 /// Checks `max |S − Sᵀ| ≤ tolerance` at every sample.
+/// Retains at most [`DEFAULT_MAX_VIOLATIONS`] violating samples.
 /// Returns [`InvalidTolerance`] for a negative or nonfinite tolerance.
 pub fn reciprocity(network: &Network, tolerance: f64) -> Result<Reciprocity, InvalidTolerance> {
+    reciprocity_with_limit(network, tolerance, DEFAULT_MAX_VIOLATIONS)
+}
+
+/// As [`reciprocity`], with an explicit limit on the number of stored samples.
+/// The total and the worst asymmetry cover the entire sweep at any limit.
+pub fn reciprocity_with_limit(
+    network: &Network,
+    tolerance: f64,
+    max_violations: usize,
+) -> Result<Reciprocity, InvalidTolerance> {
     validate_tolerance(tolerance)?;
     let mut worst: Option<Asymmetry> = None;
     let mut violations = Vec::new();
+    let mut violating_samples = 0;
     for (&frequency_hz, s) in network.frequencies().iter().zip(network.matrices()) {
         let mut sample: Option<Asymmetry> = None;
         for i in 0..s.nrows() {
@@ -322,15 +480,19 @@ pub fn reciprocity(network: &Network, tolerance: f64) -> Result<Reciprocity, Inv
         }
         let Some(sample) = sample else { continue };
         if sample.magnitude > tolerance {
-            violations.push(sample);
+            violating_samples += 1;
+            if violations.len() < max_violations {
+                violations.push(sample);
+            }
         }
         if worst.is_none_or(|a| sample.magnitude > a.magnitude) {
             worst = Some(sample);
         }
     }
     Ok(Reciprocity {
-        reciprocal: violations.is_empty(),
+        reciprocal: violating_samples == 0,
         worst,
+        violating_samples,
         violations,
     })
 }
@@ -393,12 +555,12 @@ pub fn two_port_figures(s: &ComplexMatrix) -> Result<TwoPortFigures, NetworkErro
     }
     let (s11, s12, s21, s22) = (s[(0, 0)], s[(0, 1)], s[(1, 0)], s[(1, 1)]);
     let transmission = s12 * s21;
-    let delta = s11 * s22 - transmission;
+    let reflections = s11 * s22;
+    let delta = reflections - transmission;
     let p = transmission.norm();
     let a = 1.0 - s11.norm_sqr();
     let d = 1.0 - s22.norm_sqr();
-    // Factor the reflection terms so a unilateral device has B = a·d.
-    let b = a * d + transmission.norm_sqr() - 2.0 * (s11 * s22 * transmission.conj()).re;
+    let b = a - s22.norm_sqr() + delta.norm_sqr();
     let load = (s22 - delta * s11.conj()).norm() + p;
     let source = (s11 - delta * s22.conj()).norm() + p;
     let u_denominator = b - 2.0 * (s21 * s12.conj()).re;
@@ -406,14 +568,20 @@ pub fn two_port_figures(s: &ComplexMatrix) -> Result<TwoPortFigures, NetworkErro
     // Near cancellation, retain the exact binary input values through the
     // differences that determine stability, K, MAG and Mason's U.
     let loss = f64::EPSILON.sqrt();
-    let scale = 1.0 + s11.norm_sqr() + s22.norm_sqr() + delta.norm_sqr() + 2.0 * p;
-    let sensitive = a.abs() <= loss
+    // Bound the determinant by the sizes of both products before subtraction.
+    let determinant_scale = reflections.norm() + p;
+    let scale = 1.0 + s11.norm_sqr() + s22.norm_sqr() + determinant_scale.powi(2) + 2.0 * p;
+    let u_numerator = (s21 - s12).norm_sqr();
+    let sensitive = !scale.is_finite()
+        || !u_numerator.is_finite()
+        || delta.norm() < loss * determinant_scale
+        || a.abs() <= loss
         || d.abs() <= loss
         || (a - load).abs() <= loss * scale
         || (d - source).abs() <= loss * scale
         || (b - 2.0 * p).abs() <= loss * scale
         || u_denominator.abs() <= loss * scale;
-    let (mu, mu_prime, b, discriminant, u_denominator) =
+    let (mu, mu_prime, delta_magnitude, b, discriminant, u) =
         if sensitive && s.iter().all(|v| v.is_finite()) {
             let exact = exact_matrix(s);
             let (x, y, z, w) = (
@@ -429,32 +597,44 @@ pub fn two_port_figures(s: &ComplexMatrix) -> Result<TwoPortFigures, NetworkErro
             let b = &a + &d - rational(1.0) + determinant.norm_sqr();
             let discriminant = b.pow(2) - rational(4.0) * product.norm_sqr();
             let u_denominator = &b - rational(2.0) * (z * y.conj()).re;
+            let u_numerator = (z - y).norm_sqr();
+            let u = if u_denominator.is_zero() {
+                if u_numerator.is_zero() {
+                    f64::NAN
+                } else {
+                    f64::INFINITY
+                }
+            } else {
+                (u_numerator / u_denominator).to_f64().unwrap()
+            };
             (
                 exact_mu(&a, &(w - &determinant * x.conj()), &product),
                 exact_mu(&d, &(x - &determinant * w.conj()), &product),
+                rounded_complex(&determinant).norm(),
                 b.to_f64().unwrap_or(f64::NAN),
                 discriminant.to_f64().unwrap_or(f64::NAN),
-                u_denominator.to_f64().unwrap_or(f64::NAN),
+                u,
             )
         } else {
             (
                 a / load,
                 d / source,
+                delta.norm(),
                 b,
                 (b - 2.0 * p) * (b + 2.0 * p),
-                u_denominator,
+                u_numerator / u_denominator,
             )
         };
     let unconditionally_stable = mu > 1.0;
     let mag = unconditionally_stable.then(|| 2.0 * s21.norm_sqr() / (b + discriminant.sqrt()));
     Ok(TwoPortFigures {
         k: b / (2.0 * p),
-        delta_magnitude: delta.norm(),
+        delta_magnitude,
         mu,
         mu_prime,
         unconditionally_stable,
         msg: s21.norm() / s12.norm(),
         mag,
-        u: (s21 - s12).norm_sqr() / u_denominator,
+        u,
     })
 }

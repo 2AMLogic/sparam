@@ -99,6 +99,51 @@ fn lists_are_truncated_and_say_so() {
 }
 
 #[test]
+fn zero_list_limits_keep_the_full_sweep_summaries() {
+    // The first two-port is matched, with no feedback. The second is active,
+    // unstable and nonreciprocal, so all three summaries must include it.
+    let file = fixture(
+        "zero-limits.s2p",
+        "1 0 0 0.5 0 0 0 0 0\n2 0 0 2 0 0 0 1.5 0\n",
+    );
+    let json = report(
+        &[
+            "check",
+            "--strict",
+            "--max-violations",
+            "0",
+            "--max-points",
+            "0",
+        ],
+        &file,
+        1,
+    );
+    for (list, total) in [
+        (&json["passivity"]["intervals"], 1),
+        (&json["reciprocity"]["violations"], 2),
+        (&json["stability"]["points"], 2),
+    ] {
+        assert_eq!(
+            *list,
+            json!({"total": total, "truncated": true, "items": []})
+        );
+    }
+    assert_eq!(json["passivity"]["worst_violation"]["frequency_hz"], 2.0);
+    assert_eq!(json["reciprocity"]["worst"]["frequency_hz"], 2.0);
+    assert_eq!(json["stability"]["min_mu"]["frequency_hz"], 2.0);
+    assert_eq!(json["stability"]["samples_not_unconditionally_stable"], 1);
+
+    let inductor = fixture("zero-point-inductor.s1p", "1 0 1\n3 0 -1\n");
+    let json = report(&["inductor", "--max-points", "0"], &inductor, 0);
+    assert_eq!(
+        json["points"],
+        json!({"total": 2, "truncated": true, "items": []})
+    );
+    assert_eq!(json["q_max"]["q"], "inf");
+    assert_eq!(json["srf_hz"], 2.0);
+}
+
+#[test]
 fn undefined_values_are_parseable() {
     // DC, then an open circuit, then a lossless 50 Ω inductive reactance.
     let file = fixture("open.s1p", "0 0 0\n1e9 1 0\n2e9 0 1\n");
@@ -135,6 +180,33 @@ fn strict_sets_the_exit_status() {
     let isolator = fixture("isolator.s2p", "1e9 0 0 0.9 0 0 0 0 0\n");
     report(&["check", "--strict=passivity"], &isolator, 0);
     report(&["check", "--strict"], &isolator, 1);
+}
+
+#[test]
+fn strict_passivity_resolves_both_sides_of_the_tolerance() {
+    let limit = 1.0 + sparam::checks::DEFAULT_PASSIVITY_TOLERANCE;
+    for (n, expected, status) in [(4, limit.next_up(), 1), (3, limit, 0)] {
+        // The uniform 4-port has σ = 4x. The 3-port is x(2I − 11ᵀ)
+        // with eigenvalues 2x, 2x and −x.
+        let mut record = String::from("1e9");
+        for i in 0..n {
+            for j in 0..n {
+                let entry = if n == 4 {
+                    expected / 4.0
+                } else if i == j {
+                    expected / 2.0
+                } else {
+                    -expected / 2.0
+                };
+                record.push_str(&format!(" {entry} 0"));
+            }
+            record.push('\n');
+        }
+        let file = fixture(&format!("threshold.s{n}p"), &record);
+        let json = report(&["check", "--strict=passivity"], &file, status);
+        assert_eq!(json["passivity"]["passive"], status == 0);
+        assert_eq!(json["passivity"]["max_sigma"]["sigma_max"], expected);
+    }
 }
 
 #[test]

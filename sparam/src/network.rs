@@ -248,6 +248,11 @@ pub enum NetworkError {
         /// The offending value.
         value: f64,
     },
+    /// An operation requires a strictly increasing frequency axis.
+    FrequencyOrder {
+        /// Index of the first sample at or below the preceding frequency.
+        sample: usize,
+    },
     /// The number of reference impedances differs from the number of ports.
     ReferenceCount {
         /// One per port.
@@ -399,6 +404,9 @@ impl fmt::Display for NetworkError {
                 f,
                 "frequency sample {sample} is not a finite non-negative number of hertz: {value}"
             ),
+            Self::FrequencyOrder { sample } => {
+                write!(f, "frequency must increase at sample {sample}")
+            }
             Self::ReferenceCount { expected, actual } => write!(
                 f,
                 "expected {}, one per port, but received {actual}",
@@ -1123,14 +1131,68 @@ fn scattering_to_physical_exact(
     rounded_exact(&result, step)
 }
 
+fn rounded_impedance(numerator: ExactComplex, denominator: ExactComplex) -> Option<Complex<f64>> {
+    if denominator.is_zero() {
+        return None;
+    }
+    let z = rounded_complex(&(numerator / denominator));
+    z.is_finite().then_some(z)
+}
+
+/// N / (A + B √r) for a balanced drive with r = R1/R2. The coefficients
+/// are complex rationals. Keeping the radical symbolic preserves zeros in
+/// either impedance component as well as an exactly open drive.
+fn balanced_impedance(
+    numerator: ExactComplex,
+    diagonal: ExactComplex,
+    cross: ExactComplex,
+    ratio: BigRational,
+) -> Option<Complex<f64>> {
+    if cross.is_zero() {
+        return rounded_impedance(numerator, diagonal);
+    }
+    // √(p/q) = √(pq)/q. Detect a rational root exactly before multiplying
+    // by the algebraic conjugate, which could itself be zero in that case.
+    let radicand = ratio.numer() * ratio.denom();
+    let root = radicand.sqrt();
+    if &root * &root == radicand {
+        let t = BigRational::new(root, ratio.denom().clone());
+        return rounded_impedance(numerator, diagonal + cross * t);
+    }
+    let factor = numerator / (&diagonal * &diagonal - &cross * &cross * &ratio);
+    let a = &factor * diagonal;
+    let b = -factor * cross;
+    // Each component is now a + b √r. Bound the irrational square root
+    // between adjacent fixed-point values until both endpoints round alike.
+    // With b ≠ 0 the exact component cannot tie at a rational midpoint.
+    let component = |a: &BigRational, b: &BigRational| {
+        if b.is_zero() {
+            return a.to_f64().unwrap();
+        }
+        let mut bits = 64usize;
+        loop {
+            let floor = (&radicand << (2 * bits)).sqrt();
+            let step = b / (ratio.denom() << bits);
+            let first = a + &step * floor;
+            let last = &first + step;
+            let x = first.to_f64().unwrap();
+            if x.to_bits() == last.to_f64().unwrap().to_bits() {
+                return x;
+            }
+            bits *= 2;
+        }
+    };
+    let z = Complex::new(component(&a.re, &b.re), component(&a.im, &b.im));
+    z.is_finite().then_some(z)
+}
+
 /// The driving-point impedance of a one-port, or of a two-port with port 2
 /// shorted or, if `differential`, under a balanced voltage drive. `Ok(None)`
 /// if the needed matrix does not exist or the driving-point admittance is zero.
 /// The caller checks that the port count suits the drive.
 ///
-/// Each quotient is evaluated in closed form with rational arithmetic and
-/// rounded once, so that roundoff cannot create or destroy a zero in the real
-/// part, the imaginary part or the denominator.
+/// The quotient uses the exact scattering entries and reference impedances.
+/// Only its final real and imaginary components are rounded to `f64`.
 pub(crate) fn driving_point_impedance(
     scattering: &ComplexMatrix,
     references: &[f64],
@@ -1141,36 +1203,30 @@ pub(crate) fn driving_point_impedance(
     let s = exact_matrix(scattering);
     let one = Complex::new(rational(1.0), rational(0.0));
     let reference = rational(references[0]);
-    let (numerator, denominator) = if ports == 1 {
+    if ports == 1 {
         let s11 = &s[(0, 0)];
-        ((&one + s11) * reference, &one - s11)
-    } else {
-        let (s11, s12, s21, s22) = (&s[(0, 0)], &s[(0, 1)], &s[(1, 0)], &s[(1, 1)]);
-        let coupling = s12 * s21;
-        // det(I + S); the admittance matrix does not exist where it is zero.
-        let determinant = (&one + s11) * (&one + s22) - &coupling;
-        if determinant.is_zero() {
-            return Ok(None);
-        }
-        // det(I + S) times the diagonal of (I − S)(I + S)⁻¹.
-        let n11 = (&one - s11) * (&one + s22) + &coupling;
-        if differential {
-            let n22 = (&one + s11) * (&one - s22) + &coupling;
-            // The drive in units of port 1 is (1, −t), t = √(R1/R2). One value
-            // of t serves the cross terms and t², so that its rounding cannot
-            // leak a large common-mode admittance into the differential one.
-            let t = rational(references[0].sqrt()) / rational(references[1].sqrt());
-            let sum = n11 + n22 * (&t * &t) + (s12 + s21) * (t * rational(2.0));
-            (determinant * (reference * rational(4.0)), sum)
-        } else {
-            (determinant * reference, n11)
-        }
-    };
-    if denominator.is_zero() {
+        return Ok(rounded_impedance((&one + s11) * reference, &one - s11));
+    }
+
+    let (s11, s12, s21, s22) = (&s[(0, 0)], &s[(0, 1)], &s[(1, 0)], &s[(1, 1)]);
+    let coupling = s12 * s21;
+    let determinant = (&one + s11) * (&one + s22) - &coupling;
+    if determinant.is_zero() {
         return Ok(None);
     }
-    let impedance = rounded_complex(&(numerator / denominator));
-    Ok(Some(impedance).filter(|z| z.is_finite()))
+    // det(I + S) times the diagonal of (I − S)(I + S)⁻¹.
+    let n11 = (&one - s11) * (&one + s22) + &coupling;
+    if !differential {
+        return Ok(rounded_impedance(determinant * reference, n11));
+    }
+    let n22 = (&one + s11) * (&one - s22) + coupling;
+    let ratio = &reference / rational(references[1]);
+    Ok(balanced_impedance(
+        determinant * (reference * rational(4.0)),
+        n11 + n22 * &ratio,
+        (s12 + s21) * rational(2.0),
+        ratio,
+    ))
 }
 
 fn physical_to_scattering_exact(

@@ -3,8 +3,8 @@
 //! S-parameter expressions.
 
 use sparam::checks::{
-    dominant_singular, passivity, reciprocity, two_port_figures, DEFAULT_PASSIVITY_TOLERANCE,
-    DEFAULT_RECIPROCITY_TOLERANCE,
+    dominant_singular, passivity, passivity_with_limit, reciprocity, reciprocity_with_limit,
+    two_port_figures, DEFAULT_PASSIVITY_TOLERANCE, DEFAULT_RECIPROCITY_TOLERANCE,
 };
 use sparam::network::{s_to_y, z_to_s, Complex, ComplexMatrix, Network};
 
@@ -66,6 +66,75 @@ fn intervals_are_runs_of_consecutive_violating_samples() {
         .map(|i| (i.start_hz, i.stop_hz, i.samples, i.max_sigma_hz))
         .collect();
     assert_eq!(runs, [(1e9, 2e9, 2, 2e9), (4e9, 4e9, 1, 4e9)]);
+}
+
+#[test]
+fn default_diagnostic_lists_are_bounded() {
+    let network = sweep(
+        &[50.0; 2],
+        (0..250)
+            .map(|i| {
+                let mut s = ComplexMatrix::zeros(2, 2);
+                let gain = if i == 248 {
+                    3.0
+                } else if i % 2 == 0 {
+                    2.0
+                } else {
+                    0.5
+                };
+                s[(1, 0)] = c(gain, 0.0);
+                s
+            })
+            .collect(),
+    );
+    let pass = passivity(&network, 0.0).unwrap();
+    let reciprocal = reciprocity(&network, 0.0).unwrap();
+    assert_eq!(pass.violating_samples, 125);
+    assert_eq!(pass.total_intervals, 125);
+    assert!(pass.intervals_truncated());
+    assert_eq!(pass.intervals.len(), 20);
+    assert_eq!(reciprocal.violating_samples, 250);
+    assert!(reciprocal.violations_truncated());
+    assert_eq!(reciprocal.violations.len(), 20);
+    for limit in [0, 1, 125, 250] {
+        let pass = passivity_with_limit(&network, 0.0, limit).unwrap();
+        let reciprocal = reciprocity_with_limit(&network, 0.0, limit).unwrap();
+        assert!(!pass.passive && !reciprocal.reciprocal);
+        assert_eq!(pass.violating_samples, 125);
+        assert_eq!(pass.total_intervals, 125);
+        assert_eq!(pass.intervals.len(), limit.min(125));
+        assert_eq!(pass.intervals_truncated(), limit < 125);
+        assert_eq!(pass.max_sigma, Some((3.0, 249e9)));
+        assert_eq!(pass.worst.unwrap().0, 249e9);
+        assert_eq!(reciprocal.violating_samples, 250);
+        assert_eq!(reciprocal.violations.len(), limit);
+        assert_eq!(reciprocal.violations_truncated(), limit < 250);
+        assert_eq!(reciprocal.worst.unwrap().frequency_hz, 249e9);
+    }
+}
+
+#[test]
+fn an_omitted_interval_cannot_extend_a_retained_interval() {
+    let samples = [2.0, 3.0, 0.5, 4.0, 5.0].map(|x| matrix(1, &[c(x, 0.0)]));
+    let report = passivity_with_limit(&sweep(&[50.0], samples.to_vec()), 0.0, 1).unwrap();
+    assert_eq!((report.violating_samples, report.total_intervals), (4, 2));
+    let run = report.intervals[0];
+    assert_eq!(
+        (run.start_hz, run.stop_hz, run.samples, run.max_sigma),
+        (1e9, 2e9, 2, 3.0)
+    );
+    assert_eq!(report.max_sigma, Some((5.0, 5e9)));
+}
+
+#[test]
+fn strict_passivity_detects_a_sub_ulp_complex_gain_excess() {
+    // σ² = 1 + 2⁻⁸⁰. In I − SᴴS a zero diagonal has a nonzero off-diagonal.
+    let mut s = ComplexMatrix::zeros(2, 2);
+    s[(0, 0)] = c(1.0, 0.0);
+    s[(0, 1)] = c(0.0, 2.0_f64.powi(-40));
+    let report = passivity(&sweep(&[50.0; 2], vec![s]), 0.0).unwrap();
+    assert!(!report.passive);
+    assert_eq!(report.max_sigma, Some((1.0_f64.next_up(), 1e9)));
 }
 
 #[test]
@@ -328,4 +397,13 @@ fn nearly_lossless_unilateral_device_has_finite_gain() {
 #[test]
 fn two_port_figures_need_two_ports() {
     assert!(two_port_figures(&ComplexMatrix::zeros(3, 3)).is_err());
+}
+
+#[test]
+fn mason_gain_for_a_large_rank_one_two_port() {
+    // Δ = 0, B = 1 − 2x² and 2 Re(S21 S12*) = −2x². U has denominator 1.
+    for x in [1e5, 1e10] {
+        let s = matrix(2, &[x, -x, x, -x].map(Complex::from));
+        assert_eq!(two_port_figures(&s).unwrap().u, 4.0 * x * x);
+    }
 }
