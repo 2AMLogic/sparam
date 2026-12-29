@@ -4,7 +4,9 @@
 //!
 //! [`crate::passivity::verify_scattering_passivity`] checks a scattering fit
 //! from DC to infinity. [`crate::passivity::enforce_scattering_passivity`]
-//! repairs a violating scattering fit. [`crate::spice`] emits admittance models.
+//! repairs a violating scattering fit. To emit a verified passive fit as a
+//! SPICE subcircuit, use [`crate::spice::emit_scattering_subcircuit`] for a
+//! scattering model or [`crate::spice::emit_subcircuit`] for an admittance model.
 //!
 //! # Model
 //!

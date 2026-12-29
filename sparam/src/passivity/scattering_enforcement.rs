@@ -163,6 +163,7 @@ impl ScatteringEnforcementResult {
 ///
 /// ```
 /// use sparam::passivity::{enforce_scattering_passivity, Verdict};
+/// use sparam::spice::emit_scattering_subcircuit;
 /// use sparam::vecfit::{RationalScattering, RealMatrix};
 ///
 /// let input = RationalScattering::new(vec![], vec![],
@@ -170,6 +171,8 @@ impl ScatteringEnforcementResult {
 /// let repaired = enforce_scattering_passivity(&input, &[0.0, 1e9], 8)?;
 /// assert_eq!(repaired.report.verdict, Verdict::Passive);
 /// assert!((repaired.max_sample_change - 0.01).abs() < 1e-12);
+/// let netlist = emit_scattering_subcircuit(&repaired.model, "one_port")?;
+/// assert_eq!(netlist.lines().next(), Some(".SUBCKT one_port p1 ref"));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn enforce_scattering_passivity(

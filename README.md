@@ -5,9 +5,9 @@ Touchstone (`.sNp`) S-parameter networks.
 
 **Status: early library, not released.** You can read and write Touchstone 1.x
 files, convert and combine networks, fit and verify rational scattering and
-admittance models, emit verified passive admittance models as SPICE subcircuits,
-check sampled data for passivity, reciprocity and causality, and report two-port
-stability and inductor figures as JSON.
+admittance models, emit verified passive models of either kind as SPICE
+subcircuits, check sampled data for passivity, reciprocity and causality, and
+report two-port stability and inductor figures as JSON.
 
 ## Status
 
@@ -30,7 +30,7 @@ The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
 | `causality` | Kramers-Kronig residual of sampled data |
 | `trl` | Two-port thru-reflect-line and multiline calibration, fixture de-embedding and line propagation constant |
 | `time_domain` | Unwrapped phase, group delay, windowed impulse and step responses, reflection TDR impedance |
-| `spice` | SPICE subcircuits from verified passive admittance models |
+| `spice` | SPICE subcircuits from verified passive admittance and scattering models |
 | `checks` | Passivity and reciprocity of sampled data; two-port `K`, `mu`, `mu'`, `\|Delta\|`, MSG, MAG and Mason's `U` |
 | `passives` | Inductor `L(f)`, `R(f)`, `Q(f)`, `Q_max` and self-resonant frequency, single-ended or differential |
 
@@ -99,7 +99,8 @@ increasing sample frequencies for resonance interpolation.
   Frobenius response change on the supplied frequencies. An empty frequency
   slice skips that measurement. Each update requires continuous verification.
   The cap is 1 to 64 updates and the verifier's pencil order limit is 600.
-  SPICE emission takes verified passive admittance models.
+- The [SPICE emitters](#the-spice-subcircuit-check) verify passivity before
+  writing an admittance or scattering model as a subcircuit.
 - Passivity verification and repair have size and conditioning limits: see
   `MAX_STATES`, `MAX_POLE_SPREAD` and `MAX_WORKING_SET_BYTES`.
 - There is no release. The workspace version is `0.0.0`, so depend on the Git
@@ -182,13 +183,18 @@ available and print `SKIPPED` on stderr.
 
 ### The SPICE subcircuit check
 
-`sparam::spice::emit_subcircuit` writes a verified passive admittance model as
-a `.SUBCKT` of `R`, `C` and `G` elements; the module documentation states the
-supported models, the pin order and the realization.
+`sparam::spice::emit_subcircuit` takes a rational admittance model and
+`sparam::spice::emit_scattering_subcircuit` takes a rational scattering model.
+Each verifies passivity before writing `.SUBCKT <name> p1 … pN ref` using
+only `R`, `C` and linear `G` elements. The scattering circuit uses the
+model's real power waves and per-port references directly, including for an
+ideal through, short or open.
+
 [`sparam/tests/spice_synthesis.rs`](sparam/tests/spice_synthesis.rs) solves the
 emitted text by nodal analysis, and runs AC and terminated-step decks in
-`ngspice` when it is installed. The terminations, time windows, bounds and
-tolerances are in the header of that file.
+`ngspice` when it is installed. Scattering tests drive each pin in turn
+through its reference impedance and terminate the other pins in theirs.
+The test header gives the time windows, voltage bounds and tolerances.
 
 ```sh
 SPARAM_REQUIRE_NGSPICE=1 cargo test -p sparam --test spice_synthesis
