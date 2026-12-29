@@ -1,6 +1,6 @@
 """Run scikit-rf as an external oracle for the tests of sparam.
 
-Usage: scikit_rf_oracle.py {convert|connect|innerconnect|interpolate|fit} < request > response
+Usage: scikit_rf_oracle.py {convert|connect|innerconnect|interpolate|fit|noise} < request > response
 
 Requests and responses are whitespace-separated text. A matrix is N*N
 "real imaginary" pairs in row-major order, rows being response ports.
@@ -30,6 +30,16 @@ matrices of every record in order.
 fit: one record of admittance samples
     N SAMPLES REAL_POLES POLE_PAIRS  z0[N]  frequency_hz[SAMPLES]  matrix[SAMPLES]
 The response holds the fitted admittance matrix at every sample frequency.
+
+noise: any number of records
+    SAMPLES SOURCES  frequency_hz[SAMPLES]
+    two noisy two-ports A and B, each z0[2] matrix[SAMPLES] and then
+    (nfmin_db gamma_opt_re gamma_opt_im rn_ohms)[SAMPLES]
+    new_z0[2]  (source_re source_im)[SOURCES], source impedances in ohms
+The response holds, for A renormalized to new_z0 and then for the cascade of
+A and B: per sample nfmin_db, gamma_opt_re, gamma_opt_im and rn_ohms, then the
+linear noise factor of every source (all samples of one source together). The
+cascade is followed by its SAMPLES scattering matrices.
 
 The wave convention is s_def="power" (Kurokawa power waves) with one real
 reference impedance per port.
@@ -197,10 +207,52 @@ def fit(tokens):
     write(response)
 
 
+def noise(tokens):
+    while not tokens.done():
+        samples, sources = tokens.integers(2)
+        hz = tokens.reals(samples)
+        frequency = skrf.Frequency.from_f(hz, unit="hz")
+
+        def network():
+            z0 = tokens.reals(2)
+            net = skrf.Network(
+                f=hz, f_unit="hz", s=tokens.matrices(samples, 2), z0=z0, s_def=S_DEF
+            )
+            rows = tokens.reals(4 * samples).reshape(samples, 4)
+            net.set_noise_a(
+                frequency,
+                nfmin_db=rows[:, 0],
+                gamma_opt=rows[:, 1] + 1j * rows[:, 2],
+                rn=rows[:, 3],
+            )
+            return net
+
+        a = network()
+        b = network()
+        new_z0 = tokens.reals(2)
+        pairs = tokens.reals(2 * sources).reshape(sources, 2)
+        renormalized = a.copy()
+        renormalized.renormalize(new_z0, s_def=S_DEF)
+        cascade = skrf.network.connect(a, 1, b, 0)
+        for net in (renormalized, cascade):
+            rows = zip(net.nfmin_db, net.g_opt, net.rn)
+            for nfmin_db, gamma, rn in rows:
+                print(*(float(v) for v in (nfmin_db, gamma.real, gamma.imag, rn)))
+            for re, im in pairs:
+                print(*(float(v) for v in np.real(net.nf(complex(re, im)))))
+        write(cascade.s)
+
+
 if __name__ == "__main__":
     mode = sys.argv[1]
     tokens = Tokens(sys.stdin.read())
     if mode in ("connect", "innerconnect"):
         connection(tokens, inner=(mode == "innerconnect"))
     else:
-        {"convert": convert, "interpolate": interpolate, "fit": fit}[mode](tokens)
+        modes = {
+            "convert": convert,
+            "interpolate": interpolate,
+            "fit": fit,
+            "noise": noise,
+        }
+        modes[mode](tokens)
