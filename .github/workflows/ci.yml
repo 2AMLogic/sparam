@@ -93,6 +93,14 @@ jobs:
           cargo test --locked --doc
           cargo run --locked --example read_touchstone
 
+  windows-cli:
+    name: deembed outputs (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked -p sparam --test cli deembed_
+
   msrv:
     name: msrv
     runs-on: ubuntu-24.04

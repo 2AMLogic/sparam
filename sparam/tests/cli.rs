@@ -1,14 +1,27 @@
-//! The `sparam` binary: its reports, bounds and exit status.
+//! The `sparam` binary: its reports, outputs, bounds and exit status.
+
+mod common;
+#[path = "common/deembed_fixture.rs"]
+mod deembed_fixture;
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+use common::deck::scratch_directory;
 use num_rational::BigRational;
 use serde_json::{json, Value};
+use sparam::network::Network;
+use sparam::touchstone::{read_file, write_file, WriteOptions};
 
 /// Writes a fixture of hertz, real/imaginary, 50 Ω data.
 fn fixture(name: &str, records: &str) -> PathBuf {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    write_fixture(
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name),
+        records,
+    )
+}
+
+fn write_fixture(path: PathBuf, records: &str) -> PathBuf {
     std::fs::write(&path, format!("# Hz S RI R 50\n{records}")).unwrap();
     path
 }
@@ -548,4 +561,501 @@ fn a_file_name_need_not_be_utf8() {
     std::fs::write(&file, "# Hz S RI R 50\n1e9 0 0\n").unwrap();
     assert_eq!(report(&["check"], &file, 0)["ports"], json!(1));
     assert_eq!(report(&["inductor"], &file, 0)["samples"], json!(1));
+}
+
+/// Runs `sparam deembed`; flags come with their paths.
+fn deembed(method: &str, flags: &[(&str, &PathBuf)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sparam"));
+    command.args(["deembed", "--method", method]);
+    for (flag, path) in flags {
+        command.arg(flag).arg(path);
+    }
+    command.output().unwrap()
+}
+
+fn save(path: PathBuf, network: &Network) -> PathBuf {
+    write_file(&path, &network.clone().into(), WriteOptions::default()).unwrap();
+    path
+}
+
+#[test]
+fn deembed_writes_the_dut_and_an_optional_report() {
+    let directory = scratch_directory("deembed_cli");
+    // A sweep writes several independent output pairs into one directory.
+    std::thread::scope(|scope| {
+        for fixture in deembed_fixture::fixtures() {
+            let directory = &directory;
+            scope.spawn(move || check_deembed_outputs(directory, fixture));
+        }
+    });
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+fn check_deembed_outputs(directory: &std::path::Path, fixture: deembed_fixture::Fixture) {
+    let method = fixture.method;
+    let dut = save(
+        directory.join(format!("{method}-meas.s2p")),
+        &fixture.measured,
+    );
+    // One standard is re-encoded at other references.
+    let open = fixture.open.as_ref().map(|open| {
+        let open = open.renormalize(&[25.0, 110.0]).unwrap();
+        save(directory.join(format!("{method}-open.s2p")), &open)
+    });
+    let short = fixture
+        .short
+        .as_ref()
+        .map(|short| save(directory.join(format!("{method}-short.s2p")), short));
+    let output = directory.join(format!("{method}-dut.s2p"));
+    let report = directory.join(format!("{method}-report.json"));
+    let mut flags = vec![("--dut", &dut), ("-o", &output)];
+    flags.extend(open.as_ref().map(|path| ("--open", path)));
+    flags.extend(short.as_ref().map(|path| ("--short", path)));
+
+    let run = deembed(method, &flags);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert!(run.stdout.is_empty() && !report.exists());
+
+    // Both files may already contain a longer result.
+    let previous = vec![b'x'; std::fs::metadata(&output).unwrap().len() as usize + 512];
+    std::fs::write(&output, &previous).unwrap();
+    std::fs::write(&report, &previous).unwrap();
+    flags.push(("--json", &report));
+    let run = deembed(method, &flags);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let json: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!(
+        json,
+        json!({
+            "schema_version": 1,
+            "command": "deembed",
+            "method": method,
+            "ports": 2,
+            "samples": 5,
+        })
+    );
+
+    let corrected = read_file(&output, None).unwrap().network;
+    assert_eq!(
+        corrected.reference_impedances(),
+        deembed_fixture::REFERENCES
+    );
+    assert_eq!(corrected.frequencies(), deembed_fixture::FREQUENCIES);
+    let y = corrected.to_admittance().unwrap();
+    for (y, &f) in y.matrices().iter().zip(&deembed_fixture::FREQUENCIES) {
+        let expected = deembed_fixture::dut_y(f);
+        for (a, e) in y.iter().zip(expected.iter()) {
+            assert!((*a - *e).norm() <= 1e-10 * e.norm(), "{method}: {a} {e}");
+        }
+    }
+}
+
+#[test]
+fn deembed_drops_noise() {
+    let directory = scratch_directory("deembed_cli");
+    let records = "1e9 0.5 0 3 0 0.1 0 0.4 0\n2e9 0.5 0 2.5 0 0.1 0 0.4 0\n";
+    let noisy = write_fixture(
+        directory.join("noisy.s2p"),
+        &format!("{records}1e9 1.0 0.3 20 0.2\n2e9 1.2 0.3 30 0.2\n"),
+    );
+    assert!(!read_file(&noisy, None).unwrap().noise.is_empty());
+    let open = write_fixture(
+        directory.join("thin-open.s2p"),
+        "1e9 1 0 0 0 0 0 1 0\n2e9 1 0 0 0 0 0 1 0\n",
+    );
+    let output = directory.join("quiet.s2p");
+    let run = deembed(
+        "open",
+        &[("--dut", &noisy), ("--open", &open), ("-o", &output)],
+    );
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert!(read_file(&output, None).unwrap().noise.is_empty());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn deembed_failures_write_nothing_and_say_why() {
+    let directory = scratch_directory("deembed_cli");
+    let dut = write_fixture(directory.join("bad-dut.s2p"), AMPLIFIER);
+    let missing = directory.join("does-not-exist.s2p");
+    let grid = write_fixture(directory.join("bad-grid.s2p"), "1e9 0 0 0 0 0 0 0 0\n");
+    let output = directory.join("never-written.s2p");
+    let base = [("--dut", &dut), ("-o", &output)];
+    let fails = |method: &str, extra: &[(&str, &PathBuf)], message: &str| {
+        let run = deembed(method, &[&base[..], extra].concat());
+        assert_eq!(run.status.code(), Some(2), "{run:?}");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(stderr.contains(message), "{method}: {stderr}");
+        assert!(!output.exists());
+    };
+    let (open, short) = (("--open", &dut), ("--short", &dut));
+    fails("open", &[], "needs --open");
+    fails("short", &[], "needs --short");
+    for method in ["open-short", "short-open"] {
+        fails(method, &[open], "needs --short");
+        fails(method, &[short], "needs --open");
+        fails(method, &[("--open", &missing), short], "does-not-exist.s2p");
+        fails(method, &[open, ("--short", &missing)], "does-not-exist.s2p");
+    }
+    fails("open", &[open, short], "does not use --short");
+    fails("short", &[open, short], "does not use --open");
+    fails("open", &[("--open", &missing)], "does-not-exist.s2p");
+    fails("short", &[("--short", &missing)], "does-not-exist.s2p");
+    fails(
+        "open",
+        &[("--open", &grid)],
+        "frequencies of the open standard",
+    );
+    fails(
+        "open-short",
+        &[open, short],
+        "corrected measurement at frequency sample 0",
+    );
+    fails("thru", &[], "unknown method");
+    fails("open", &[open, open], "more than once");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn deembed_output_must_be_named_s2p() {
+    let directory = scratch_directory("deembed_cli");
+    let open = write_fixture(
+        directory.join("named-open.s2p"),
+        "1e9 1 0 0 0 0 0 1 0\n2e9 1 0 0 0 0 0 1 0\n",
+    );
+    let dut = write_fixture(directory.join("named-dut.s2p"), AMPLIFIER);
+    let run = |output: &PathBuf| {
+        deembed(
+            "open",
+            &[("--dut", &dut), ("--open", &open), ("-o", output)],
+        )
+    };
+    for name in [
+        "corrected.ts",
+        "corrected.s3p",
+        "corrected.s02p",
+        "corrected",
+    ] {
+        let output = directory.join(name);
+        let run = run(&output);
+        assert_eq!(run.status.code(), Some(2), "{name}: {run:?}");
+        assert!(String::from_utf8_lossy(&run.stderr).contains("end in .s2p"));
+        assert!(!output.exists());
+    }
+    let output = directory.join("corrected-upper.S2P");
+    let run = run(&output);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert_eq!(read_file(&output, None).unwrap().network.port_count(), 2);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn deembed_rejects_one_file_for_both_outputs() {
+    let directory = scratch_directory("deembed_cli");
+    std::fs::create_dir_all(directory.join("sub")).unwrap();
+    let dut = write_fixture(directory.join("alias-dut.s2p"), AMPLIFIER);
+    let open = write_fixture(
+        directory.join("alias-open.s2p"),
+        "1e9 1 0 0 0 0 0 1 0\n2e9 1 0 0 0 0 0 1 0\n",
+    );
+    let run = |output: &PathBuf, json: &PathBuf| {
+        deembed(
+            "open",
+            &[
+                ("--dut", &dut),
+                ("--open", &open),
+                ("-o", output),
+                ("--json", json),
+            ],
+        )
+    };
+    let fails = |output: &PathBuf, json: &PathBuf| {
+        let run = run(output, json);
+        assert_eq!(run.status.code(), Some(2), "{json:?}: {run:?}");
+        assert!(String::from_utf8_lossy(&run.stderr).contains("same file"));
+    };
+
+    // Other spellings of a file that does not exist yet.
+    let new = directory.join("new.s2p");
+    for json in [
+        new.clone(),
+        directory.join("./new.s2p"),
+        directory.join("sub/../new.s2p"),
+    ] {
+        fails(&new, &json);
+        assert!(!new.exists());
+    }
+
+    // Aliases of an existing file, which keeps its contents.
+    let kept = directory.join("kept.s2p");
+    std::fs::write(&kept, "kept").unwrap();
+    let hard = directory.join("hard.json");
+    std::fs::hard_link(&kept, &hard).unwrap();
+    for json in [directory.join("./kept.s2p"), hard] {
+        fails(&kept, &json);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept");
+    }
+
+    // Check the rules of the actual volume. Both names start out absent.
+    let upper = directory.join("NEW.S2P");
+    if directory.join("KEPT.S2P").try_exists().unwrap() {
+        fails(&new, &upper);
+        assert!(!new.exists());
+    } else {
+        let run = run(&new, &upper);
+        assert_eq!(run.status.code(), Some(0), "{run:?}");
+        assert_eq!(read_file(&new, None).unwrap().network.port_count(), 2);
+        let report: Value = serde_json::from_slice(&std::fs::read(&upper).unwrap()).unwrap();
+        assert_eq!(report["command"], "deembed");
+        std::fs::remove_file(&new).unwrap();
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let soft = directory.join("soft.json");
+        symlink(&kept, &soft).unwrap();
+        fails(&kept, &soft);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept");
+
+        let dangling = directory.join("dangling.s2p");
+        symlink("new.s2p", &dangling).unwrap();
+        fails(&new, &dangling);
+        fails(&dangling, &new);
+        assert!(!new.exists());
+        assert!(dangling.is_symlink());
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn deembed_preserves_outputs_when_the_report_cannot_be_opened() {
+    let directory = scratch_directory("deembed_cli");
+    let dut = write_fixture(directory.join("report-error-dut.s2p"), AMPLIFIER);
+    let output = directory.join("network.s2p");
+    let report = directory.join("absent-dir/report.json");
+    let run = || {
+        deembed(
+            "open",
+            &[
+                ("--dut", &dut),
+                ("--open", &dut),
+                ("-o", &output),
+                ("--json", &report),
+            ],
+        )
+    };
+
+    let failed = run();
+    assert_eq!(failed.status.code(), Some(2), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("report.json"));
+    assert!(!output.exists());
+
+    let previous = std::fs::read(&dut).unwrap();
+    std::fs::write(&output, &previous).unwrap();
+    let failed = run();
+    assert_eq!(failed.status.code(), Some(2), "{failed:?}");
+    assert_eq!(std::fs::read(&output).unwrap(), previous);
+    assert!(!report.exists());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A file size limit fails a write after its destination has been opened.
+#[cfg(unix)]
+#[test]
+fn deembed_preserves_outputs_when_a_write_fails() {
+    let directory = scratch_directory("deembed_cli");
+    let dut = write_fixture(directory.join("write-error-dut.s2p"), AMPLIFIER);
+    let output = directory.join("network.s2p");
+    let report = directory.join("report.json");
+    let run = |json: &std::path::Path, limit: &str| {
+        Command::new("sh")
+            .args(["-c", &format!("trap '' XFSZ; {limit} exec \"$@\""), "sh"])
+            .arg(env!("CARGO_BIN_EXE_sparam"))
+            .args(["deembed", "--method", "open", "--dut"])
+            .arg(&dut)
+            .arg("--open")
+            .arg(&dut)
+            .arg("-o")
+            .arg(&output)
+            .arg("--json")
+            .arg(json)
+            .output()
+            .unwrap()
+    };
+    let fails = |json: &std::path::Path, limit: &str, files: usize| {
+        let failed = run(json, limit);
+        assert_eq!(failed.status.code(), Some(2), "{failed:?}");
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("cannot write"));
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), files);
+    };
+
+    fails(&report, "ulimit -f 0;", 1);
+    std::fs::write(&output, "old network").unwrap();
+    std::fs::write(&report, "old report").unwrap();
+    let kept = || {
+        assert_eq!(std::fs::read(&output).unwrap(), b"old network");
+        assert_eq!(std::fs::read(&report).unwrap(), b"old report");
+    };
+    fails(&report, "ulimit -f 0;", 3);
+    kept();
+    // The report fails after the network has been written in full.
+    #[cfg(target_os = "linux")]
+    {
+        fails(std::path::Path::new("/dev/full"), "", 3);
+        kept();
+        let piped = run(std::path::Path::new("/dev/stdout"), "");
+        assert_eq!(piped.status.code(), Some(0), "{piped:?}");
+        let json: Value = serde_json::from_slice(&piped.stdout).unwrap();
+        assert_eq!(json["command"], "deembed");
+    }
+
+    // A device still takes the report, and a success leaves nothing behind.
+    let done = run(std::path::Path::new("/dev/null"), "");
+    assert_eq!(done.status.code(), Some(0), "{done:?}");
+    assert_eq!(read_file(&output, None).unwrap().network.port_count(), 2);
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 3);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// `sparam deembed --method open` with `dut` as its own standard.
+#[cfg(unix)]
+fn deembed_to(dut: &PathBuf, output: &PathBuf, json: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sparam"));
+    command
+        .args(["deembed", "--method", "open", "--dut"])
+        .arg(dut)
+        .arg("--open")
+        .arg(dut)
+        .arg("-o")
+        .arg(output)
+        .args(["--json", json]);
+    command
+}
+
+#[cfg(unix)]
+#[test]
+fn deembed_writes_inherited_descriptors_through_the_callers_handle() {
+    use std::io::{Read as _, Seek as _, Write as _};
+    use std::process::Stdio;
+
+    let directory = scratch_directory("deembed_cli");
+    let dut = write_fixture(directory.join("stream-dut.s2p"), AMPLIFIER);
+    let output = directory.join("network.s2p");
+    let command_of = |report: &str| {
+        let json: Value = serde_json::from_str(report).unwrap();
+        assert_eq!(json["command"], "deembed", "{report}");
+    };
+
+    let piped = deembed_to(&dut, &output, "/dev/stdout").output().unwrap();
+    assert_eq!(piped.status.code(), Some(0), "{piped:?}");
+    command_of(std::str::from_utf8(&piped.stdout).unwrap());
+
+    // A regular file, read back through the handle the command inherited, both
+    // named and already unlinked.
+    let captured = directory.join("captured");
+    for unlinked in [false, true] {
+        for stream in ["/dev/stdout", "/dev/fd/1"] {
+            let mut file = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&captured)
+                .unwrap();
+            file.write_all(b"before\n").unwrap();
+            if unlinked {
+                std::fs::remove_file(&captured).unwrap();
+            }
+            let run = deembed_to(&dut, &output, stream)
+                .stdout(Stdio::from(file.try_clone().unwrap()))
+                .output()
+                .unwrap();
+            assert_eq!(run.status.code(), Some(0), "{run:?}");
+            file.write_all(b"after\n").unwrap();
+            file.rewind().unwrap();
+            let mut text = String::new();
+            file.read_to_string(&mut text).unwrap();
+            let report = text.strip_prefix("before\n").unwrap();
+            command_of(report.strip_suffix("after\n").unwrap());
+        }
+    }
+
+    // A descriptor above 2, in append mode.
+    std::fs::write(&captured, "before\n").unwrap();
+    let run = Command::new("sh")
+        .args(["-c", "exec \"$@\" 3>>captured", "sh"])
+        .arg(env!("CARGO_BIN_EXE_sparam"))
+        .args(["deembed", "--method", "open", "--dut"])
+        .arg(&dut)
+        .arg("--open")
+        .arg(&dut)
+        .args(["-o", "network.s2p", "--json", "/dev/fd/3"])
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let text = std::fs::read_to_string(&captured).unwrap();
+    command_of(text.strip_prefix("before\n").unwrap());
+
+    // The stream and the network are still refused as one file.
+    std::fs::write(&output, "kept").unwrap();
+    let file = std::fs::File::options().append(true).open(&output).unwrap();
+    let run = deembed_to(&dut, &output, "/dev/stdout")
+        .stdout(Stdio::from(file))
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(2), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("same file"));
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "kept");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A report FIFO with no reader yet holds the command in preparation.
+#[cfg(unix)]
+#[test]
+fn deembed_leaves_the_output_path_alone_until_publication() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Stdio;
+
+    let directory = scratch_directory("deembed_cli");
+    let dut = write_fixture(directory.join("wait-dut.s2p"), AMPLIFIER);
+    let output = directory.join("network.s2p");
+    let lock = directory.join(".sparam-publish.network.s2p");
+    // A shared staging root another user created would not be writable.
+    let foreign = directory.join(".sparam-publish");
+    std::fs::create_dir(&foreign).unwrap();
+    std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    for (fifo, previous) in [("new.fifo", None), ("existing.fifo", Some("previous"))] {
+        // A FIFO each: a process another test is spawning can briefly hold the
+        // last one's read end, and the command would then not wait.
+        let fifo = directory.join(fifo);
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        match previous {
+            Some(text) => std::fs::write(&output, text).unwrap(),
+            None => assert!(!output.exists()),
+        }
+        let mut child = deembed_to(&dut, &output, fifo.to_str().unwrap())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        while !lock.exists() {
+            assert!(child.try_wait().unwrap().is_none(), "exited early");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(std::fs::read_to_string(&output).ok().as_deref(), previous);
+        let report: Value = serde_json::from_slice(&std::fs::read(&fifo).unwrap()).unwrap();
+        assert_eq!(report["command"], "deembed");
+        let run = child.wait_with_output().unwrap();
+        assert_eq!(run.status.code(), Some(0), "{run:?}");
+        assert_eq!(read_file(&output, None).unwrap().network.port_count(), 2);
+        assert!(!lock.exists());
+    }
+    std::fs::remove_dir_all(directory).unwrap();
 }

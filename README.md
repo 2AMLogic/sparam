@@ -16,7 +16,7 @@ JSON. `sparam fit` turns a Touchstone file into a passive SPICE subcircuit.
 
 The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
 [command line](#command-line) reports the `checks` and `passives` results and
-runs the fit-to-SPICE chain.
+runs the `deembed` and `fit` commands.
 
 | Module | Provides |
 |---|---|
@@ -31,6 +31,7 @@ runs the fit-to-SPICE chain.
 | `passivity` | Continuous-frequency passivity verification and repair of fitted admittance and scattering models |
 | `causality` | Kramers-Kronig residual of sampled data |
 | `trl` | Two-port thru-reflect-line and multiline calibration, fixture de-embedding and line propagation constant |
+| `deembed` | Open, short, open-short and short-open de-embedding of lumped two-port fixtures |
 | `time_domain` | Unwrapped phase, group delay, windowed impulse and step responses, reflection TDR impedance |
 | `spice` | SPICE subcircuits from verified passive admittance and scattering models |
 | `checks` | Passivity and reciprocity of sampled data; two-port `K`, `mu`, `mu'`, `\|Delta\|`, MSG, MAG and Mason's `U` |
@@ -43,6 +44,8 @@ cargo run -p sparam -- check amplifier.s2p
 cargo run -p sparam -- inductor spiral.s2p --mode diff
 cargo run -p sparam -- pi spiral.s2p
 cargo run -p sparam -- transformer coupled.s2p
+cargo run -p sparam -- deembed --method open-short --dut meas.s2p \
+    --open open.s2p --short short.s2p -o dut.s2p --json report.json
 cargo run -p sparam -- fit spiral.s2p -o spiral.sp --report spiral.json
 ```
 
@@ -64,6 +67,42 @@ options; the [`checks`](sparam/src/checks.rs) and
 [`passives`](sparam/src/passives.rs) module documentation states the formulas
 and how undefined values are reported; the latter also gives the Π-model
 conditioning metric, Q terminations and resonance convention.
+
+`deembed` removes lumped pad and lead parasitics from a measured two-port.
+With `Y` in siemens and `Z` in ohms, and `m`, `o`, `s` the measurement, open and
+short:
+
+| `--method` | Standards | Fixture assumed, from the probes to the DUT | Corrected DUT |
+|---|---|---|---|
+| `open` | `--open` | shunt | `Y = Ym − Yo` |
+| `short` | `--short` | series | `Z = Zm − Zs` |
+| `open-short` | both | shunt, then series | `Z = (Ym − Yo)⁻¹ − (Ys − Yo)⁻¹` |
+| `short-open` | both | series, then shunt | `Y = (Zm − Zs)⁻¹ − (Zo − Zs)⁻¹` |
+
+The open standard leaves the DUT plane empty; the short shorts both DUT
+terminals to ground. All inputs are two-ports on exactly the same frequencies,
+each with its own real positive per-port references. The `-o` file is
+Touchstone 1.x, so its name must end in `.s2p` (case-insensitive). The output has the
+references of `--dut` and no noise data; noise is not de-embedded. The optional
+`--json` report holds `schema_version` (1), `command` (`deembed`), `method`,
+`ports` and `samples`. A missing or unused standard, an unreadable file, a
+singular correction, another `-o` extension, or `-o` and `--json` paths that
+reach one file (including through links) exits with status 2.
+
+Output files are staged beside their destinations and renamed into place, so a
+failed write leaves the previous files as they were. This needs a writable
+output directory, and another name hard-linked to an output keeps the old
+contents. A symbolic link is followed. A reader of an output path sees the
+previous file or the complete new one. Devices, pipes and inherited descriptors
+such as `/dev/stdout` are written directly; a redirected descriptor keeps its
+offset and append mode.
+Concurrent `fit` and `deembed` runs can write different files in one directory.
+While either command holds a regular output name for publication, another
+writer to that name exits with status 2. A killed run can leave its private
+staging directory, `.sparam-publish.<filename>`, beside the output
+(`.sparam-publish-long.<hash>` for a very long filename). Recover any backup
+named `old` before removing that directory to release the name.
+The [`deembed`](sparam/src/deembed.rs) module documentation states the limits.
 
 `fit` reads the file with its per-port references, fits a reciprocal admittance
 model, enforces passivity and writes a `.SUBCKT` (pins `p1` … `pN` `ref`) and a
@@ -89,7 +128,6 @@ first, as the `passives` module documentation shows.
 
 ### What does not work yet
 
-- No two-port Π-model extraction or lumped open/short de-embedding (#28, #30).
 - The command line has no causality report, and its sampled checks say nothing
   about frequencies between samples.
 
@@ -195,7 +233,9 @@ connections, linear frequency resampling (3 and 4 ports), group delay,
 impulse and step responses, the rational admittance and scattering fits, two-port noise
 (renormalization, spot noise figure and cascade) and Touchstone 1.x files.
 They also compare de-embedded DUT scattering and line propagation against
-`TRL` with a flush thru and `NISTMultilineTRL` with a non-zero thru. CI
+`TRL` with a flush thru and `NISTMultilineTRL` with a non-zero thru, and the
+four lumped de-embeddings against `Open`, `Short`, `OpenShort` and `ShortOpen`.
+CI
 requires the checks on `ubuntu-24.04`. With Python 3.12 or later, from the
 repository root:
 

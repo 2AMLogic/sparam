@@ -18,6 +18,8 @@
 //! applies one scalar reference to unequal ports.
 
 mod common;
+#[path = "common/deembed_fixture.rs"]
+mod deembed_fixture;
 #[path = "common/trl_fixture.rs"]
 mod trl_fixture;
 
@@ -27,6 +29,7 @@ use std::process::Stdio;
 
 use common::oracle::{python, skipped};
 use common::{c, max_abs_error};
+use sparam::deembed::{deembed_open, deembed_open_short, deembed_short, deembed_short_open};
 use sparam::network::mixed_mode::PortPair;
 use sparam::network::noise::NoisyTwoPort;
 use sparam::network::resample::Interpolation;
@@ -1033,6 +1036,41 @@ fn multiline_trl_agrees_with_scikit_rf() {
     let axis: Vec<_> = (3..47).map(|i| f64::from(i) * 2e8).collect();
     // The first line crosses a half-wave relative to the thru at 4 and 8 GHz.
     compare_trl(&axis, 0.013, &[0.038, 0.052, 0.077]);
+}
+
+#[test]
+fn lumped_deembedding_matches() {
+    if skipped("lumped_deembedding_matches") {
+        return;
+    }
+    // The short-open fixture, and unrelated standards that no method inverts
+    // exactly, so that every formula gives a distinct answer.
+    let [.., fixture] = deembed_fixture::fixtures();
+    let measured = fixture.measured;
+    let open = fixture.open.unwrap().renormalize(&[25.0, 110.0]).unwrap();
+    let short = fixture.short.unwrap().renormalize(&[90.0, 33.0]).unwrap();
+
+    let samples = measured.sample_count();
+    let mut request = format!("{samples}\n");
+    push_numbers(&mut request, measured.frequencies());
+    for network in [&measured, &open, &short] {
+        push_numbers(&mut request, network.reference_impedances());
+        push_matrices(&mut request, network.matrices());
+    }
+    let mut numbers = oracle("deembed", &request).into_iter();
+    for (method, actual) in [
+        ("open", deembed_open(&measured, &open)),
+        ("short", deembed_short(&measured, &short)),
+        ("open-short", deembed_open_short(&measured, &open, &short)),
+        ("short-open", deembed_short_open(&measured, &short, &open)),
+    ] {
+        let expected = read_matrices(&mut numbers, samples, 2);
+        for (a, e) in actual.unwrap().matrices().iter().zip(&expected) {
+            let error = relative_error(a, e);
+            assert!(error < 1e-10, "{method}: relative error {error:e}");
+        }
+    }
+    assert_eq!(numbers.next(), None, "oracle output is too long");
 }
 
 /// Π branches against those computed from the oracle's admittance matrices, at
