@@ -32,9 +32,11 @@
 //! samples `f₀ < f < f₁`, every entry of the result is
 //! `(1 − t)·S(f₀) + t·S(f₁)` with `t = (f − f₀)/(f₁ − f₀)`. That is linear
 //! interpolation of the real and of the imaginary part. Ports and reference
-//! impedances are unchanged. It is evaluated from the nearer sample, so that a
-//! frequency next to a sample keeps the other one's small weight, and a part
-//! that both samples share is returned unchanged.
+//! impedances are unchanged. It is evaluated as
+//! `((f₁ − f)·S(f₀) + (f − f₀)·S(f₁))/(f₁ − f₀)` with the rounding errors of
+//! the distances and products carried into the sum, so that the result keeps
+//! its relative accuracy when the two terms nearly cancel or `f` is next to a
+//! sample. A part that both samples share is returned unchanged.
 //!
 //! * A requested frequency that equals a stored one returns the stored matrix
 //!   exactly, the first and the last included; nothing is recomputed.
@@ -120,16 +122,76 @@ fn unsorted_sample(axis: &[f64]) -> Option<usize> {
         .map(|sample| sample + 1)
 }
 
-/// The value `weight ≤ 1/2` of the way from `near` to `far`. Stepping from
-/// `near` returns a value that both samples share unchanged. The difference
-/// overflows only for huge values of opposite sign, where the two weighted
-/// terms cannot.
-fn blend(near: f64, far: f64, weight: f64) -> f64 {
-    let step = far - near;
-    if step.is_finite() {
-        near + weight * step
-    } else {
-        (1.0 - weight) * near + weight * far
+/// `x + y` as the rounded sum and its exact rounding error (Knuth's two-sum).
+fn two_sum(x: f64, y: f64) -> (f64, f64) {
+    let sum = x + y;
+    let shifted = sum - x;
+    (sum, (x - (sum - shifted)) + (y - shifted))
+}
+
+/// The sum of `terms`, accurate even when they cancel: they are accumulated
+/// without error into non-overlapping parts (Shewchuk's expansion), which are
+/// then added from the smallest up.
+fn accurate_sum<const N: usize>(terms: [f64; N]) -> f64 {
+    let mut parts = [0.0; N];
+    for (len, term) in terms.into_iter().enumerate() {
+        let mut carry = term;
+        for part in &mut parts[..len] {
+            (carry, *part) = two_sum(carry, *part);
+        }
+        parts[len] = carry;
+    }
+    parts.iter().sum()
+}
+
+/// The distances from a frequency to the samples around it, each held without
+/// rounding as a pair of terms, and the width of the interval. All are scaled
+/// by one power of two that brings the width into `[1/2, 1)`, so that a
+/// product with any finite value does not overflow.
+struct Weights {
+    to_below: [f64; 2],
+    to_above: [f64; 2],
+    width: f64,
+}
+
+impl Weights {
+    fn new(below: f64, frequency: f64, above: f64) -> Self {
+        let mut width = above - below;
+        let mut to_below: [f64; 2] = two_sum(frequency, -below).into();
+        let mut to_above: [f64; 2] = two_sum(above, -frequency).into();
+        while width >= 1.0 || width < 0.5 {
+            let factor = if width >= 1.0 { 0.5 } else { 2.0 };
+            width *= factor;
+            to_below = to_below.map(|term| term * factor);
+            to_above = to_above.map(|term| term * factor);
+        }
+        Self {
+            to_below,
+            to_above,
+            width,
+        }
+    }
+
+    /// `(a·to_above + b·to_below) / width`, where `a` is the value at the
+    /// sample below and `b` at the sample above. Fused multiply-add recovers
+    /// the rounding error of each product, so the numerator keeps what
+    /// cancels between the two samples.
+    fn blend(&self, a: f64, b: f64) -> f64 {
+        if a == b {
+            return a;
+        }
+        let [p, q] = self.to_above.map(|weight| a * weight);
+        let [r, s] = self.to_below.map(|weight| b * weight);
+        accurate_sum([
+            p,
+            a.mul_add(self.to_above[0], -p),
+            q,
+            a.mul_add(self.to_above[1], -q),
+            r,
+            b.mul_add(self.to_below[0], -r),
+            s,
+            b.mul_add(self.to_below[1], -s),
+        ]) / self.width
     }
 }
 
@@ -142,17 +204,9 @@ fn linear(axis: &[f64], matrices: &[ComplexMatrix], frequency: f64) -> ComplexMa
         return matrices[above].clone();
     }
     let below = above - 1;
-    // Weigh from the nearer sample: the small weight stays representable,
-    // where `1 − t` would be zero for a `t` that rounds to one.
-    let (from_below, from_above) = (frequency - axis[below], axis[above] - frequency);
-    let (near, far, distance) = if from_below <= from_above {
-        (below, above, from_below)
-    } else {
-        (above, below, from_above)
-    };
-    let weight = distance / (axis[above] - axis[below]);
-    matrices[near].zip_map(&matrices[far], |a, b| {
-        Complex::new(blend(a.re, b.re, weight), blend(a.im, b.im, weight))
+    let weights = Weights::new(axis[below], frequency, axis[above]);
+    matrices[below].zip_map(&matrices[above], |a, b| {
+        Complex::new(weights.blend(a.re, b.re), weights.blend(a.im, b.im))
     })
 }
 

@@ -1220,6 +1220,57 @@ fn resampling_next_to_a_sample_keeps_the_small_weight() {
 }
 
 #[test]
+fn resampling_keeps_what_cancels_between_samples() {
+    let resample = |axis: [f64; 2], values: [ComplexMatrix; 2], frequency: f64| {
+        let references = vec![50.0; values[0].nrows()];
+        Network::new(axis.to_vec(), references, values.to_vec())
+            .unwrap()
+            .resample(&[frequency], Interpolation::Linear)
+            .unwrap()
+    };
+
+    // A quarter of the way, S21 is −2⁻⁵⁵; the difference of the two samples
+    // is not representable.
+    let thru = |x: f64| from_rows(&[[real(0.0), real(x)], [real(x), real(0.0)]]);
+    let result = resample(
+        [1.0e9, 5.0e9],
+        [thru(0.25), thru(-0.750_000_000_000_000_1)],
+        2.0e9,
+    );
+    let s21 = -(2.0_f64.powi(-55));
+    assert_eq!(result.matrices()[0], thru(s21));
+    assert_eq!(
+        s_to_abcd(&result.matrices()[0], &[50.0; 2]).unwrap(),
+        s_to_abcd(&thru(s21), &[50.0; 2]).unwrap()
+    );
+
+    // The midpoint is just below one, so an impedance exists.
+    let result = resample(
+        [1.0e9, 3.0e9],
+        [diag(&[real(2.0)]), diag(&[real(-f64::EPSILON)])],
+        2.0e9,
+    );
+    assert_eq!(result.matrices()[0][(0, 0)], real(1.0_f64.next_down()));
+    let z11 = result.to_impedance().unwrap().matrices()[0][(0, 0)];
+    assert!(
+        (z11.re / 9.007_199_254_740_992e17 - 1.0).abs() < 1e-12,
+        "{z11}"
+    );
+
+    // A third of the way from 1 to −2 is zero, although 1/3 is rounded.
+    let result = resample([0.0, 3.0], [diag(&[real(1.0)]), diag(&[real(-2.0)])], 1.0);
+    assert_eq!(result.matrices()[0][(0, 0)], real(0.0));
+
+    // Frequencies and values at the ends of the range stay finite.
+    let huge = diag(&[real(f64::MAX)]);
+    let small = diag(&[real(-f64::MAX)]);
+    for axis in [[0.0, f64::MAX], [0.0, 1.0e-300]] {
+        let result = resample(axis, [huge.clone(), small.clone()], axis[1] / 2.0);
+        assert_eq!(result.matrices()[0][(0, 0)], real(0.0));
+    }
+}
+
+#[test]
 fn resample_needs_a_strictly_increasing_source_axis() {
     let matrix = turning(1.0e9);
     let order = |sample| NetworkError::FrequencyOrder { sample };
