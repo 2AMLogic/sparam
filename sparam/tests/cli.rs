@@ -1,10 +1,16 @@
-//! The `sparam` binary: its reports, bounds and exit status.
+//! The `sparam` binary: its reports, outputs, bounds and exit status.
+
+mod common;
+#[path = "common/deembed_fixture.rs"]
+mod deembed_fixture;
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use num_rational::BigRational;
 use serde_json::{json, Value};
+use sparam::network::Network;
+use sparam::touchstone::{read_file, write_file, WriteOptions};
 
 /// Writes a fixture of hertz, real/imaginary, 50 Ω data.
 fn fixture(name: &str, records: &str) -> PathBuf {
@@ -300,4 +306,143 @@ fn a_file_name_need_not_be_utf8() {
     std::fs::write(&file, "# Hz S RI R 50\n1e9 0 0\n").unwrap();
     assert_eq!(report(&["check"], &file, 0)["ports"], json!(1));
     assert_eq!(report(&["inductor"], &file, 0)["samples"], json!(1));
+}
+
+/// Runs `sparam deembed`; flags come with their paths.
+fn deembed(method: &str, flags: &[(&str, &PathBuf)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sparam"));
+    command.args(["deembed", "--method", method]);
+    for (flag, path) in flags {
+        command.arg(flag).arg(path);
+    }
+    command.output().unwrap()
+}
+
+fn temporary(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
+}
+
+fn save(name: &str, network: &Network) -> PathBuf {
+    let path = temporary(name);
+    write_file(&path, &network.clone().into(), WriteOptions::default()).unwrap();
+    path
+}
+
+#[test]
+fn deembed_writes_the_dut_and_an_optional_report() {
+    for fixture in deembed_fixture::fixtures() {
+        let method = fixture.method;
+        let dut = save(&format!("{method}-meas.s2p"), &fixture.measured);
+        // One standard is re-encoded at other references.
+        let open = fixture.open.as_ref().map(|open| {
+            let open = open.renormalize(&[25.0, 110.0]).unwrap();
+            save(&format!("{method}-open.s2p"), &open)
+        });
+        let short = fixture
+            .short
+            .as_ref()
+            .map(|short| save(&format!("{method}-short.s2p"), short));
+        let output = temporary(&format!("{method}-dut.s2p"));
+        let report = temporary(&format!("{method}-report.json"));
+        let _ = std::fs::remove_file(&report);
+        let mut flags = vec![("--dut", &dut), ("-o", &output)];
+        flags.extend(open.as_ref().map(|path| ("--open", path)));
+        flags.extend(short.as_ref().map(|path| ("--short", path)));
+
+        let run = deembed(method, &flags);
+        assert_eq!(run.status.code(), Some(0), "{run:?}");
+        assert!(run.stdout.is_empty() && !report.exists());
+
+        flags.push(("--json", &report));
+        let run = deembed(method, &flags);
+        assert_eq!(run.status.code(), Some(0), "{run:?}");
+        let json: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            json!({
+                "schema_version": 1,
+                "command": "deembed",
+                "method": method,
+                "ports": 2,
+                "samples": 5,
+            })
+        );
+
+        let corrected = read_file(&output, None).unwrap().network;
+        assert_eq!(
+            corrected.reference_impedances(),
+            deembed_fixture::REFERENCES
+        );
+        assert_eq!(corrected.frequencies(), deembed_fixture::FREQUENCIES);
+        let y = corrected.to_admittance().unwrap();
+        for (y, &f) in y.matrices().iter().zip(&deembed_fixture::FREQUENCIES) {
+            let expected = deembed_fixture::dut_y(f);
+            for (a, e) in y.iter().zip(expected.iter()) {
+                assert!((*a - *e).norm() <= 1e-10 * e.norm(), "{method}: {a} {e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn deembed_drops_noise() {
+    let records = "1e9 0.5 0 3 0 0.1 0 0.4 0\n2e9 0.5 0 2.5 0 0.1 0 0.4 0\n";
+    let noisy = fixture(
+        "noisy.s2p",
+        &format!("{records}1e9 1.0 0.3 20 0.2\n2e9 1.2 0.3 30 0.2\n"),
+    );
+    assert!(!read_file(&noisy, None).unwrap().noise.is_empty());
+    let open = fixture(
+        "thin-open.s2p",
+        "1e9 1 0 0 0 0 0 1 0\n2e9 1 0 0 0 0 0 1 0\n",
+    );
+    let output = temporary("quiet.s2p");
+    let run = deembed(
+        "open",
+        &[("--dut", &noisy), ("--open", &open), ("-o", &output)],
+    );
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert!(read_file(&output, None).unwrap().noise.is_empty());
+}
+
+#[test]
+fn deembed_failures_write_nothing_and_say_why() {
+    let dut = fixture("bad-dut.s2p", AMPLIFIER);
+    let missing = temporary("does-not-exist.s2p");
+    let grid = fixture("bad-grid.s2p", "1e9 0 0 0 0 0 0 0 0\n");
+    let output = temporary("never-written.s2p");
+    let _ = std::fs::remove_file(&output);
+    let base = [("--dut", &dut), ("-o", &output)];
+    let fails = |method: &str, extra: &[(&str, &PathBuf)], message: &str| {
+        let run = deembed(method, &[&base[..], extra].concat());
+        assert_eq!(run.status.code(), Some(2), "{run:?}");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(stderr.contains(message), "{method}: {stderr}");
+        assert!(!output.exists());
+    };
+    let (open, short) = (("--open", &dut), ("--short", &dut));
+    fails("open", &[], "needs --open");
+    fails("short", &[], "needs --short");
+    for method in ["open-short", "short-open"] {
+        fails(method, &[open], "needs --short");
+        fails(method, &[short], "needs --open");
+        fails(method, &[("--open", &missing), short], "does-not-exist.s2p");
+        fails(method, &[open, ("--short", &missing)], "does-not-exist.s2p");
+    }
+    fails("open", &[open, short], "does not use --short");
+    fails("short", &[open, short], "does not use --open");
+    fails("open", &[("--open", &missing)], "does-not-exist.s2p");
+    fails("short", &[("--short", &missing)], "does-not-exist.s2p");
+    fails(
+        "open",
+        &[("--open", &grid)],
+        "frequencies of the open standard",
+    );
+    fails(
+        "open-short",
+        &[open, short],
+        "corrected measurement at frequency sample 0",
+    );
+    fails("thru", &[], "unknown method");
+    fails("open", &[open, open], "more than once");
 }

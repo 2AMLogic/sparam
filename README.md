@@ -14,7 +14,8 @@ stability and inductor figures as JSON.
 ### What works
 
 The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
-[command line](#command-line) reports the `checks` and `passives` results.
+[command line](#command-line) reports the `checks` and `passives` results and
+runs `deembed`.
 
 | Module | Provides |
 |---|---|
@@ -29,6 +30,7 @@ The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
 | `passivity` | Continuous-frequency passivity verification of fitted admittance and scattering models, and residue repair for admittance models |
 | `causality` | Kramers-Kronig residual of sampled data |
 | `trl` | Two-port thru-reflect-line and multiline calibration, fixture de-embedding and line propagation constant |
+| `deembed` | Open, short, open-short and short-open de-embedding of lumped two-port fixtures |
 | `time_domain` | Unwrapped phase, group delay, windowed impulse and step responses, reflection TDR impedance |
 | `spice` | SPICE subcircuits from verified passive admittance models |
 | `checks` | Passivity and reciprocity of sampled data; two-port `K`, `mu`, `mu'`, `\|Delta\|`, MSG, MAG and Mason's `U` |
@@ -39,6 +41,8 @@ The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
 ```sh
 cargo run -p sparam -- check amplifier.s2p
 cargo run -p sparam -- inductor spiral.s2p --mode diff
+cargo run -p sparam -- deembed --method open-short --dut meas.s2p \
+    --open open.s2p --short short.s2p -o dut.s2p --json report.json
 ```
 
 `check` reports passivity, reciprocity and, for a two-port, stability and gain.
@@ -53,6 +57,26 @@ options; the [`checks`](sparam/src/checks.rs) and
 [`passives`](sparam/src/passives.rs) module documentation states the formulas
 and how undefined values are reported.
 
+`deembed` removes lumped pad and lead parasitics from a measured two-port.
+With `Y` in siemens and `Z` in ohms, and `m`, `o`, `s` the measurement, open and
+short:
+
+| `--method` | Standards | Fixture assumed, from the probes to the DUT | Corrected DUT |
+|---|---|---|---|
+| `open` | `--open` | shunt | `Y = Ym − Yo` |
+| `short` | `--short` | series | `Z = Zm − Zs` |
+| `open-short` | both | shunt, then series | `Z = (Ym − Yo)⁻¹ − (Ys − Yo)⁻¹` |
+| `short-open` | both | series, then shunt | `Y = (Zm − Zs)⁻¹ − (Zo − Zs)⁻¹` |
+
+The open standard leaves the DUT plane empty; the short shorts both DUT
+terminals to ground. All inputs are two-ports on exactly the same frequencies,
+each with its own real positive per-port references. The output has the
+references of `--dut` and no noise data; noise is not de-embedded. The optional
+`--json` report holds `schema_version` (1), `command` (`deembed`), `method`,
+`ports` and `samples`. A missing or unused standard, an unreadable file or a
+singular correction exits with status 2. The
+[`deembed`](sparam/src/deembed.rs) module documentation states the limits.
+
 The library's sampled passivity and reciprocity reports retain the first 20
 violating intervals and samples, respectively. `passivity_with_limit` and
 `reciprocity_with_limit` accept a different limit, including zero. Counts and
@@ -61,7 +85,7 @@ increasing sample frequencies for resonance interpolation.
 
 ### What does not work yet
 
-- No transformer figures or lumped open/short de-embedding (#26, #30).
+- No transformer figures (#26).
 - The command line has no causality report, and its sampled checks say nothing
   about frequencies between samples.
 
@@ -158,7 +182,9 @@ connections, linear frequency resampling (3 and 4 ports), group delay,
 impulse and step responses, the rational admittance and scattering fits, two-port noise
 (renormalization, spot noise figure and cascade) and Touchstone 1.x files.
 They also compare de-embedded DUT scattering and line propagation against
-`TRL` with a flush thru and `NISTMultilineTRL` with a non-zero thru. CI
+`TRL` with a flush thru and `NISTMultilineTRL` with a non-zero thru, and the
+four lumped de-embeddings against `Open`, `Short`, `OpenShort` and `ShortOpen`.
+CI
 requires the checks on `ubuntu-24.04`. With Python 3.12 or later, from the
 repository root:
 

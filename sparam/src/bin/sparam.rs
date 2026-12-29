@@ -1,10 +1,11 @@
 //! `sparam check` and `sparam inductor`: deterministic, bounded JSON reports of
-//! a Touchstone file. [`USAGE`] is the interface; [`SCHEMA_VERSION`] changes
-//! when a field is removed or changes meaning.
+//! a Touchstone file. `sparam deembed` writes a de-embedded two-port and, on
+//! request, a JSON report of the run. [`USAGE`] is the interface;
+//! [`SCHEMA_VERSION`] changes when a field is removed or changes meaning.
 
 use std::ffi::OsString;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
@@ -12,9 +13,10 @@ use sparam::checks::{
     self, Passivity, Reciprocity, DEFAULT_MAX_VIOLATIONS, DEFAULT_PASSIVITY_TOLERANCE,
     DEFAULT_RECIPROCITY_TOLERANCE,
 };
+use sparam::deembed::{deembed_open, deembed_open_short, deembed_short, deembed_short_open};
 use sparam::network::{Complex, Network};
 use sparam::passives::{self, Mode};
-use sparam::touchstone::read_file;
+use sparam::touchstone::{read_file, write_file, WriteOptions};
 
 const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_MAX_POINTS: usize = 1000;
@@ -24,12 +26,23 @@ const MAX_VECTOR_PORTS: usize = 64;
 const USAGE: &str = "\
 usage: sparam check    <file.sNp> [options]
        sparam inductor <file.s1p|file.s2p> [--mode se|diff] [options]
+       sparam deembed --method <open|short|open-short|short-open>
+              --dut <meas.s2p> [--open <open.s2p>] [--short <short.s2p>]
+              -o <dut.s2p> [--json <report.json>]
 
 check     passivity and reciprocity of every sample; for a 2-port also
           K, |Delta|, mu, mu', MSG, MAG and Mason's U
 inductor  L, R, Q, Q_max and the self-resonant frequency
+deembed   remove lumped pads and leads from the measurement --dut and write
+          the corrected two-port to -o, in the references of --dut.
+          open needs --open (shunt parasitics); short needs --short (series);
+          open-short and short-open need both. open-short has the shunt
+          parasitics nearer the probes, short-open the series ones. Standards
+          a method does not use are rejected. Frequencies must match. Noise
+          data is dropped. --json writes schema_version, command, method,
+          ports and samples.
 
-options:
+options of check and inductor:
   --strict[=CHECKS]     exit 1 if a check fails. CHECKS is a comma-separated
                         list of `passivity` and `reciprocity`; default both.
                         Stability never fails. For an active device, use
@@ -43,8 +56,8 @@ Lists that were cut carry \"truncated\": true; summaries always cover every
 sample. A number is null if undefined and \"inf\" or \"-inf\" if infinite.
 Gains are linear power ratios. Ports are numbered from 1.
 
-exit status: 0 report written, 1 a --strict check failed (report written),
-2 usage error or unreadable input";
+exit status: 0 output written, 1 a --strict check failed (report written),
+2 usage error, unreadable input, failed correction or unwritable output";
 
 struct Options {
     command: Command,
@@ -330,17 +343,140 @@ fn report(options: &Options) -> Result<(Value, bool), String> {
     Ok((report, failed))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Method {
+    Open,
+    Short,
+    OpenShort,
+    ShortOpen,
+}
+
+impl Method {
+    const ALL: [Self; 4] = [Self::Open, Self::Short, Self::OpenShort, Self::ShortOpen];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Short => "short",
+            Self::OpenShort => "open-short",
+            Self::ShortOpen => "short-open",
+        }
+    }
+}
+
+struct Deembed {
+    method: Method,
+    dut: PathBuf,
+    open: Option<PathBuf>,
+    short: Option<PathBuf>,
+    output: PathBuf,
+    json: Option<PathBuf>,
+}
+
+/// Parses the arguments after `deembed`.
+fn parse_deembed(arguments: &[OsString]) -> Result<Deembed, String> {
+    const FLAGS: [&str; 6] = ["--method", "--dut", "--open", "--short", "-o", "--json"];
+    let mut values: [Option<&OsString>; 6] = [None; 6];
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let flag = FLAGS
+            .iter()
+            .position(|flag| argument == flag)
+            .ok_or_else(|| format!("unknown argument `{}`", argument.to_string_lossy()))?;
+        let value = arguments
+            .next()
+            .ok_or_else(|| format!("{} needs a value", FLAGS[flag]))?;
+        if values[flag].replace(value).is_some() {
+            return Err(format!("{} given more than once", FLAGS[flag]));
+        }
+    }
+    let [method, dut, open, short, output, json] = values;
+    let method = method.ok_or("missing --method")?;
+    let method = Method::ALL
+        .into_iter()
+        .find(|known| method == known.name())
+        .ok_or_else(|| format!("unknown method `{}`", method.to_string_lossy()))?;
+    for (flag, value, needed) in [
+        ("--open", open, method != Method::Short),
+        ("--short", short, method != Method::Open),
+    ] {
+        if needed != value.is_some() {
+            let verb = if needed { "needs" } else { "does not use" };
+            return Err(format!("method `{}` {verb} {flag}", method.name()));
+        }
+    }
+    if json.is_some() && json == output {
+        return Err("-o and --json name the same file".to_owned());
+    }
+    Ok(Deembed {
+        method,
+        dut: dut.ok_or("missing --dut")?.into(),
+        open: open.map(PathBuf::from),
+        short: short.map(PathBuf::from),
+        output: output.ok_or("missing -o")?.into(),
+        json: json.map(PathBuf::from),
+    })
+}
+
+fn read_network(path: &Path) -> Result<Network, String> {
+    read_file(path, None)
+        .map(|data| data.network)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))
+}
+
+fn run_deembed(options: &Deembed) -> Result<(), String> {
+    let dut = read_network(&options.dut)?;
+    let open = options.open.as_deref().map(read_network).transpose()?;
+    let short = options.short.as_deref().map(read_network).transpose()?;
+    let corrected = match (options.method, &open, &short) {
+        (Method::Open, Some(open), _) => deembed_open(&dut, open),
+        (Method::Short, _, Some(short)) => deembed_short(&dut, short),
+        (Method::OpenShort, Some(open), Some(short)) => deembed_open_short(&dut, open, short),
+        (Method::ShortOpen, Some(open), Some(short)) => deembed_short_open(&dut, short, open),
+        _ => unreachable!("parse_deembed requires the standards of the method"),
+    }
+    .map_err(|error| error.to_string())?;
+    let report = json!({
+        "schema_version": SCHEMA_VERSION,
+        "command": "deembed",
+        "method": options.method.name(),
+        "ports": corrected.port_count(),
+        "samples": corrected.sample_count(),
+    });
+    write_file(&options.output, &corrected.into(), WriteOptions::default())
+        .map_err(|error| format!("cannot write {}: {error}", options.output.display()))?;
+    if let Some(path) = &options.json {
+        std::fs::write(path, format!("{report}\n"))
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn usage_error(message: &str) -> ExitCode {
+    eprintln!("sparam: {message}\n\n{USAGE}");
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     if arguments.iter().any(|a| a == "-h" || a == "--help") {
         return print(USAGE, ExitCode::SUCCESS);
     }
+    if arguments.first().is_some_and(|a| a == "deembed") {
+        return match parse_deembed(&arguments[1..]) {
+            Ok(options) => match run_deembed(&options) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("sparam: {message}");
+                    ExitCode::from(2)
+                }
+            },
+            Err(message) => usage_error(&message),
+        };
+    }
     let options = match parse(&arguments) {
         Ok(options) => options,
-        Err(message) => {
-            eprintln!("sparam: {message}\n\n{USAGE}");
-            return ExitCode::from(2);
-        }
+        Err(message) => return usage_error(&message),
     };
     match report(&options) {
         Ok((report, failed)) => print(&report.to_string(), ExitCode::from(u8::from(failed))),

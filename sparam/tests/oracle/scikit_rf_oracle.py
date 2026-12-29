@@ -1,6 +1,6 @@
 """Run scikit-rf as an external oracle for the tests of sparam.
 
-Usage: scikit_rf_oracle.py {convert|connect|innerconnect|interpolate|groupdelay|time|fit|sfit|noise|trl} < request > response
+Usage: scikit_rf_oracle.py {convert|connect|innerconnect|interpolate|groupdelay|time|fit|sfit|noise|trl|deembed} < request > response
 
 Requests and responses are whitespace-separated text. A matrix is N*N
 "real imaginary" pairs in row-major order, rows being response ports.
@@ -64,6 +64,12 @@ trl: one record, measurements already renormalized to the common real z0
     matrix[SAMPLES] for each of thru, reflect, lines and measured DUT
 The reflect hint is a short. Returns corrected DUT S, then complex gamma.
 
+deembed: one record
+    SAMPLES  frequency_hz[SAMPLES]
+    measurement, open and short two-ports, each z0[2] matrix[SAMPLES]
+The response holds the SAMPLES corrected scattering matrices of the open, short,
+open-short and short-open de-embeddings, in that order.
+
 The wave convention is s_def="power" (Kurokawa power waves) with one real
 reference impedance per port.
 """
@@ -72,6 +78,7 @@ import sys
 
 import numpy as np
 import skrf
+from skrf.calibration import deembedding
 from skrf.network import renormalize_s, s2y, s2z, y2s, z2s
 from skrf.vectorFitting import VectorFitting
 
@@ -383,6 +390,27 @@ def trl(tokens):
     write(gamma)
 
 
+def deembed(tokens):
+    (samples,) = tokens.integers(1)
+    frequencies = tokens.reals(samples)
+    measured, opened, shorted = (
+        skrf.Network(
+            frequency=skrf.Frequency.from_f(frequencies, unit="hz"),
+            z0=tokens.reals(2),
+            s=tokens.matrices(samples, 2),
+            s_def=S_DEF,
+        )
+        for _ in range(3)
+    )
+    for method in (
+        deembedding.Open(opened),
+        deembedding.Short(shorted),
+        deembedding.OpenShort(opened, shorted),
+        deembedding.ShortOpen(shorted, opened),
+    ):
+        write(method.deembed(measured).s)
+
+
 if __name__ == "__main__":
     mode = sys.argv[1]
     tokens = Tokens(sys.stdin.read())
@@ -398,5 +426,6 @@ if __name__ == "__main__":
             "sfit": scattering_fit,
             "noise": noise,
             "trl": trl,
+            "deembed": deembed,
         }
         modes[mode](tokens)

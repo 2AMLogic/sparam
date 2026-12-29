@@ -11,13 +11,16 @@
 //! from DC to infinity.
 //! [`time_domain`] gives phase, group delay and time-domain responses.
 //! [`trl`] removes distributed two-port fixtures using thru-reflect-line standards.
+//! [`deembed`] removes lumped pads and leads using open and short standards.
 //!
 //! [`checks`] tests sampled data for passivity and reciprocity and computes
 //! two-port stability and gain figures. [`passives`] extracts inductor figures.
-//! The `sparam` binary reports the checks and inductor figures as JSON.
+//! The `sparam` binary reports the checks and inductor figures as JSON and
+//! de-embeds two-port measurements.
 
 pub mod causality;
 pub mod checks;
+pub mod deembed;
 pub mod network;
 pub mod passives;
 pub mod passivity;
