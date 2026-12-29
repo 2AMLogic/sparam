@@ -103,13 +103,14 @@
 
 use std::fmt;
 
-use nalgebra::{DMatrix, DVector, SVD};
+use nalgebra::{DMatrix, DVector};
 
 use super::{
     min_eigenvalue, rounding_bound, verify_passivity, PassivityError, PassivityReport, Unresolved,
     Verdict, MAX_STATES, SWEEP_POINTS,
 };
 use crate::network::{y_to_s, ComplexMatrix, Network, NetworkError};
+use crate::svd::Factors;
 use crate::vecfit::{Complex, ModelError, RationalAdmittance, RealMatrix};
 
 const TAU: f64 = 2.0 * std::f64::consts::PI;
@@ -759,15 +760,25 @@ enum QpFailure {
 /// `matrix`, whose singular values below [`RANK_TOLERANCE`] times the
 /// largest count as zero.
 fn range_solve(matrix: &RealMatrix, rhs: &DVector<f64>) -> Result<DVector<f64>, QpFailure> {
+    if matrix.iter().any(|value| !value.is_finite()) {
+        return Err(QpFailure::NonFinite);
+    }
     let iterations = 1000 + 100 * matrix.nrows();
-    let svd = SVD::try_new(matrix.clone(), true, true, f64::EPSILON, iterations)
+    let svd = Factors::new(matrix, f64::EPSILON, iterations, RANK_TOLERANCE)
         .ok_or(QpFailure::Diverged)?;
     let largest = svd.singular_values[0];
     if !largest.is_finite() || largest == 0.0 {
         return Err(QpFailure::NonFinite);
     }
-    svd.solve(rhs, largest * RANK_TOLERANCE)
-        .map_err(|_| QpFailure::Diverged)
+    let mut coordinates = svd.u.tr_mul(rhs);
+    for (value, &singular) in coordinates.iter_mut().zip(svd.singular_values.iter()) {
+        *value = if singular > largest * RANK_TOLERANCE {
+            *value / singular
+        } else {
+            0.0
+        };
+    }
+    Ok(svd.v_t.tr_mul(&coordinates))
 }
 
 /// How far constraint `index` is from being met at `point`, beyond the
@@ -1244,6 +1255,20 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].0, 0);
         assert!((active[0].1 - 0.001).abs() < 1e-15);
+    }
+
+    #[test]
+    fn range_solve_is_right_where_the_unchecked_decomposition_is_not() {
+        let matrix = crate::svd::defective_input();
+        // A right-hand side in the range, with its smallest preimage known:
+        // the multiple of (2, 1, 1) in each block.
+        let smallest = unit(&[2.0, 1.0, 1.0, -4.0, -2.0, -2.0]);
+        let rhs = &matrix * &smallest;
+        let solution = range_solve(&matrix, &rhs).unwrap();
+        assert!(
+            (&solution - &smallest).amax() < 1e-13,
+            "smallest solution {solution}"
+        );
     }
 
     #[test]

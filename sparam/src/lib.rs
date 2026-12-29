@@ -13,5 +13,6 @@ pub mod causality;
 pub mod network;
 pub mod passivity;
 pub mod spice;
+mod svd;
 pub mod touchstone;
 pub mod vecfit;

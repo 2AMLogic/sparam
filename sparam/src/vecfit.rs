@@ -113,9 +113,10 @@
 use std::fmt;
 
 pub use nalgebra::Complex;
-use nalgebra::{DMatrix, DVector, Schur, QR, SVD};
+use nalgebra::{DMatrix, DVector, Schur, QR};
 
 use crate::network::{ComplexMatrix, Network, NetworkError, YParameters};
+use crate::svd::Factors;
 
 /// A dense real matrix, nalgebra's column-major `DMatrix<f64>`.
 pub type RealMatrix = DMatrix<f64>;
@@ -1028,10 +1029,8 @@ fn truncated_solve(
     keep_null_basis: bool,
 ) -> Option<(DVector<f64>, Option<DMatrix<f64>>)> {
     let iterations = 1000 + 100 * matrix.ncols();
-    let svd = SVD::try_new(matrix, true, true, 5.0 * f64::EPSILON, iterations)?;
+    let svd = Factors::new(&matrix, 5.0 * f64::EPSILON, iterations, RANK_TOLERANCE)?;
     let size = svd.singular_values.len();
-    let left = svd.u?;
-    let right_transposed = svd.v_t?;
     let largest = svd.singular_values[0];
     if !largest.is_finite() {
         return None;
@@ -1041,7 +1040,7 @@ fn truncated_solve(
         .iter()
         .filter(|&&singular| singular > RANK_TOLERANCE * largest)
         .count();
-    let mut coordinates = left.transpose() * rhs;
+    let mut coordinates = svd.u.transpose() * rhs;
     for (value, &singular) in coordinates.iter_mut().zip(svd.singular_values.iter()) {
         *value = if singular > RANK_TOLERANCE * largest {
             *value / singular
@@ -1049,13 +1048,9 @@ fn truncated_solve(
             0.0
         };
     }
-    let solution = right_transposed.transpose() * coordinates;
-    let null_basis = keep_null_basis.then(|| {
-        right_transposed
-            .rows_range(rank..size)
-            .transpose()
-            .into_owned()
-    });
+    let solution = svd.v_t.transpose() * coordinates;
+    let null_basis =
+        keep_null_basis.then(|| svd.v_t.rows_range(rank..size).transpose().into_owned());
     Some((solution, null_basis))
 }
 
@@ -1545,6 +1540,31 @@ mod tests {
         for (value, &want) in solution.iter().zip(&expected) {
             assert!((value - want).abs() < 1e-12, "{solution}");
         }
+    }
+
+    #[test]
+    fn least_squares_is_right_where_the_unchecked_decomposition_is_not() {
+        // Columns 0 and 3 are equal, and the triangular factor of the QR is
+        // one that nalgebra 0.35.0 decomposes wrongly.
+        #[rustfmt::skip]
+        let design = DMatrix::from_row_slice(6, 4, &[
+            0.0, -0.5, -0.75, 0.0,
+            1.0, 0.5, 1.0, 1.0,
+            -0.5, -0.5, 0.5, -0.5,
+            -0.75, -0.75, 0.0, -0.75,
+            0.25, -1.0, 1.0, 0.25,
+            -0.75, 1.0, 0.75, -0.75,
+        ]);
+        // A consistent right-hand side whose smallest solution is known.
+        let smallest = DVector::from_column_slice(&[1.0, 2.0, 3.0, 1.0]);
+        let rhs = &design * &smallest;
+        let solution = least_squares(design.clone(), rhs.clone(), None).unwrap();
+        assert!((&design * &solution - &rhs).amax() < 1e-13, "{solution}");
+        assert!((&solution - &smallest).amax() < 1e-13, "{solution}");
+        // Preferring column 3 moves its share to column 0.
+        let solution = least_squares(design.clone(), rhs.clone(), Some(3..4)).unwrap();
+        let expected = DVector::from_column_slice(&[2.0, 2.0, 3.0, 0.0]);
+        assert!((&solution - &expected).amax() < 1e-13, "{solution}");
     }
 
     #[test]
