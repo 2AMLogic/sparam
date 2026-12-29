@@ -39,11 +39,251 @@ const AMPLIFIER: &str = "1e9 0.5 0 3 0 0.1 0 0.4 0\n2e9 0.5 0 2.5 0 0.1 0 0.4 0\
 #[test]
 fn output_is_byte_identical_across_runs() {
     let file = fixture("determinism.s2p", AMPLIFIER);
-    for command in ["check", "inductor"] {
+    for command in ["check", "inductor", "transformer"] {
         let first = sparam(&[command], &file);
         assert!(first.status.success(), "{first:?}");
         assert_eq!(first.stdout, sparam(&[command], &file).stdout);
     }
+}
+
+/// A coupled-inductor pair (3 nH, 7 nH, 2 Ω, 5 Ω, k = −0.85) as an .s2p at
+/// `frequencies`, written at full precision.
+fn transformer_file(name: &str, frequencies: &[f64]) -> PathBuf {
+    use sparam::network::{Complex, ComplexMatrix, ZParameters};
+    use sparam::touchstone::{write_string, WriteOptions};
+    let (l1, l2, r1, r2, k): (f64, f64, f64, f64, f64) = (3e-9, 7e-9, 2.0, 5.0, -0.85);
+    let m = k * (l1 * l2).sqrt();
+    let impedance = frequencies
+        .iter()
+        .map(|&f| {
+            let w = 2.0 * std::f64::consts::PI * f;
+            ComplexMatrix::from_row_slice(
+                2,
+                2,
+                &[
+                    Complex::new(r1, w * l1),
+                    Complex::new(0.0, w * m),
+                    Complex::new(0.0, w * m),
+                    Complex::new(r2, w * l2),
+                ],
+            )
+        })
+        .collect();
+    let network = ZParameters::new(frequencies.to_vec(), impedance)
+        .unwrap()
+        .to_scattering(&[50.0, 50.0])
+        .unwrap();
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(
+        &path,
+        write_string(&network.into(), WriteOptions::default()).unwrap(),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn transformer_report() {
+    let report = report(
+        &["transformer"],
+        &transformer_file("transformer.s2p", &[1e9, 2e9, 3e9]),
+        0,
+    );
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["command"], "transformer");
+    assert_eq!(report["ports"], 2);
+    assert_eq!(report["samples"], 3);
+    assert_eq!(report["max_points"], 1000);
+    assert_eq!(report["undefined_samples"], 0);
+    assert_eq!(report["undefined_g_max_samples"], 0);
+    assert_eq!(report["passivity"]["passive"], true);
+    assert_eq!(report["reciprocity"]["reciprocal"], true);
+
+    let points = &report["points"];
+    assert_eq!(points["total"], 3);
+    assert_eq!(points["truncated"], false);
+    let items = points["items"].as_array().unwrap();
+    let frequencies: Vec<_> = items
+        .iter()
+        .map(|p| p["frequency_hz"].as_f64().unwrap())
+        .collect();
+    assert_eq!(frequencies, vec![1e9, 2e9, 3e9]);
+
+    // Objects list their keys in sorted order.
+    let expected: serde_json::Map<String, Value> = [
+        "frequency_hz",
+        "z11_re_ohm",
+        "z11_im_ohm",
+        "z12_re_ohm",
+        "z12_im_ohm",
+        "z21_re_ohm",
+        "z21_im_ohm",
+        "z22_re_ohm",
+        "z22_im_ohm",
+        "l1_h",
+        "l2_h",
+        "r1_ohm",
+        "r2_ohm",
+        "m_h",
+        "k",
+        "n",
+        "q1",
+        "q2",
+        "g_max",
+    ]
+    .iter()
+    .map(|key| (key.to_string(), Value::Null))
+    .collect();
+    let keys: Vec<_> = items[0].as_object().unwrap().keys().collect();
+    assert_eq!(keys, expected.keys().collect::<Vec<_>>());
+    let close = |actual: f64, expected: f64| {
+        assert!(
+            (actual - expected).abs() <= 1e-12 * expected.abs(),
+            "{actual} != {expected}"
+        );
+    };
+    for p in items {
+        let hertz = p["frequency_hz"].as_f64().unwrap();
+        let w = 2.0 * std::f64::consts::PI * hertz;
+        let (q1, q2) = (w * 3e-9 / 2.0, w * 7e-9 / 5.0);
+        close(p["z11_re_ohm"].as_f64().unwrap(), 2.0);
+        close(p["z11_im_ohm"].as_f64().unwrap(), w * 3e-9);
+        assert!(
+            p["z12_re_ohm"].as_f64().unwrap().abs() <= 1e-12 * w * 0.85 * (3e-9_f64 * 7e-9).sqrt()
+        );
+        close(p["z22_im_ohm"].as_f64().unwrap(), w * 7e-9);
+        close(p["l1_h"].as_f64().unwrap(), 3e-9);
+        close(p["l2_h"].as_f64().unwrap(), 7e-9);
+        close(p["r1_ohm"].as_f64().unwrap(), 2.0);
+        close(p["r2_ohm"].as_f64().unwrap(), 5.0);
+        let m = p["m_h"].as_f64().unwrap();
+        assert!(m < 0.0, "M follows the winding polarity");
+        close(m, -0.85 * (3e-9_f64 * 7e-9).sqrt());
+        close(p["k"].as_f64().unwrap(), -0.85);
+        close(p["n"].as_f64().unwrap(), m / 3e-9);
+        close(p["q1"].as_f64().unwrap(), q1);
+        close(p["q2"].as_f64().unwrap(), q2);
+        let g_max = p["g_max"].as_f64().unwrap();
+        let x = 0.85 * 0.85 * q1 * q2;
+        close(g_max, x / (1.0 + (1.0 + x).sqrt()).powi(2));
+    }
+
+    // The list is bounded; the summaries cover every sample.
+    let truncated = self::report(
+        &["transformer", "--max-points", "1"],
+        &transformer_file("transformer-truncated.s2p", &[1e9, 2e9, 3e9]),
+        0,
+    );
+    let points = &truncated["points"];
+    assert_eq!(
+        (
+            points["total"].as_u64().unwrap(),
+            points["truncated"].as_bool().unwrap()
+        ),
+        (3, true)
+    );
+    assert_eq!(points["items"].as_array().unwrap().len(), 1);
+    assert_eq!(truncated["samples"], 3);
+}
+
+#[test]
+fn transformer_undefined_values_are_parseable() {
+    use sparam::network::{z_to_s, Complex, ComplexMatrix, Network};
+    use sparam::touchstone::{write_string, WriteOptions};
+    // The lossy pair at DC, exactly lossless uncoupled windings (S = jI), and
+    // an open-circuit mode.
+    let lossy = ComplexMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            Complex::new(2.0, 0.0),
+            Complex::new(0.0, 0.0),
+            Complex::new(0.0, 0.0),
+            Complex::new(5.0, 0.0),
+        ],
+    );
+    let network = Network::new(
+        vec![0.0, 1e9, 2e9],
+        vec![50.0; 2],
+        vec![
+            z_to_s(&lossy, &[50.0, 50.0]).unwrap(),
+            ComplexMatrix::from_row_slice(
+                2,
+                2,
+                &[
+                    Complex::new(0.0, 1.0),
+                    Complex::new(0.0, 0.0),
+                    Complex::new(0.0, 0.0),
+                    Complex::new(0.0, 1.0),
+                ],
+            ),
+            ComplexMatrix::from_row_slice(
+                2,
+                2,
+                &[
+                    Complex::new(0.5, 0.0),
+                    Complex::new(0.5, 0.0),
+                    Complex::new(0.5, 0.0),
+                    Complex::new(0.5, 0.0),
+                ],
+            ),
+        ],
+    )
+    .unwrap();
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("transformer-undefined.s2p");
+    std::fs::write(
+        &path,
+        write_string(&network.into(), WriteOptions::default()).unwrap(),
+    )
+    .unwrap();
+    let report = self::report(&["transformer"], &path, 0);
+    assert_eq!(report["undefined_samples"], 1);
+    assert_eq!(report["undefined_g_max_samples"], 2);
+    let items = report["points"]["items"].as_array().unwrap();
+    // DC keeps the losses and Q = 0, but has no inductances.
+    let close = |actual: f64, expected: f64| {
+        assert!(
+            (actual - expected).abs() <= 1e-12 * expected.abs(),
+            "{actual} != {expected}"
+        );
+    };
+    close(items[0]["r1_ohm"].as_f64().unwrap(), 2.0);
+    close(items[0]["r2_ohm"].as_f64().unwrap(), 5.0);
+    assert_eq!(
+        (
+            items[0]["q1"].as_f64().unwrap(),
+            items[0]["g_max"].as_f64().unwrap()
+        ),
+        (0.0, 0.0)
+    );
+    for key in ["l1_h", "l2_h", "m_h", "k", "n"] {
+        assert!(items[0][key].is_null(), "{key}");
+    }
+    // Zero winding resistance: infinite Q and no G_max.
+    assert_eq!(
+        (&items[1]["q1"], &items[1]["q2"]),
+        (&json!("inf"), &json!("inf"))
+    );
+    assert_eq!(items[1]["z11_im_ohm"], 50.0);
+    assert_eq!(items[1]["k"], 0.0);
+    assert!(items[1]["g_max"].is_null());
+    // The singular sample has no impedance matrix.
+    for key in [
+        "z11_re_ohm",
+        "z11_im_ohm",
+        "z21_re_ohm",
+        "z21_im_ohm",
+        "l1_h",
+        "r1_ohm",
+        "m_h",
+        "k",
+        "n",
+        "q1",
+        "q2",
+    ] {
+        assert!(items[2][key].is_null(), "{key}");
+    }
+    assert!(items[2]["g_max"].is_null());
 }
 
 #[test]
@@ -178,6 +418,7 @@ fn strict_sets_the_exit_status() {
         &["check", "--strict=passivity"],
         &["check", "--strict=reciprocity"],
         &["inductor", "--strict"],
+        &["transformer", "--strict"],
     ] {
         report(args, &active, 1);
     }
@@ -279,6 +520,7 @@ fn bad_input_and_usage_exit_2() {
     let garbage = fixture("garbage.s1p", "not data\n");
     let three = fixture("three.s3p", "1e9 0 0 0 0 0 0\n0 0 0 0 0 0\n0 0 0 0 0 0\n");
     let good = fixture("good.s1p", "1e9 0 0\n");
+    let pair = fixture("pair.s2p", "1e9 0 0 0 0 0 0 0\n");
     for (args, file) in [
         (&["check"][..], &missing),
         (&["check"], &garbage),
@@ -289,11 +531,17 @@ fn bad_input_and_usage_exit_2() {
         (&["check", "--strict=stability"], &good),
         (&["check", "--passivity-tol", "-1"], &good),
         (&["frobnicate"], &good),
+        (&["transformer"], &three),
+        (&["transformer"], &good),
+        (&["transformer", "--mode", "se"], &pair),
     ] {
         let output = sparam(args, file);
         assert_eq!(output.status.code(), Some(2), "{args:?} {output:?}");
         assert!(output.stdout.is_empty() && !output.stderr.is_empty());
     }
+    // The port count is named.
+    let output = sparam(&["transformer"], &three);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("2 ports, but received 3"));
 }
 
 // Linux filenames are arbitrary bytes; macOS rejects ones that are not UTF-8.

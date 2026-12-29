@@ -1,8 +1,9 @@
-//! `sparam check` and `sparam inductor`: deterministic, bounded JSON reports of
-//! a Touchstone file. `sparam deembed` writes a corrected two-port with an
-//! optional JSON report. `sparam fit` writes a fitted passive SPICE subcircuit
-//! and a report. See [`USAGE`] and [`fit`]. [`SCHEMA_VERSION`] and that of
-//! [`fit`] change when a field is removed or changes meaning.
+//! `sparam check`, `sparam inductor` and `sparam transformer`: deterministic,
+//! bounded JSON reports of a Touchstone file. `sparam deembed` writes a
+//! corrected two-port with an optional JSON report. `sparam fit` writes a fitted
+//! passive SPICE subcircuit and a report; see [`fit`]. [`USAGE`] is the
+//! interface; [`SCHEMA_VERSION`] and that of [`fit`] change when a field is
+//! removed or changes meaning.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -18,7 +19,7 @@ use sparam::checks::{
 };
 use sparam::deembed::{deembed_open, deembed_open_short, deembed_short, deembed_short_open};
 use sparam::network::{Complex, Network};
-use sparam::passives::{self, Mode};
+use sparam::passives::{self, Mode, TwoPortImpedance};
 use sparam::touchstone::{read_file, write_string, WriteOptions};
 
 #[path = "sparam/fit.rs"]
@@ -36,29 +37,32 @@ const DEFAULT_MAX_POINTS: usize = 1000;
 const MAX_VECTOR_PORTS: usize = 64;
 
 const USAGE: &str = "\
-usage: sparam check    <file.sNp> [options]
-       sparam inductor <file.s1p|file.s2p> [--mode se|diff] [options]
-       sparam deembed --method <open|short|open-short|short-open>
+usage: sparam check       <file.sNp> [options]
+       sparam inductor    <file.s1p|file.s2p> [--mode se|diff] [options]
+       sparam transformer <file.s2p> [options]
+       sparam deembed     --method <open|short|open-short|short-open>
               --dut <meas.s2p> [--open <open.s2p>] [--short <short.s2p>]
               -o <dut.s2p> [--json <report.json>]
-       sparam fit      <file.sNp> -o <out.sp> --report <fit.json> [fit options]
+       sparam fit         <file.sNp> -o <out.sp> --report <fit.json> [fit options]
 
-check     passivity and reciprocity of every sample; for a 2-port also
-          K, |Delta|, mu, mu', MSG, MAG and Mason's U
-inductor  L, R, Q, Q_max and the self-resonant frequency
-deembed   remove lumped pads and leads from the measurement --dut and write
-          the corrected two-port to -o, in the references of --dut.
-          open needs --open (shunt parasitics); short needs --short (series);
-          open-short and short-open need both. open-short has the shunt
-          parasitics nearer the probes, short-open the series ones. Standards
-          a method does not use are rejected. Frequencies must match. Noise
-          data is dropped. The -o name must end in .s2p. --json writes
-          schema_version, command, method, ports and samples, to a file
-          other than that of -o.
-fit       fit an admittance model, enforce passivity and write it as a SPICE
-          subcircuit (pins p1 .. pN ref) with a JSON report
+check       passivity and reciprocity of every sample; for a 2-port also
+            K, |Delta|, mu, mu', MSG, MAG and Mason's U
+inductor    L, R, Q, Q_max and the self-resonant frequency
+transformer L_1, L_2, R_1, R_2, M, k, n, Q_1, Q_2 and G_max of a two-winding
+            transformer: primary on port 1, secondary on port 2
+deembed     remove lumped pads and leads from the measurement --dut and write
+            the corrected two-port to -o, in the references of --dut.
+            open needs --open (shunt parasitics); short needs --short (series);
+            open-short and short-open need both. open-short has the shunt
+            parasitics nearer the probes, short-open the series ones. Standards
+            a method does not use are rejected. Frequencies must match. Noise
+            data is dropped. The -o name must end in .s2p. --json writes
+            schema_version, command, method, ports and samples, to a file
+            other than that of -o.
+fit         fit an admittance model, enforce passivity and write it as a SPICE
+            subcircuit (pins p1 .. pN ref) with a JSON report
 
-options of check and inductor:
+options of check, inductor and transformer:
   --strict[=CHECKS]     exit 1 if a check fails. CHECKS is a comma-separated
                         list of `passivity` and `reciprocity`; default both.
                         Stability never fails. For an active device, use
@@ -70,7 +74,9 @@ options of check and inductor:
 
 Lists that were cut carry \"truncated\": true; summaries always cover every
 sample. A number is null if undefined and \"inf\" or \"-inf\" if infinite.
-Gains are linear power ratios. Ports are numbered from 1.
+Gains are linear power ratios. Ports are numbered from 1. In transformer, M
+and k are signed, n is the turns ratio secondary over primary, and G_max is
+the maximum available gain, null unless the sample is unconditionally stable.
 
 fit options:
   -o, --output FILE     the subcircuit
@@ -112,6 +118,7 @@ struct Options {
 enum Command {
     Check,
     Inductor,
+    Transformer,
 }
 
 fn parse(arguments: &[OsString]) -> Result<Options, String> {
@@ -119,6 +126,7 @@ fn parse(arguments: &[OsString]) -> Result<Options, String> {
     let command = match arguments.next() {
         Some(name) if name == "check" => Command::Check,
         Some(name) if name == "inductor" => Command::Inductor,
+        Some(name) if name == "transformer" => Command::Transformer,
         Some(other) => return Err(format!("unknown command `{}`", other.to_string_lossy())),
         None => return Err("missing command".to_owned()),
     };
@@ -371,6 +379,49 @@ fn report(options: &Options) -> Result<(Value, bool), String> {
                             "l_h": number(p.inductance_h),
                             "r_ohm": number(p.resistance_ohm),
                             "q": number(p.q),
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        Command::Transformer => {
+            let extraction = passives::extract_transformer_with_limit(&network, options.max_points)
+                .map_err(|error| error.to_string())?;
+            report["command"] = json!("transformer");
+            report["undefined_samples"] = json!(extraction.undefined_samples);
+            report["undefined_g_max_samples"] = json!(extraction.undefined_g_max_samples);
+            report["points"] = report_list(
+                extraction.total_points,
+                extraction
+                    .points
+                    .iter()
+                    .map(|p| {
+                        let real = |entry: fn(TwoPortImpedance) -> Complex<f64>| {
+                            p.impedance.map(|z| number(entry(z).re))
+                        };
+                        let imaginary = |entry: fn(TwoPortImpedance) -> Complex<f64>| {
+                            p.impedance.map(|z| number(entry(z).im))
+                        };
+                        json!({
+                            "frequency_hz": p.frequency_hz,
+                            "z11_re_ohm": real(|z| z.z11),
+                            "z11_im_ohm": imaginary(|z| z.z11),
+                            "z12_re_ohm": real(|z| z.z12),
+                            "z12_im_ohm": imaginary(|z| z.z12),
+                            "z21_re_ohm": real(|z| z.z21),
+                            "z21_im_ohm": imaginary(|z| z.z21),
+                            "z22_re_ohm": real(|z| z.z22),
+                            "z22_im_ohm": imaginary(|z| z.z22),
+                            "l1_h": number(p.l1_h),
+                            "l2_h": number(p.l2_h),
+                            "r1_ohm": number(p.r1_ohm),
+                            "r2_ohm": number(p.r2_ohm),
+                            "m_h": number(p.m_h),
+                            "k": number(p.k),
+                            "n": number(p.n),
+                            "q1": number(p.q1),
+                            "q2": number(p.q2),
+                            "g_max": p.g_max.map(number),
                         })
                     })
                     .collect(),
