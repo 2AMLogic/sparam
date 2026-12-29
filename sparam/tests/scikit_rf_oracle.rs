@@ -1034,3 +1034,46 @@ fn multiline_trl_agrees_with_scikit_rf() {
     // The first line crosses a half-wave relative to the thru at 4 and 8 GHz.
     compare_trl(&axis, 0.013, &[0.038, 0.052, 0.077]);
 }
+
+/// Π branches against those computed from the oracle's admittance matrices, at
+/// unequal references.
+#[test]
+fn pi_model_matches_skrf_admittances() {
+    if skipped("pi_model_matches_skrf_admittances") {
+        return;
+    }
+    let mut random = Sequence(28);
+    let input: Vec<_> = (0..SAMPLES).map(|_| random.matrix(2, 0.3)).collect();
+    let frequencies = vec![1.0e9, 2.0e9, 3.0e9];
+    let references = vec![50.0, 75.0];
+    let network = Network::new(frequencies, references.clone(), input.clone()).unwrap();
+    let model = sparam::passives::extract_pi_model(&network).unwrap();
+    let case = Case {
+        label: "pi".to_owned(),
+        operation: "s2y",
+        new_references: references.clone(),
+        references,
+        input,
+        ours: Vec::new(),
+    };
+    let admittances = ask(std::slice::from_ref(&case)).remove(0);
+    for (p, y) in model.points.iter().zip(&admittances) {
+        let omega = std::f64::consts::TAU * p.frequency_hz;
+        let ours = [
+            c(p.r_s_ohm, omega * p.l_s_h),
+            c(p.g_p1_s, omega * p.c_p1_f),
+            c(p.g_p2_s, omega * p.c_p2_f),
+        ];
+        let theirs = [
+            -c(1.0, 0.0) / y[(0, 1)],
+            y[(0, 0)] + y[(0, 1)],
+            y[(1, 1)] + y[(1, 0)],
+        ];
+        for (ours, theirs) in ours.into_iter().zip(theirs) {
+            assert!(
+                (ours - theirs).norm() <= CONVERSION_TOLERANCE * theirs.norm(),
+                "{ours} != {theirs}"
+            );
+        }
+    }
+}

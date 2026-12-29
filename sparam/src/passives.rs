@@ -1,5 +1,78 @@
 //! Inductor and resonator figures from sampled one- and two-port data.
 //!
+//! [`extract`] reports input-impedance figures, described below.
+//! [`extract_pi_model`] splits a two-port into the three branches of a Π model:
+//!
+//! ```text
+//!   port 1 o----+----[ R_s + L_s ]----+----o port 2
+//!               |                     |
+//!          G_p1 ∥ C_p1           G_p2 ∥ C_p2
+//!               |                     |
+//!              ref                   ref
+//! ```
+//!
+//! # Π branches
+//!
+//! With currents into the ports, the branches follow from the admittance matrix:
+//!
+//! ```text
+//! R_s + jω L_s   = −1 / Y12
+//! G_p1 + jω C_p1 = Y11 + Y12
+//! G_p2 + jω C_p2 = Y22 + Y21
+//! ```
+//!
+//! This is the two-port Π equivalent of microwave network theory (Pozar,
+//! *Microwave Engineering*, 4th ed., §4.2). It is the topology of the spiral
+//! inductor model of C. P. Yue and S. S. Wong, "Physical modeling of spiral
+//! inductors on silicon," *IEEE Trans. Electron Devices*, vol. 47, no. 3,
+//! pp. 560–568, 2000, reduced to one equivalent `R`, `L` or `G`, `C` pair per
+//! branch at each frequency. The elements are apparent values: a capacitance
+//! across the series branch makes `L_s` and `R_s` frequency dependent,
+//! and an oxide and substrate network appears as a frequency-dependent `G_p`
+//! and `C_p`. They are not clamped to be positive.
+//!
+//! **Nonreciprocal data.** The formulas are applied as written, so the series
+//! branch uses `Y12` alone and the second shunt uses `Y21`. Each sample reports
+//! `|Y12 − Y21| / max(|Y12|, |Y21|)` as its reciprocity residual; a Π model
+//! describes a sample only as well as that residual is small.
+//!
+//! **Arithmetic.** `Y` is formed exactly from the binary input entries. From
+//! `S`, with references `Z1` and `Z2`, `r = Z1/Z2` and
+//! `Δ = (1 + S11)(1 + S22) − S12 S21`,
+//!
+//! ```text
+//! Y11 + Y12 = ((1 − S11)(1 + S22) + S12 S21 − 2 S12 √r) / (Z1 Δ)
+//! Y22 + Y21 = (((1 + S11)(1 − S22) + S12 S21) r − 2 S21 √r) / (Z1 Δ)
+//! ```
+//!
+//! Each sum is one quotient, with `√r` kept symbolic, and is rounded once, so
+//! the two nearly opposite admittances are never rounded apart. This removes
+//! the cancellation error of the arithmetic, not the sensitivity of a small
+//! shunt to errors in `S` itself. A Touchstone file of `Y` or `Z` data is read
+//! as `S` and takes this path.
+//!
+//! **Conditioning.** The metric of shunt 1 is `ω |C_p1| / |Y12|` and that of
+//! shunt 2 is `ω |C_p2| / |Y21|`: the size of the shunt susceptance relative to
+//! the series admittance it is separated from. A metric below
+//! [`PI_CONDITIONING_THRESHOLD`] flags that shunt as ill-conditioned: its
+//! capacitance is within a few thousand units in the last place of the
+//! cancelling terms and carries no reliable digits. There is no metric at
+//! `f = 0` or where `Y12` (or `Y21`) is zero.
+//!
+//! **Q and resonance.** `Q = Im Z / Re Z` and the self-resonant frequency are
+//! as below for three terminations: port 1 with port 2 shorted (`Z = 1/Y11`),
+//! port 2 with port 1 shorted (`Z = 1/Y22`), and the balanced drive
+//! (`Z = 4 / (Y11 + Y22 − Y12 − Y21)`).
+//!
+//! **Undefined samples.** `L_s`, `C_p1` and `C_p2` are NaN at `f = 0`; `R_s`,
+//! `G_p1` and `G_p2` are not. `R_s` and `L_s` are NaN where `Y12 = 0`. All of a
+//! sample is NaN if `Y` does not exist (`Δ = 0`), and a branch value outside
+//! the finite `f64` range is NaN.
+//!
+//! # Input impedance
+//!
+//! [`extract`] takes its impedance from the drive:
+//!
 //! # Input impedance
 //!
 //! | ports | [`Mode`] | impedance |
@@ -39,6 +112,9 @@
 //! a one-port, a short-circuit mode for `Y`) or if the admittance to be
 //! inverted is zero. `L` is NaN at `f = 0`. `Q` is `±∞` when `Re Z = 0` and
 //! `Im Z ≠ 0`, and NaN when both are zero.
+
+mod pi;
+pub use pi::*;
 
 use std::f64::consts::PI;
 

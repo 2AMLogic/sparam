@@ -7,7 +7,7 @@ Touchstone (`.sNp`) S-parameter networks.
 files, convert and combine networks, fit and verify rational scattering and
 admittance models, emit verified passive models of either kind as SPICE
 subcircuits, check sampled data for passivity, reciprocity and causality, and
-report two-port stability and inductor figures as JSON. `sparam fit` turns a
+report two-port stability, inductor figures and Π-model branches as JSON. `sparam fit` turns a
 Touchstone file into a passive SPICE subcircuit.
 
 ## Status
@@ -34,19 +34,24 @@ runs the fit-to-SPICE chain.
 | `time_domain` | Unwrapped phase, group delay, windowed impulse and step responses, reflection TDR impedance |
 | `spice` | SPICE subcircuits from verified passive admittance and scattering models |
 | `checks` | Passivity and reciprocity of sampled data; two-port `K`, `mu`, `mu'`, `\|Delta\|`, MSG, MAG and Mason's `U` |
-| `passives` | Inductor `L(f)`, `R(f)`, `Q(f)`, `Q_max` and self-resonant frequency, single-ended or differential |
+| `passives` | Inductor `L(f)`, `R(f)`, `Q(f)`, `Q_max` and self-resonant frequency, single-ended or differential; two-port Π-model series `L`, `R` and shunt `C`, `G` |
 
 ### Command line
 
 ```sh
 cargo run -p sparam -- check amplifier.s2p
 cargo run -p sparam -- inductor spiral.s2p --mode diff
+cargo run -p sparam -- pi spiral.s2p
 cargo run -p sparam -- fit spiral.s2p -o spiral.sp --report spiral.json
 ```
 
 `check` reports passivity, reciprocity and, for a two-port, stability and gain.
 `inductor` reports the passive-component figures with the same passivity and
-reciprocity summaries. The output is deterministic JSON (`schema_version` 1),
+reciprocity summaries.
+`pi` splits a two-port into the series `L_s`, `R_s` and shunt `C_p`, `G_p` of a
+Π model at every frequency, with port and differential `Q` and self-resonance,
+the `Y12`/`Y21` reciprocity residual and a warning for each shunt too small to
+separate from the series branch. The output is deterministic JSON (`schema_version` 1),
 and its lists are bounded by `--max-violations` (default 20) and `--max-points`
 (default 1000), each marked `truncated` when cut. Tolerances default to `1e-8`
 for passivity and `1e-6` for reciprocity. `--strict` exits with status 1 when
@@ -54,7 +59,8 @@ passivity or reciprocity fails; `--strict=passivity` or `--strict=reciprocity`
 selects one. Unreadable input exits with status 2. `sparam --help` lists the
 options; the [`checks`](sparam/src/checks.rs) and
 [`passives`](sparam/src/passives.rs) module documentation states the formulas
-and how undefined values are reported.
+and how undefined values are reported; the latter also gives the Π-model
+conditioning metric, Q terminations and resonance convention.
 
 `fit` reads the file with its per-port references, fits a reciprocal admittance
 model, enforces passivity and writes a `.SUBCKT` (pins `p1` … `pN` `ref`) and a
