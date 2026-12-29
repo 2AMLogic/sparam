@@ -71,7 +71,7 @@ short:
 The open standard leaves the DUT plane empty; the short shorts both DUT
 terminals to ground. All inputs are two-ports on exactly the same frequencies,
 each with its own real positive per-port references. The `-o` file is
-Touchstone 1.x, so its name must end in `.s2p`. The output has the
+Touchstone 1.x, so its name must end in `.s2p` (case-insensitive). The output has the
 references of `--dut` and no noise data; noise is not de-embedded. The optional
 `--json` report holds `schema_version` (1), `command` (`deembed`), `method`,
 `ports` and `samples`. A missing or unused standard, an unreadable file, a

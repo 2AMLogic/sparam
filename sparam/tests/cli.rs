@@ -353,6 +353,10 @@ fn deembed_writes_the_dut_and_an_optional_report() {
         assert_eq!(run.status.code(), Some(0), "{run:?}");
         assert!(run.stdout.is_empty() && !report.exists());
 
+        // Both files may already contain a longer result.
+        let previous = vec![b'x'; std::fs::metadata(&output).unwrap().len() as usize + 512];
+        std::fs::write(&output, &previous).unwrap();
+        std::fs::write(&report, &previous).unwrap();
         flags.push(("--json", &report));
         let run = deembed(method, &flags);
         assert_eq!(run.status.code(), Some(0), "{run:?}");
@@ -461,7 +465,12 @@ fn deembed_output_must_be_named_s2p() {
             &[("--dut", &dut), ("--open", &open), ("-o", output)],
         )
     };
-    for name in ["corrected.ts", "corrected.s3p", "corrected"] {
+    for name in [
+        "corrected.ts",
+        "corrected.s3p",
+        "corrected.s02p",
+        "corrected",
+    ] {
         let output = temporary(name);
         let run = run(&output);
         assert_eq!(run.status.code(), Some(2), "{name}: {run:?}");
@@ -474,10 +483,8 @@ fn deembed_output_must_be_named_s2p() {
     assert_eq!(read_file(&output, None).unwrap().network.port_count(), 2);
 }
 
-#[cfg(unix)]
 #[test]
 fn deembed_rejects_one_file_for_both_outputs() {
-    use std::os::unix::fs::symlink;
     let directory = temporary("one-destination");
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(directory.join("sub")).unwrap();
@@ -486,8 +493,8 @@ fn deembed_rejects_one_file_for_both_outputs() {
         "alias-open.s2p",
         "1e9 1 0 0 0 0 0 1 0\n2e9 1 0 0 0 0 0 1 0\n",
     );
-    let fails = |output: &PathBuf, json: &PathBuf| {
-        let run = deembed(
+    let run = |output: &PathBuf, json: &PathBuf| {
+        deembed(
             "open",
             &[
                 ("--dut", &dut),
@@ -495,20 +502,20 @@ fn deembed_rejects_one_file_for_both_outputs() {
                 ("-o", output),
                 ("--json", json),
             ],
-        );
+        )
+    };
+    let fails = |output: &PathBuf, json: &PathBuf| {
+        let run = run(output, json);
         assert_eq!(run.status.code(), Some(2), "{json:?}: {run:?}");
         assert!(String::from_utf8_lossy(&run.stderr).contains("same file"));
     };
 
     // Other spellings of a file that does not exist yet.
     let new = directory.join("new.s2p");
-    let dangling = directory.join("dangling.json");
-    symlink("new.s2p", &dangling).unwrap();
     for json in [
         new.clone(),
         directory.join("./new.s2p"),
         directory.join("sub/../new.s2p"),
-        dangling,
     ] {
         fails(&new, &json);
         assert!(!new.exists());
@@ -517,12 +524,73 @@ fn deembed_rejects_one_file_for_both_outputs() {
     // Aliases of an existing file, which keeps its contents.
     let kept = directory.join("kept.s2p");
     std::fs::write(&kept, "kept").unwrap();
-    let soft = directory.join("soft.json");
-    symlink(&kept, &soft).unwrap();
     let hard = directory.join("hard.json");
     std::fs::hard_link(&kept, &hard).unwrap();
-    for json in [directory.join("./kept.s2p"), soft, hard] {
+    for json in [directory.join("./kept.s2p"), hard] {
         fails(&kept, &json);
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept");
     }
+
+    // Check the rules of the actual volume. Both names start out absent.
+    let upper = directory.join("NEW.S2P");
+    if directory.join("KEPT.S2P").try_exists().unwrap() {
+        fails(&new, &upper);
+        assert!(!new.exists());
+    } else {
+        let run = run(&new, &upper);
+        assert_eq!(run.status.code(), Some(0), "{run:?}");
+        assert_eq!(read_file(&new, None).unwrap().network.port_count(), 2);
+        let report: Value = serde_json::from_slice(&std::fs::read(&upper).unwrap()).unwrap();
+        assert_eq!(report["command"], "deembed");
+        std::fs::remove_file(&new).unwrap();
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let soft = directory.join("soft.json");
+        symlink(&kept, &soft).unwrap();
+        fails(&kept, &soft);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept");
+
+        let dangling = directory.join("dangling.s2p");
+        symlink("new.s2p", &dangling).unwrap();
+        fails(&new, &dangling);
+        fails(&dangling, &new);
+        assert!(!new.exists());
+        assert!(dangling.is_symlink());
+    }
+}
+
+#[test]
+fn deembed_preserves_outputs_when_the_report_cannot_be_opened() {
+    let dut = fixture("report-error-dut.s2p", AMPLIFIER);
+    let directory = temporary("report-open-error");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir(&directory).unwrap();
+    let output = directory.join("network.s2p");
+    let report = directory.join("absent-dir/report.json");
+    let run = || {
+        deembed(
+            "open",
+            &[
+                ("--dut", &dut),
+                ("--open", &dut),
+                ("-o", &output),
+                ("--json", &report),
+            ],
+        )
+    };
+
+    let failed = run();
+    assert_eq!(failed.status.code(), Some(2), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("report.json"));
+    assert!(!output.exists());
+
+    let previous = std::fs::read(&dut).unwrap();
+    std::fs::write(&output, &previous).unwrap();
+    let failed = run();
+    assert_eq!(failed.status.code(), Some(2), "{failed:?}");
+    assert_eq!(std::fs::read(&output).unwrap(), previous);
+    assert!(!report.exists());
 }

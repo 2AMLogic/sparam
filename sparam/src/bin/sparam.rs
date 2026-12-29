@@ -4,10 +4,12 @@
 //! [`SCHEMA_VERSION`] changes when a field is removed or changes meaning.
 
 use std::ffi::OsString;
-use std::io::Write as _;
+use std::fs::File;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use same_file::Handle;
 use serde_json::{json, Value};
 use sparam::checks::{
     self, Passivity, Reciprocity, DEFAULT_MAX_VIOLATIONS, DEFAULT_PASSIVITY_TOLERANCE,
@@ -16,7 +18,7 @@ use sparam::checks::{
 use sparam::deembed::{deembed_open, deembed_open_short, deembed_short, deembed_short_open};
 use sparam::network::{Complex, Network};
 use sparam::passives::{self, Mode};
-use sparam::touchstone::{port_count_from_path, read_file, write_file, WriteOptions};
+use sparam::touchstone::{read_file, write_string, WriteOptions};
 
 const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_MAX_POINTS: usize = 1000;
@@ -408,12 +410,11 @@ fn parse_deembed(arguments: &[OsString]) -> Result<Deembed, String> {
     }
     let output = PathBuf::from(output.ok_or("missing -o")?);
     // The output is version 1.x, which declares its port count in the name.
-    if port_count_from_path(&output) != Some(2) {
+    if !output
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("s2p"))
+    {
         return Err("the -o file name must end in .s2p".to_owned());
-    }
-    let json = json.map(PathBuf::from);
-    if json.as_deref().is_some_and(|json| same_file(&output, json)) {
-        return Err("-o and --json name the same file".to_owned());
     }
     Ok(Deembed {
         method,
@@ -421,41 +422,91 @@ fn parse_deembed(arguments: &[OsString]) -> Result<Deembed, String> {
         open: open.map(PathBuf::from),
         short: short.map(PathBuf::from),
         output,
-        json,
+        json: json.map(PathBuf::from),
     })
 }
 
-/// Whether writing to `a` and to `b` would reach one file, existing or not.
-fn same_file(a: &Path, b: &Path) -> bool {
-    // Hard links have distinct canonical paths, so compare the files.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
-            return (a.dev(), a.ino()) == (b.dev(), b.ino());
-        }
-    }
-    destination(a) == destination(b)
+/// Open for writing without touching existing contents. If preparation fails,
+/// remove any empty file this invocation created, including a symlink's target.
+struct OutputFile {
+    file: File,
+    created: Option<PathBuf>,
 }
 
-/// The path that writing to `path` creates or replaces: symbolic links are
-/// followed, even to a file that does not exist yet.
-fn destination(path: &Path) -> PathBuf {
-    let mut path = path.to_path_buf();
-    // The bound ends a loop of links; writing to one fails anyway.
-    for _ in 0..40 {
-        let Ok(target) = std::fs::read_link(&path) else {
-            break;
-        };
-        path = path.parent().unwrap_or(Path::new("")).join(target);
+impl OutputFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        match File::options().write(true).open(path) {
+            Ok(file) => {
+                return Ok(Self {
+                    file,
+                    created: None,
+                })
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+
+        // Exclusive creation tells us which entry we own and can clean up.
+        // Follow a dangling link so cleanup removes its target and preserves the link.
+        let mut target = path.to_owned();
+        for _ in 0..=40 {
+            match target.read_link() {
+                Ok(link) => target.set_file_name(link),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let file = File::options().write(true).create_new(true).open(&target)?;
+                    return Ok(Self {
+                        file,
+                        created: Some(target),
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("too many symbolic links in output path"))
     }
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    match (std::fs::canonicalize(parent), path.file_name()) {
-        (Ok(parent), Some(name)) => parent.join(name),
-        _ => path,
+
+    fn identity(&self) -> io::Result<Handle> {
+        Handle::from_file(self.file.try_clone()?)
+    }
+
+    // Cleanup only the empty entry we reserved. A concurrent writer may have
+    // populated it or replaced its name while the other output was opening.
+    fn owns_empty_entry(&self, path: &Path) -> io::Result<bool> {
+        let entry = path.symlink_metadata()?;
+        if !entry.is_file() || entry.len() != 0 {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        {
+            // stat also works if the umask made the new file write-only.
+            use std::os::unix::fs::MetadataExt;
+            let held = self.file.metadata()?;
+            Ok((entry.dev(), entry.ino()) == (held.dev(), held.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Handle::from_path(path)? == self.identity()?)
+        }
+    }
+
+    fn write(mut self, contents: &[u8]) -> io::Result<()> {
+        // A device such as /dev/null accepts writes but cannot be truncated.
+        if self.file.metadata()?.is_file() {
+            self.file.set_len(0)?;
+        }
+        self.file.write_all(contents)?;
+        self.created = None;
+        Ok(())
+    }
+}
+
+impl Drop for OutputFile {
+    fn drop(&mut self) {
+        if let Some(path) = &self.created {
+            if self.owns_empty_entry(path).unwrap_or(false) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -484,11 +535,30 @@ fn run_deembed(options: &Deembed) -> Result<(), String> {
         "ports": corrected.port_count(),
         "samples": corrected.sample_count(),
     });
-    write_file(&options.output, &corrected.into(), WriteOptions::default())
-        .map_err(|error| format!("cannot write {}: {error}", options.output.display()))?;
-    if let Some(path) = &options.json {
-        std::fs::write(path, format!("{report}\n"))
-            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let text = write_string(&corrected.into(), WriteOptions::default())
+        .map_err(|error| error.to_string())?;
+    let write_error = |path: &Path, e: io::Error| format!("cannot write {}: {e}", path.display());
+    let network = OutputFile::open(&options.output).map_err(|e| write_error(&options.output, e))?;
+    let report_output = if let Some(path) = &options.json {
+        let json = OutputFile::open(path).map_err(|e| write_error(path, e))?;
+        let network_id = network
+            .identity()
+            .map_err(|e| write_error(&options.output, e))?;
+        let report_id = json.identity().map_err(|e| write_error(path, e))?;
+        if network_id == report_id {
+            return Err("-o and --json name the same file".into());
+        }
+        Some((path, json))
+    } else {
+        None
+    };
+
+    network
+        .write(text.as_bytes())
+        .map_err(|e| write_error(&options.output, e))?;
+    if let Some((path, file)) = report_output {
+        file.write(format!("{report}\n").as_bytes())
+            .map_err(|e| write_error(path, e))?;
     }
     Ok(())
 }
