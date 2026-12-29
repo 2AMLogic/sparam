@@ -33,7 +33,7 @@ use sparam::network::resample::Interpolation;
 use sparam::network::{Complex, ComplexMatrix, Network, YParameters, ZParameters};
 use sparam::time_domain::{TimeOptions, Window};
 use sparam::touchstone::NoisePoint;
-use sparam::vecfit::{fit_admittance, FitSettings};
+use sparam::vecfit::{fit_admittance, fit_scattering_direct, FitSettings, Reciprocity};
 
 /// Largest entry error of a conversion, relative to the largest entry of the
 /// oracle's matrix.
@@ -43,6 +43,10 @@ const CONVERSION_TOLERANCE: f64 = 1e-11;
 /// largest entry of the matrix it is compared with. Applies to each fit against
 /// the known response and to the two fits against each other.
 const FIT_TOLERANCE: f64 = 1e-10;
+
+/// Largest absolute error of a complex S entry of a scattering fit at a
+/// held-out frequency, against the known response and between the two fits.
+const SCATTERING_FIT_TOLERANCE: f64 = 1e-9;
 
 /// Largest entry error of a resampled matrix, relative to the largest entry
 /// of the oracle's matrix.
@@ -629,6 +633,94 @@ fn rational_fits_agree_with_the_known_response_and_each_other() {
         "between the fits: {:e}",
         worst[2]
     );
+}
+
+/// An asymmetric two-port with unequal references: one real pole and one
+/// conjugate pair, different forward and reverse responses, and `S11 = −1` at
+/// DC, so there is no admittance there.
+fn known_scattering(frequency: f64) -> ComplexMatrix {
+    let tau = 2.0 * std::f64::consts::PI;
+    let s = c(0.0, tau * frequency);
+    let low = 1.0 / (1.0 + s / (tau * 3.0e9));
+    let pole = c(-tau * 4.0e8, tau * 2.0e9);
+    let resonance = |residue: Complex<f64>| {
+        tau * 3.0e8 * (residue / (s - pole) + residue.conj() / (s - pole.conj()))
+    };
+    // The resonant part of S11 is removed at DC so that S11(0) stays −1.
+    let shape = resonance(c(0.2, 0.1));
+    let at_dc = -2.0 * tau * 3.0e8 * (c(0.2, 0.1) / pole).re;
+    ComplexMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            -low + shape - low * at_dc,
+            low * 0.05 + resonance(c(0.02, -0.01)),
+            low * 2.0 + resonance(c(-0.4, 0.3)),
+            0.1 + resonance(c(0.05, 0.2)),
+        ],
+    )
+}
+
+#[test]
+fn scattering_fits_agree_with_the_known_response_and_each_other() {
+    if skipped("scattering_fits_agree_with_the_known_response_and_each_other") {
+        return;
+    }
+    let frequencies: Vec<f64> = (0..60).map(|index| 2.0e8 * f64::from(index)).collect();
+    let held_out: Vec<f64> = (0..59)
+        .map(|index| 2.0e8 * f64::from(index) + 1.0e8)
+        .collect();
+    let references = [50.0, 75.0];
+    let exact: Vec<_> = frequencies.iter().map(|&f| known_scattering(f)).collect();
+    let settings = FitSettings {
+        real_poles: 1,
+        conjugate_pairs: 1,
+        max_iterations: 60,
+        tolerance: 1.0e-8,
+        reciprocity_tolerance: 1.0e-9,
+    };
+    let samples = Network::new(frequencies.clone(), references.to_vec(), exact.clone()).unwrap();
+    let fit = fit_scattering_direct(&samples, &settings, Reciprocity::General).unwrap();
+
+    let mut request = format!(
+        "2 {} {} {} {}\n",
+        frequencies.len(),
+        held_out.len(),
+        settings.real_poles,
+        settings.conjugate_pairs
+    );
+    push_numbers(&mut request, &references);
+    push_numbers(&mut request, &frequencies);
+    push_numbers(&mut request, &held_out);
+    push_matrices(&mut request, &exact);
+    let mut numbers = oracle("sfit", &request).into_iter();
+    let theirs = read_matrices(&mut numbers, held_out.len(), 2);
+    assert_eq!(numbers.next(), None, "oracle output is too long");
+
+    let mut worst = [0.0_f64; 3];
+    for (&frequency, theirs) in held_out.iter().zip(&theirs) {
+        let ours = fit.model().evaluate(frequency);
+        let exact = known_scattering(frequency);
+        let pairs = [(&ours, &exact), (theirs, &exact), (&ours, theirs)];
+        for (worst, (left, right)) in worst.iter_mut().zip(pairs) {
+            for (left, right) in left.iter().zip(right.iter()) {
+                let error = (left - right).norm();
+                // `f64::max` would drop a NaN.
+                assert!(error.is_finite());
+                *worst = worst.max(error);
+            }
+        }
+    }
+    eprintln!(
+        "worst errors: sparam {:e}, scikit-rf {:e}, between them {:e}",
+        worst[0], worst[1], worst[2]
+    );
+    for (worst, label) in worst
+        .into_iter()
+        .zip(["sparam fit", "scikit-rf fit", "between the fits"])
+    {
+        assert!(worst <= SCATTERING_FIT_TOLERANCE, "{label}: {worst:e}");
+    }
 }
 
 /// Random 2-ports with unequal references on the given axes. Their phase is

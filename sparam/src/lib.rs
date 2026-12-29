@@ -6,11 +6,14 @@
 //! frequency and, when they violate, repairs by perturbing their residues;
 //! [`causality`] reports the Kramers-Kronig residual of sampled data and
 //! [`spice`] emits a verified passive model as a SPICE subcircuit.
+//! [`vecfit`] also fits rational scattering models directly from `S`; those are
+//! not passivity-verified and cannot be emitted to SPICE.
+//! [`time_domain`] gives phase, group delay and time-domain responses.
+//! [`trl`] removes distributed two-port fixtures using thru-reflect-line standards.
+//!
 //! [`checks`] tests sampled data for passivity and reciprocity and computes
 //! two-port stability and gain figures. [`passives`] extracts inductor figures.
 //! The `sparam` binary reports the checks and inductor figures as JSON.
-//! [`time_domain`] gives phase, group delay and time-domain responses.
-//! [`trl`] removes distributed two-port fixtures using thru-reflect-line standards.
 
 pub mod causality;
 pub mod checks;

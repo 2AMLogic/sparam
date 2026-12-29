@@ -1,6 +1,6 @@
 """Run scikit-rf as an external oracle for the tests of sparam.
 
-Usage: scikit_rf_oracle.py {convert|connect|innerconnect|interpolate|groupdelay|time|fit|noise|trl} < request > response
+Usage: scikit_rf_oracle.py {convert|connect|innerconnect|interpolate|groupdelay|time|fit|sfit|noise|trl} < request > response
 
 Requests and responses are whitespace-separated text. A matrix is N*N
 "real imaginary" pairs in row-major order, rows being response ports.
@@ -42,6 +42,11 @@ response, unpadded, 2 * SAMPLES - 1 numbers each.
 fit: one record of admittance samples
     N SAMPLES REAL_POLES POLE_PAIRS  z0[N]  frequency_hz[SAMPLES]  matrix[SAMPLES]
 The response holds the fitted admittance matrix at every sample frequency.
+
+sfit: one record of scattering samples
+    N SAMPLES REQUESTS REAL_POLES POLE_PAIRS
+    z0[N]  frequency_hz[SAMPLES]  requested_hz[REQUESTS]  matrix[SAMPLES]
+The response holds the fitted scattering matrix at every requested frequency.
 
 noise: any number of records
     SAMPLES SOURCES  frequency_hz[SAMPLES]
@@ -268,6 +273,34 @@ def fit(tokens):
     write(response)
 
 
+def scattering_fit(tokens):
+    ports, samples, requests, real_poles, pole_pairs = tokens.integers(5)
+    z0 = tokens.reals(ports)
+    frequencies = tokens.reals(samples)
+    requested = tokens.reals(requests)
+    scattering = tokens.matrices(samples, ports)
+    if not tokens.done():
+        raise ValueError("trailing data in request")
+    network = skrf.Network(
+        f=frequencies, f_unit="hz", s=scattering, z0=z0, s_def=S_DEF
+    )
+    fitting = VectorFitting(network)
+    fitting.vector_fit(
+        n_poles_real=real_poles,
+        n_poles_cmplx=pole_pairs,
+        init_pole_spacing="log",
+        parameter_type="s",
+        fit_constant=True,
+        fit_proportional=False,
+        enforce_dc=False,
+    )
+    response = np.empty((requests, ports, ports), dtype=complex)
+    for row in range(ports):
+        for column in range(ports):
+            response[:, row, column] = fitting.get_model_response(row, column, requested)
+    write(response)
+
+
 def noise(tokens):
     while not tokens.done():
         samples, sources = tokens.integers(2)
@@ -362,6 +395,7 @@ if __name__ == "__main__":
             "groupdelay": group_delay,
             "time": time_domain,
             "fit": fit,
+            "sfit": scattering_fit,
             "noise": noise,
             "trl": trl,
         }
