@@ -26,9 +26,11 @@ pub enum Reciprocity {
 /// The type holds any finite pole; [`Self::is_stable`] tells whether all of
 /// them are in the open left half-plane, as those of a fit are.
 ///
-/// **It is not passivity-verified and cannot be emitted to SPICE.** A model
-/// fitted to passive data can still have a largest singular value above one,
-/// between the samples or outside the band.
+/// A fit to passive data can exceed unit gain between samples or beyond the
+/// measured band. [`crate::passivity::verify_scattering_passivity`] checks the
+/// bounded-real condition from DC to infinity. Only [`crate::passivity::Verdict::Passive`]
+/// establishes passivity within its dimensionless tolerance. Size and
+/// numerical limits are documented in [`crate::passivity::scattering`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RationalScattering {
     poles: Vec<Complex<f64>>,
@@ -182,7 +184,8 @@ impl RationalScattering {
 /// policy. No admittance or impedance matrix is formed. The result is a
 /// deterministic function of the network, the settings and the mode.
 ///
-/// The model is **not** passivity-verified and cannot be emitted to SPICE.
+/// Check the fitted model with [`crate::passivity::verify_scattering_passivity`]
+/// when a continuous-frequency passivity verdict is needed.
 ///
 /// # Examples
 ///
