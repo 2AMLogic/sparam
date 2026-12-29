@@ -917,3 +917,145 @@ fn deembed_preserves_outputs_when_a_write_fails() {
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 3);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// `sparam deembed --method open` with `dut` as its own standard.
+#[cfg(unix)]
+fn deembed_to(dut: &PathBuf, output: &PathBuf, json: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sparam"));
+    command
+        .args(["deembed", "--method", "open", "--dut"])
+        .arg(dut)
+        .arg("--open")
+        .arg(dut)
+        .arg("-o")
+        .arg(output)
+        .args(["--json", json]);
+    command
+}
+
+#[cfg(unix)]
+#[test]
+fn deembed_writes_inherited_descriptors_through_the_callers_handle() {
+    use std::io::{Read as _, Seek as _, Write as _};
+    use std::process::Stdio;
+
+    let directory = scratch_directory("deembed_cli");
+    let dut = write_fixture(directory.join("stream-dut.s2p"), AMPLIFIER);
+    let output = directory.join("network.s2p");
+    let command_of = |report: &str| {
+        let json: Value = serde_json::from_str(report).unwrap();
+        assert_eq!(json["command"], "deembed", "{report}");
+    };
+
+    let piped = deembed_to(&dut, &output, "/dev/stdout").output().unwrap();
+    assert_eq!(piped.status.code(), Some(0), "{piped:?}");
+    command_of(std::str::from_utf8(&piped.stdout).unwrap());
+
+    // A regular file, read back through the handle the command inherited, both
+    // named and already unlinked.
+    let captured = directory.join("captured");
+    for unlinked in [false, true] {
+        for stream in ["/dev/stdout", "/dev/fd/1"] {
+            let mut file = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&captured)
+                .unwrap();
+            file.write_all(b"before\n").unwrap();
+            if unlinked {
+                std::fs::remove_file(&captured).unwrap();
+            }
+            let run = deembed_to(&dut, &output, stream)
+                .stdout(Stdio::from(file.try_clone().unwrap()))
+                .output()
+                .unwrap();
+            assert_eq!(run.status.code(), Some(0), "{run:?}");
+            file.write_all(b"after\n").unwrap();
+            file.rewind().unwrap();
+            let mut text = String::new();
+            file.read_to_string(&mut text).unwrap();
+            let report = text.strip_prefix("before\n").unwrap();
+            command_of(report.strip_suffix("after\n").unwrap());
+        }
+    }
+
+    // A descriptor above 2, in append mode.
+    std::fs::write(&captured, "before\n").unwrap();
+    let run = Command::new("sh")
+        .args(["-c", "exec \"$@\" 3>>captured", "sh"])
+        .arg(env!("CARGO_BIN_EXE_sparam"))
+        .args(["deembed", "--method", "open", "--dut"])
+        .arg(&dut)
+        .arg("--open")
+        .arg(&dut)
+        .args(["-o", "network.s2p", "--json", "/dev/fd/3"])
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let text = std::fs::read_to_string(&captured).unwrap();
+    command_of(text.strip_prefix("before\n").unwrap());
+
+    // The stream and the network are still refused as one file.
+    std::fs::write(&output, "kept").unwrap();
+    let file = std::fs::File::options().append(true).open(&output).unwrap();
+    let run = deembed_to(&dut, &output, "/dev/stdout")
+        .stdout(Stdio::from(file))
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(2), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("same file"));
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "kept");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A report FIFO with no reader yet holds the command in preparation.
+#[cfg(unix)]
+#[test]
+fn deembed_leaves_the_output_path_alone_until_publication() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Stdio;
+
+    let directory = scratch_directory("deembed_cli");
+    let dut = write_fixture(directory.join("wait-dut.s2p"), AMPLIFIER);
+    let output = directory.join("network.s2p");
+    let lock = directory.join(".sparam-publish.network.s2p");
+    // A shared staging root another user created would not be writable.
+    let foreign = directory.join(".sparam-publish");
+    std::fs::create_dir(&foreign).unwrap();
+    std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    for (fifo, previous) in [("new.fifo", None), ("existing.fifo", Some("previous"))] {
+        // A FIFO each: a process another test is spawning can briefly hold the
+        // last one's read end, and the command would then not wait.
+        let fifo = directory.join(fifo);
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        match previous {
+            Some(text) => std::fs::write(&output, text).unwrap(),
+            None => assert!(!output.exists()),
+        }
+        let mut child = deembed_to(&dut, &output, fifo.to_str().unwrap())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        while !lock.exists() {
+            assert!(child.try_wait().unwrap().is_none(), "exited early");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(std::fs::read_to_string(&output).ok().as_deref(), previous);
+        let report: Value = serde_json::from_slice(&std::fs::read(&fifo).unwrap()).unwrap();
+        assert_eq!(report["command"], "deembed");
+        let run = child.wait_with_output().unwrap();
+        assert_eq!(run.status.code(), Some(0), "{run:?}");
+        assert_eq!(read_file(&output, None).unwrap().network.port_count(), 2);
+        assert!(!lock.exists());
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}

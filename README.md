@@ -92,12 +92,16 @@ reach one file (including through links) exits with status 2.
 Output files are staged beside their destinations and renamed into place, so a
 failed write leaves the previous files as they were. This needs a writable
 output directory, and another name hard-linked to an output keeps the old
-contents. A symbolic link is followed. Devices and pipes are written directly.
+contents. A symbolic link is followed. A reader of an output path sees the
+previous file or the complete new one. Devices, pipes and inherited descriptors
+such as `/dev/stdout` are written directly; a redirected descriptor keeps its
+offset and append mode.
 Concurrent `fit` and `deembed` runs can write different files in one directory.
 While either command holds a regular output name for publication, another
 writer to that name exits with status 2. A killed run can leave its private
-staging directory at `.sparam-publish/<filename>` beside the output. Recover
-any backup named `old` before removing that directory to release the name.
+staging directory, `.sparam-publish.<filename>`, beside the output
+(`.sparam-publish-long.<hash>` for a very long filename). Recover any backup
+named `old` before removing that directory to release the name.
 The [`deembed`](sparam/src/deembed.rs) module documentation states the limits.
 
 `fit` reads the file with its per-port references, fits a reciprocal admittance

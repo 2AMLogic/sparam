@@ -27,7 +27,7 @@ mod fit;
 #[path = "sparam/publish.rs"]
 mod publish;
 
-use publish::{cannot_write, commit, Destination, OutputLock};
+use publish::{cannot_write, commit, OutputLock};
 
 const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_MAX_POINTS: usize = 1000;
@@ -575,26 +575,74 @@ fn parse_deembed(arguments: &[OsString]) -> Result<Deembed, String> {
     })
 }
 
-/// Open for writing without touching existing contents. If preparation fails,
-/// remove any empty file this invocation created, including a symlink's target.
+/// The open descriptor a path such as `/dev/stdout` or `/dev/fd/3` names,
+/// duplicated so that writes share the caller's offset and append mode.
+/// Opening such a path again would not, and renaming over what it resolves to
+/// would replace the file behind the caller's handle.
+#[cfg(unix)]
+fn inherited_stream(path: &Path) -> io::Result<Option<File>> {
+    use std::os::fd::{AsFd as _, BorrowedFd};
+
+    let Ok(descriptors) = Path::new("/dev/fd").canonicalize() else {
+        return Ok(None);
+    };
+    let mut link = path.to_owned();
+    for _ in 0..=40 {
+        let parent = link.parent().and_then(|parent| parent.canonicalize().ok());
+        if parent.is_some_and(|parent| parent == descriptors) {
+            let number = link
+                .file_name()
+                .and_then(|name| name.to_str()?.parse().ok());
+            let Some(number @ 0..) = number else {
+                return Ok(None);
+            };
+            // Fails if the descriptor is not open.
+            link.metadata()?;
+            let descriptor = match number {
+                0 => io::stdin().as_fd().try_clone_to_owned(),
+                1 => io::stdout().as_fd().try_clone_to_owned(),
+                2 => io::stderr().as_fd().try_clone_to_owned(),
+                // SAFETY: the descriptor was just seen to be open, and nothing
+                // closes it before it is duplicated here.
+                _ => unsafe { BorrowedFd::borrow_raw(number) }.try_clone_to_owned(),
+            }?;
+            return Ok(Some(descriptor.into()));
+        }
+        let Ok(next) = link.read_link() else { break };
+        link.set_file_name(next);
+    }
+    Ok(None)
+}
+
+#[cfg(not(unix))]
+fn inherited_stream(_: &Path) -> io::Result<Option<File>> {
+    Ok(None)
+}
+
+/// One requested output, opened without touching what it holds. A stream has a
+/// file and no lock. A regular file is replaced under its lock, and has no
+/// file if it does not exist yet.
 struct OutputFile {
-    file: File,
-    created: Option<PathBuf>,
+    file: Option<File>,
     lock: Option<OutputLock>,
 }
 
 impl OutputFile {
-    fn open(path: &Path, first: Option<&OutputLock>) -> Result<Self, String> {
+    fn open(path: &Path, stream: Option<File>, first: Option<&OutputLock>) -> Result<Self, String> {
         let err = |e| cannot_write(path, &e);
-        // Pipes and devices need no staging. Open the supplied path directly:
-        // an inherited pipe such as /dev/stdout may have no named target.
-        match File::options().write(true).open(path) {
-            Ok(file) if !file.metadata().map_err(err)?.is_file() => {
-                return Ok(Self {
-                    file,
-                    created: None,
-                    lock: None,
-                });
+        let streamed = |file| {
+            Ok(Self {
+                file: Some(file),
+                lock: None,
+            })
+        };
+        if let Some(file) = stream {
+            return streamed(file);
+        }
+        // Pipes and devices need no staging.
+        match path.metadata() {
+            Ok(metadata) if !metadata.is_file() => {
+                return streamed(File::options().write(true).open(path).map_err(err)?);
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -605,56 +653,25 @@ impl OutputFile {
         if first.is_some_and(|lock| lock.protects(&target)) {
             return Err("-o and --json name the same file".into());
         }
-        // Hold the lock before creating a vacant name, through cleanup or publication.
+        // Hold the lock from here through publication.
         let lock = OutputLock::acquire(&target)?;
-        let (file, created) = match File::options().write(true).open(&target) {
-            Ok(file) => (file, None),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let file = File::options()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)
-                    .map_err(err)?;
-                (file, Some(target))
-            }
+        // An existing file must be one this user may write.
+        let file = match File::options().write(true).open(&target) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(err(e)),
         };
         Ok(Self {
             file,
-            created,
             lock: Some(lock),
         })
     }
 
-    fn into_destination(mut self) -> Option<Destination> {
-        Some(Destination {
-            lock: self.lock.take()?,
-            remove_on_drop: self.created.take().is_some(),
-        })
-    }
-
-    fn identity(&self) -> io::Result<Handle> {
-        Handle::from_file(self.file.try_clone()?)
-    }
-
-    // Cleanup only the empty entry we reserved. A concurrent writer may have
-    // populated it or replaced its name while the other output was opening.
-    fn owns_empty_entry(&self, path: &Path) -> io::Result<bool> {
-        let entry = path.symlink_metadata()?;
-        if !entry.is_file() || entry.len() != 0 {
-            return Ok(false);
-        }
-        #[cfg(unix)]
-        {
-            // stat also works if the umask made the new file write-only.
-            use std::os::unix::fs::MetadataExt;
-            let held = self.file.metadata()?;
-            Ok((entry.dev(), entry.ino()) == (held.dev(), held.ino()))
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(Handle::from_path(path)? == self.identity()?)
-        }
+    fn identity(&self) -> io::Result<Option<Handle>> {
+        self.file
+            .as_ref()
+            .map(|file| Handle::from_file(file.try_clone()?))
+            .transpose()
     }
 }
 
@@ -675,16 +692,6 @@ fn output_target(path: &Path) -> io::Result<PathBuf> {
         }
     }
     Err(io::Error::other("too many symbolic links in output path"))
-}
-
-impl Drop for OutputFile {
-    fn drop(&mut self) {
-        if let Some(path) = &self.created {
-            if self.owns_empty_entry(path).unwrap_or(false) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
 }
 
 fn read_network(path: &Path) -> Result<Network, String> {
@@ -718,52 +725,61 @@ fn run_deembed(options: &Deembed) -> Result<(), String> {
 }
 
 /// Write both outputs, leaving previous files as they were if either fails.
-/// Regular files are staged and renamed into place. Devices and pipes cannot
-/// be, so they are written once staging has succeeded and before any file is
-/// replaced.
+/// Regular files are staged and renamed into place. Streams cannot be, so they
+/// are written once staging has succeeded and before any file is replaced.
 fn write_outputs(options: &Deembed, network: &str, report: &str) -> Result<(), String> {
     let requested = [
         Some((options.output.as_path(), network)),
         options.json.as_deref().map(|path| (path, report)),
     ];
+    // Duplicate inherited descriptors before opening anything that could take
+    // one of their numbers.
+    let requested = requested
+        .into_iter()
+        .flatten()
+        .map(|(path, text)| {
+            let stream = inherited_stream(path).map_err(|e| cannot_write(path, &e))?;
+            Ok((path, text, stream))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let mut outputs: Vec<(&Path, &str, OutputFile)> = Vec::new();
-    for (path, text) in requested.into_iter().flatten() {
+    for (path, text, stream) in requested {
         let first_lock = outputs
             .first()
             .and_then(|(_, _, first)| first.lock.as_ref());
-        let output = OutputFile::open(path, first_lock)?;
+        let output = OutputFile::open(path, stream, first_lock)?;
         outputs.push((path, text, output));
     }
     if let [(a, _, first), (b, _, second)] = &outputs[..] {
         let first = first.identity().map_err(|e| cannot_write(a, &e))?;
         let second = second.identity().map_err(|e| cannot_write(b, &e))?;
-        if first == second {
+        if first.is_some() && first == second {
             return Err("-o and --json name the same file".into());
         }
     }
 
     for (path, text, output) in &outputs {
         if let Some(lock) = &output.lock {
-            let metadata = output.file.metadata().map_err(|e| cannot_write(path, &e))?;
-            let permissions = output.created.is_none().then(|| metadata.permissions());
+            let permissions = output
+                .file
+                .as_ref()
+                .map(|file| file.metadata().map(|metadata| metadata.permissions()))
+                .transpose()
+                .map_err(|e| cannot_write(path, &e))?;
             lock.stage(text, permissions)?;
         }
     }
     for (path, text, output) in &mut outputs {
-        if output.lock.is_none() {
-            output
-                .file
-                .write_all(text.as_bytes())
+        if let (None, Some(file)) = (&output.lock, &mut output.file) {
+            file.write_all(text.as_bytes())
                 .map_err(|e| cannot_write(path, &e))?;
         }
     }
 
-    // Close handles before renaming, keeping each lock and its cleanup duty.
-    let mut destinations = outputs
-        .into_iter()
-        .filter_map(|(_, _, file)| file.into_destination());
-    if let Some(mut first) = destinations.next() {
-        commit(&mut first, destinations.next().as_mut())?;
+    // Close the files before renaming over them.
+    let mut locks = outputs.into_iter().filter_map(|(_, _, output)| output.lock);
+    if let Some(first) = locks.next() {
+        commit(&first, locks.next().as_ref())?;
     }
     Ok(())
 }

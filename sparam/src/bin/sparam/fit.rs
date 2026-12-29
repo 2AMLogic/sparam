@@ -41,11 +41,11 @@
 //! # Outputs
 //!
 //! Each output must be absent or a regular file, and must be neither the input
-//! nor the other output. Each output name is reserved during publication.
+//! nor the other output. Each output name is locked during publication.
 //! Concurrent runs can publish different files in the same directory. Both
 //! files are staged privately with the existing permission bits on Unix, then
 //! renamed into place. If the second rename fails, the first is undone. A killed
-//! process may leave staged files or backups under `.sparam-publish/<filename>`.
+//! process may leave staged files or backups in `.sparam-publish.<filename>`.
 
 use std::ffi::OsString;
 use std::fs;
@@ -59,7 +59,7 @@ use sparam::spice::{realize_subcircuit, SpiceError};
 use sparam::touchstone::read_file;
 use sparam::vecfit::{fit_scattering, FitError, FitSettings, RationalAdmittance};
 
-use crate::publish::{self, commit, same_file, Destination, OutputLock};
+use crate::publish::{self, commit, same_file, OutputLock};
 
 const SCHEMA_VERSION: u32 = 1;
 /// Largest RMS S error of an accepted model.
@@ -504,25 +504,12 @@ fn write_outputs(options: &Options, deck_text: &str, report_text: &str) -> Resul
 
     // Another writer may have published while this one was fitting the model.
     let [deck_permissions, report_permissions] = check_outputs(options)?;
-    let deck_vacant = deck_permissions.is_none();
-    let report_vacant = report_permissions.is_none();
     deck.stage(deck_text, deck_permissions)
         .map_err(input_failure)?;
     report_lock
         .stage(report_text, report_permissions)
         .map_err(input_failure)?;
-
-    let mut deck = Destination::reserve(deck, deck_vacant)
-        .map_err(|error| cannot_write(&options.deck, &error))?;
-    let mut report = Destination::reserve(report_lock, report_vacant).map_err(|error| {
-        if error.kind() == io::ErrorKind::AlreadyExists && same_file(&options.deck, &options.report)
-        {
-            same_output()
-        } else {
-            cannot_write(&options.report, &error)
-        }
-    })?;
-    commit(&mut deck, Some(&mut report)).map_err(input_failure)
+    commit(&deck, Some(&report_lock)).map_err(input_failure)
 }
 
 /// `sparam fit` with the arguments after the command name.
@@ -616,7 +603,7 @@ mod tests {
         // Hold open a deembed output in the report directory for the entire
         // fit publication. Only the lock on the actual report should conflict.
         let unrelated = other_directory.join("active.s2p");
-        let active = crate::OutputFile::open(&unrelated, None).unwrap();
+        let active = crate::OutputFile::open(&unrelated, None, None).unwrap();
         let lock = OutputLock::acquire(&options.report).unwrap();
         let failure = write_outputs(&options, "new deck", "new report").unwrap_err();
         assert!(failure.message.contains("output is locked"));
@@ -628,9 +615,8 @@ mod tests {
         write_outputs(&options, "new deck", "new report").unwrap();
         assert_eq!(fs::read_to_string(&options.deck).unwrap(), "new deck");
         assert_eq!(fs::read_to_string(&options.report).unwrap(), "new report");
-        assert_eq!(fs::read(&unrelated).unwrap(), b"");
-        drop(active);
         assert!(!unrelated.exists());
+        drop(active);
         fs::remove_dir_all(directory).unwrap();
     }
 }
