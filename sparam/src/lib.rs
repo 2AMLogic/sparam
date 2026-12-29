@@ -7,8 +7,10 @@
 //! [`causality`] reports the Kramers-Kronig residual of sampled data and
 //! [`spice`] emits a verified passive model as a SPICE subcircuit.
 //! [`checks`] tests sampled data for passivity and reciprocity and computes
-//! two-port stability and gain figures, and [`passives`] extracts inductor
-//! figures. The `sparam` binary reports both as JSON.
+//! two-port stability and gain figures, [`passives`] extracts inductor
+//! figures, and [`time_domain`] gives phase, group delay and time-domain
+//! responses. The `sparam` binary reports the checks and inductor figures as
+//! JSON.
 
 pub mod causality;
 pub mod checks;
@@ -16,5 +18,6 @@ pub mod network;
 pub mod passives;
 pub mod passivity;
 pub mod spice;
+pub mod time_domain;
 pub mod touchstone;
 pub mod vecfit;

@@ -1,6 +1,6 @@
 """Run scikit-rf as an external oracle for the tests of sparam.
 
-Usage: scikit_rf_oracle.py {convert|connect|innerconnect|fit} < request > response
+Usage: scikit_rf_oracle.py {convert|connect|innerconnect|interpolate|groupdelay|time|fit|noise} < request > response
 
 Requests and responses are whitespace-separated text. A matrix is N*N
 "real imaginary" pairs in row-major order, rows being response ports.
@@ -20,9 +20,38 @@ The response gives the remaining references and scattering matrices in input
 port order, A before B. Supply at least one pair (one for innerconnect),
 using original, zero-based indices.
 
+interpolate: any number of records
+    N SAMPLES REQUESTS KIND  z0[N]  frequency_hz[SAMPLES]  requested_hz[REQUESTS]  matrix[SAMPLES]
+with KIND linear, or polar for linear interpolation of magnitude and phase
+(scikit-rf's default coordinates are "cart"). The request must be increasing,
+scikit-rf rejects any other order. The response holds the REQUESTS result
+matrices of every record in order.
+
+groupdelay: any number of records
+    N SAMPLES  z0[N]  frequency_hz[SAMPLES]  matrix[SAMPLES]
+The response holds, for every entry of every record in row-major order, the
+SAMPLES group delays in seconds.
+
+time: any number of records
+    N SAMPLES WINDOW BETA  z0[N]  frequency_hz[SAMPLES]  matrix[SAMPLES]
+with WINDOW boxcar, hann, hamming or kaiser (BETA is read by kaiser only). The
+frequencies must start at DC. The response holds, for every entry of every
+record in row-major order, the time axis, the impulse response and the step
+response, unpadded, 2 * SAMPLES - 1 numbers each.
+
 fit: one record of admittance samples
     N SAMPLES REAL_POLES POLE_PAIRS  z0[N]  frequency_hz[SAMPLES]  matrix[SAMPLES]
 The response holds the fitted admittance matrix at every sample frequency.
+
+noise: any number of records
+    SAMPLES SOURCES  frequency_hz[SAMPLES]
+    two noisy two-ports A and B, each z0[2] matrix[SAMPLES] and then
+    (nfmin_db gamma_opt_re gamma_opt_im rn_ohms)[SAMPLES]
+    new_z0[2]  (source_re source_im)[SOURCES], source impedances in ohms
+The response holds, for A renormalized to new_z0 and then for the cascade of
+A and B: per sample nfmin_db, gamma_opt_re, gamma_opt_im and rn_ohms, then the
+linear noise factor of every source (all samples of one source together). The
+cascade is followed by its SAMPLES scattering matrices.
 
 The wave convention is s_def="power" (Kurokawa power waves) with one real
 reference impedance per port.
@@ -138,6 +167,67 @@ def connection(tokens, inner):
     write(result.s[:, order, :][:, :, order])
 
 
+def interpolate(tokens):
+    while not tokens.done():
+        ports, samples, requests = tokens.integers(3)
+        kind = tokens.take(1)[0]
+        z0 = tokens.reals(ports)
+        hz = tokens.reals(samples)
+        requested = tokens.reals(requests)
+        net = skrf.Network(
+            f=hz, f_unit="hz", s=tokens.matrices(samples, ports), z0=z0, s_def=S_DEF
+        )
+        frequency = skrf.Frequency.from_f(requested, unit="hz")
+        if kind == "polar":
+            result = net.interpolate(frequency, coords="polar")
+        else:
+            result = net.interpolate(frequency, kind=kind)
+        write(result.s)
+
+
+def entries(tokens, ports, samples):
+    """One 1-port network per matrix entry, in row-major order."""
+    z0 = tokens.reals(ports)
+    hz = tokens.reals(samples)
+    matrix = tokens.matrices(samples, ports)
+    for i in range(ports):
+        for j in range(ports):
+            yield skrf.Network(
+                f=hz, f_unit="hz", s=matrix[:, i, j], z0=z0[i], s_def=S_DEF
+            )
+
+
+def write_reals(values):
+    for value in np.asarray(values).ravel():
+        print(repr(float(value.real)))
+
+
+def group_delay(tokens):
+    while not tokens.done():
+        ports, samples = tokens.integers(2)
+        for net in entries(tokens, ports, samples):
+            write_reals(net.group_delay)
+
+
+def time_domain(tokens):
+    while not tokens.done():
+        ports, samples = tokens.integers(2)
+        window = tokens.take(1)[0]
+        beta = tokens.reals(1)[0]
+        if window == "kaiser":
+            window = ("kaiser", beta)
+        for net in entries(tokens, ports, samples):
+            if net.f[0] != 0:
+                raise ValueError("the time-domain grid must start at DC")
+            time, impulse = net.impulse_response(window=window, pad=0)
+            step_time, step = net.step_response(window=window, pad=0)
+            if not np.array_equal(time, step_time):
+                raise ValueError("impulse and step time axes differ")
+            write_reals(time)
+            write_reals(impulse)
+            write_reals(step)
+
+
 def fit(tokens):
     ports, samples, real_poles, pole_pairs = tokens.integers(4)
     z0 = tokens.reals(ports)
@@ -172,10 +262,54 @@ def fit(tokens):
     write(response)
 
 
+def noise(tokens):
+    while not tokens.done():
+        samples, sources = tokens.integers(2)
+        hz = tokens.reals(samples)
+        frequency = skrf.Frequency.from_f(hz, unit="hz")
+
+        def network():
+            z0 = tokens.reals(2)
+            net = skrf.Network(
+                f=hz, f_unit="hz", s=tokens.matrices(samples, 2), z0=z0, s_def=S_DEF
+            )
+            rows = tokens.reals(4 * samples).reshape(samples, 4)
+            net.set_noise_a(
+                frequency,
+                nfmin_db=rows[:, 0],
+                gamma_opt=rows[:, 1] + 1j * rows[:, 2],
+                rn=rows[:, 3],
+            )
+            return net
+
+        a = network()
+        b = network()
+        new_z0 = tokens.reals(2)
+        pairs = tokens.reals(2 * sources).reshape(sources, 2)
+        renormalized = a.copy()
+        renormalized.renormalize(new_z0, s_def=S_DEF)
+        cascade = skrf.network.connect(a, 1, b, 0)
+        for net in (renormalized, cascade):
+            rows = zip(net.nfmin_db, net.g_opt, net.rn)
+            for nfmin_db, gamma, rn in rows:
+                print(*(float(v) for v in (nfmin_db, gamma.real, gamma.imag, rn)))
+            for re, im in pairs:
+                print(*(float(v) for v in np.real(net.nf(complex(re, im)))))
+        write(cascade.s)
+
+
 if __name__ == "__main__":
     mode = sys.argv[1]
     tokens = Tokens(sys.stdin.read())
     if mode in ("connect", "innerconnect"):
         connection(tokens, inner=(mode == "innerconnect"))
     else:
-        {"convert": convert, "fit": fit}[mode](tokens)
+        modes = {
+            "convert": convert,
+            "interpolate": interpolate,
+            "groupdelay": group_delay,
+            "time": time_domain,
+            "fit": fit,
+            "noise": noise,
+        }
+        modes[mode](tokens)

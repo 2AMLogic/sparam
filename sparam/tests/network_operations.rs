@@ -9,6 +9,7 @@ mod common;
 
 use common::{assert_close, c, from_rows, real};
 use sparam::network::mixed_mode::{mixed_mode_n_s, mixed_mode_s, single_ended_s, PortPair};
+use sparam::network::resample::{CommonAxis, Interpolation};
 use sparam::network::termination::{terminate_s, Load};
 use sparam::network::twoport::{abcd_to_s, abcd_to_t, s_to_abcd, s_to_t, t_to_abcd, t_to_s};
 use sparam::network::{Complex, ComplexMatrix, ConversionStep, Network, NetworkError};
@@ -1113,4 +1114,514 @@ fn singular_and_overflowing_operations_are_errors() {
     }
     let message = left.cascade(&right).unwrap_err().to_string();
     assert!(message.contains("cascade") && message.contains("sample 0"));
+}
+
+/// A 2-port whose entries turn with frequency: a delay on each path and a
+/// one-pole roll-off on the transmission, so that no two samples coincide.
+fn turning(f: f64) -> ComplexMatrix {
+    let turn = |n: f64| Complex::from_polar(1.0, -std::f64::consts::TAU * f * 2.0e-10 * n);
+    let through = 0.8 / (c(1.0, f / 3.0e9)) * turn(1.0);
+    from_rows(&[[0.3 * turn(2.0), through], [through, 0.2 * turn(3.0)]])
+}
+
+/// An ideal delay line, `S21 = exp(−j·2π·f·τ)`, everything else zero.
+fn delay_line(f: f64, delay: f64) -> ComplexMatrix {
+    let s21 = Complex::from_polar(1.0, -std::f64::consts::TAU * f * delay);
+    from_rows(&[[real(0.0), real(0.0)], [s21, real(0.0)]])
+}
+
+#[test]
+fn resample_returns_stored_samples_exactly_in_any_order() {
+    let axis = [0.0, 1.0e9, 1.5e9, 2.0e9, 4.0e9, 7.0e9];
+    let matrices: Vec<ComplexMatrix> = (0..axis.len()).map(|k| turning(k as f64)).collect();
+    let network = Network::new(axis.to_vec(), vec![50.0, 75.0], matrices.clone()).unwrap();
+    let method = Interpolation::Linear;
+
+    // First, last, interior, repeats, and the other zero for the 0 Hz sample.
+    let request = [7.0e9, 0.0, 4.0e9, 7.0e9, -0.0, 1.5e9];
+    let result = network.resample(&request, method).unwrap();
+    assert_eq!(result.frequencies(), request);
+    assert_eq!(result.port_count(), 2);
+    assert_eq!(result.reference_impedances(), [50.0, 75.0]);
+    for (matrix, &f) in result.matrices().iter().zip(&request) {
+        let stored = axis.iter().position(|&x| x == f).unwrap();
+        assert_eq!(matrix, &matrices[stored]);
+    }
+    for (index, &f) in axis.iter().enumerate() {
+        let result = network.resample(&[f], method).unwrap();
+        assert_eq!(result.matrices()[0], matrices[index]);
+    }
+}
+
+#[test]
+fn linear_resample_blends_the_two_neighbouring_samples() {
+    let axis = [1.0e9, 2.0e9, 5.0e9];
+    let matrices: Vec<ComplexMatrix> = axis.iter().map(|&f| turning(f)).collect();
+    let network = Network::new(axis.to_vec(), vec![50.0, 75.0], matrices.clone()).unwrap();
+
+    // A quarter into the first interval and halfway through the second.
+    let result = network
+        .resample(&[1.25e9, 3.5e9], Interpolation::Linear)
+        .unwrap();
+    assert_eq!(result.frequencies(), [1.25e9, 3.5e9]);
+    for ((matrix, t), pair) in result
+        .matrices()
+        .iter()
+        .zip([0.25, 0.5])
+        .zip(matrices.windows(2))
+    {
+        let expected = pair[0].scale(1.0 - t) + pair[1].scale(t);
+        assert_close(matrix, &expected, "linear blend");
+        // S11 by hand: real and imaginary parts blended separately.
+        let (a, b) = (pair[0][(0, 0)], pair[1][(0, 0)]);
+        let expected_s11 = c(a.re + t * (b.re - a.re), a.im + t * (b.im - a.im));
+        assert!((matrix[(0, 0)] - expected_s11).norm() <= 1e-15);
+        assert!(matrix[(0, 0)].norm() < a.norm().max(b.norm()));
+    }
+    assert_eq!(result.port_count(), 2);
+    assert_eq!(result.reference_impedances(), [50.0, 75.0]);
+}
+
+#[test]
+fn resampling_preserves_a_constant_singular_matrix() {
+    // Both rows sum to one, so I − S is singular and no impedance matrix
+    // exists, at the samples or between them.
+    let matrix = from_rows(&[[real(0.25), real(0.75)], [real(0.75), real(0.25)]]);
+    let network = Network::new(
+        vec![1.0e9, 2.0e9],
+        vec![50.0; 2],
+        vec![matrix.clone(), matrix.clone()],
+    )
+    .unwrap();
+    let result = network.resample(&[1.3e9], Interpolation::Linear).unwrap();
+    assert_eq!(result.matrices()[0], matrix);
+    assert!(matches!(
+        result.to_impedance(),
+        Err(NetworkError::Singular { .. })
+    ));
+}
+
+#[test]
+fn resampling_next_to_a_sample_keeps_the_small_weight() {
+    // (f − f₀)/(f₁ − f₀) rounds to one here, although f is below f₁.
+    let network = Network::new(
+        vec![0.3, 1.0],
+        vec![50.0],
+        vec![diag(&[real(-1.0)]), diag(&[real(1.0)])],
+    )
+    .unwrap();
+    let result = network
+        .resample(&[1.0_f64.next_down()], Interpolation::Linear)
+        .unwrap();
+    assert_eq!(result.matrices()[0][(0, 0)], real(0.999_999_999_999_999_7));
+    let z11 = result.to_impedance().unwrap().matrices()[0][(0, 0)];
+    assert!((z11.re / 3.0024e17 - 1.0).abs() < 1e-4, "{z11}");
+    assert_eq!(z11.im, 0.0);
+}
+
+#[test]
+fn resampling_keeps_what_cancels_between_samples() {
+    let resample = |axis: [f64; 2], values: [ComplexMatrix; 2], frequency: f64| {
+        let references = vec![50.0; values[0].nrows()];
+        Network::new(axis.to_vec(), references, values.to_vec())
+            .unwrap()
+            .resample(&[frequency], Interpolation::Linear)
+            .unwrap()
+    };
+
+    // A quarter of the way, S21 is −2⁻⁵⁵; the difference of the two samples
+    // is not representable.
+    let thru = |x: f64| from_rows(&[[real(0.0), real(x)], [real(x), real(0.0)]]);
+    let result = resample(
+        [1.0e9, 5.0e9],
+        [thru(0.25), thru(-0.750_000_000_000_000_1)],
+        2.0e9,
+    );
+    let s21 = -(2.0_f64.powi(-55));
+    assert_eq!(result.matrices()[0], thru(s21));
+    assert_eq!(
+        s_to_abcd(&result.matrices()[0], &[50.0; 2]).unwrap(),
+        s_to_abcd(&thru(s21), &[50.0; 2]).unwrap()
+    );
+
+    // The midpoint is just below one, so an impedance exists.
+    let result = resample(
+        [1.0e9, 3.0e9],
+        [diag(&[real(2.0)]), diag(&[real(-f64::EPSILON)])],
+        2.0e9,
+    );
+    assert_eq!(result.matrices()[0][(0, 0)], real(1.0_f64.next_down()));
+    let z11 = result.to_impedance().unwrap().matrices()[0][(0, 0)];
+    assert!(
+        (z11.re / 9.007_199_254_740_992e17 - 1.0).abs() < 1e-12,
+        "{z11}"
+    );
+
+    // A third of the way from 1 to −2 is zero, although 1/3 is rounded.
+    let result = resample([0.0, 3.0], [diag(&[real(1.0)]), diag(&[real(-2.0)])], 1.0);
+    assert_eq!(result.matrices()[0][(0, 0)], real(0.0));
+
+    // Frequencies and values at the ends of the range stay finite.
+    let huge = diag(&[real(f64::MAX)]);
+    let small = diag(&[real(-f64::MAX)]);
+    for axis in [[0.0, f64::MAX], [0.0, 1.0e-300]] {
+        let result = resample(axis, [huge.clone(), small.clone()], axis[1] / 2.0);
+        assert_eq!(result.matrices()[0][(0, 0)], real(0.0));
+    }
+}
+
+#[test]
+fn resample_needs_a_strictly_increasing_source_axis() {
+    let matrix = turning(1.0e9);
+    let order = |sample| NetworkError::FrequencyOrder { sample };
+    for (axis, sample) in [
+        (vec![1.0e9, 3.0e9, 2.0e9, 4.0e9], 2),
+        (vec![1.0e9, 2.0e9, 2.0e9], 2),
+        (vec![4.0e9, 3.0e9, 2.0e9, 1.0e9], 1),
+        (vec![1.0e9, 2.0e9, 2.0e9, 5.0e9, 5.0e9, 6.0e9], 2),
+        (vec![0.0, -0.0, 1.0e9], 1),
+    ] {
+        let broken = Network::new(
+            axis.clone(),
+            vec![50.0; 2],
+            vec![matrix.clone(); axis.len()],
+        )
+        .unwrap();
+        // The source is checked before the request, whatever the request is.
+        for request in [&[2.0e9][..], &[], &[f64::NAN]] {
+            assert_eq!(
+                broken.resample(request, Interpolation::Linear).unwrap_err(),
+                order(sample),
+                "{axis:?}"
+            );
+        }
+        let good = network(&[50.0, 50.0], matrix.clone());
+        assert_eq!(good.common_axis(&broken).unwrap_err(), order(sample));
+        assert_eq!(broken.common_axis(&good).unwrap_err(), order(sample));
+    }
+}
+
+#[test]
+fn resample_does_not_extrapolate() {
+    let axis = [1.0e9, 2.0e9, 4.0e9];
+    let network = Network::new(
+        axis.to_vec(),
+        vec![50.0; 2],
+        axis.iter().map(|&f| turning(f)).collect(),
+    )
+    .unwrap();
+    let next = |f: f64, step: i64| f64::from_bits((f.to_bits() as i64 + step) as u64);
+    for (request, sample, value) in [
+        (vec![0.1e9], 0, 0.1e9),
+        (vec![8.0e9], 0, 8.0e9),
+        (vec![next(1.0e9, -1)], 0, next(1.0e9, -1)),
+        (vec![next(4.0e9, 1)], 0, next(4.0e9, 1)),
+        (vec![2.0e9, 3.0e9, 8.0e9, 0.0], 2, 8.0e9),
+    ] {
+        assert_eq!(
+            network
+                .resample(&request, Interpolation::Linear)
+                .unwrap_err(),
+            NetworkError::FrequencyRange {
+                sample,
+                value,
+                lowest: 1.0e9,
+                highest: 4.0e9
+            }
+        );
+    }
+    let message = network
+        .resample(&[8.0e9], Interpolation::Linear)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("sample 0") && message.contains("8000000000 Hz"),
+        "{message}"
+    );
+}
+
+#[test]
+fn resample_rejects_invalid_and_empty_requests() {
+    let network = Network::new(
+        vec![1.0e9, 2.0e9, 4.0e9],
+        vec![50.0; 2],
+        (0..3).map(|k| turning(k as f64 * 1e9)).collect(),
+    )
+    .unwrap();
+    for (sample, value) in [
+        (0, f64::NAN),
+        (1, f64::INFINITY),
+        (2, f64::NEG_INFINITY),
+        (3, -1.0),
+    ] {
+        let mut request = vec![1.5e9; 4];
+        request[sample] = value;
+        let error = network
+            .resample(&request, Interpolation::Linear)
+            .unwrap_err();
+        assert!(
+            matches!(error, NetworkError::FrequencyValue { sample: s, value: v }
+                if s == sample && (v == value || v.is_nan())),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        network.resample(&[], Interpolation::Linear).unwrap_err(),
+        NetworkError::NoSamples
+    );
+}
+
+#[test]
+fn resampling_huge_entries_stays_finite() {
+    let huge = |sign: f64| {
+        from_rows(&[
+            [
+                real(sign * f64::MAX),
+                c(sign * f64::MAX / 4.0, sign * f64::MAX / 2.0),
+            ],
+            [real(sign * f64::MAX / 8.0), real(0.0)],
+        ])
+    };
+    let network = Network::new(
+        vec![1.0e9, 2.0e9],
+        vec![50.0; 2],
+        vec![huge(1.0), huge(-1.0)],
+    )
+    .unwrap();
+    let request = [1.0e9, 1.5e9, 1.99999999999999e9, 2.0e9];
+    let result = network.resample(&request, Interpolation::Linear).unwrap();
+    assert_eq!(result.frequencies(), request);
+    for matrix in result.matrices() {
+        assert!(matrix.iter().all(|v| v.is_finite()));
+    }
+}
+
+#[test]
+fn linear_resampling_keeps_unitary_samples_passive() {
+    // A lossless circulator with a delay on each path: unitary, so its
+    // largest singular value is 1 at every sample.
+    let circulator = |f: f64| {
+        let turn = |n: f64| Complex::from_polar(1.0, -std::f64::consts::TAU * f * 1.0e-10 * n);
+        from_rows(&[
+            [real(0.0), real(0.0), turn(3.0)],
+            [turn(1.0), real(0.0), real(0.0)],
+            [real(0.0), turn(2.0), real(0.0)],
+        ])
+    };
+    let axis: Vec<f64> = (0..=12).map(|k| k as f64 * 0.5e9).collect();
+    let network = Network::new(
+        axis.clone(),
+        vec![50.0; 3],
+        axis.iter().map(|&f| circulator(f)).collect(),
+    )
+    .unwrap();
+    let between: Vec<f64> = axis
+        .windows(2)
+        .flat_map(|pair| {
+            [
+                pair[0] + 0.3 * (pair[1] - pair[0]),
+                pair[0] + 0.7 * (pair[1] - pair[0]),
+            ]
+        })
+        .collect();
+    let result = network.resample(&between, Interpolation::Linear).unwrap();
+    let mut largest_between = 0.0_f64;
+    for (matrix, &f) in result.matrices().iter().zip(&between) {
+        let largest = matrix.clone().svd(false, false).singular_values[0];
+        assert!(largest <= 1.0 + 1e-12, "{f} Hz: σ_max = {largest}");
+        largest_between = largest_between.max(largest);
+    }
+    // The blend is a chord, so it is strictly lossy between samples.
+    assert!(largest_between < 1.0);
+    let samples = network.resample(&axis, Interpolation::Linear).unwrap();
+    for matrix in samples.matrices() {
+        assert!((matrix.clone().svd(false, false).singular_values[0] - 1.0).abs() <= 1e-12);
+    }
+}
+
+#[test]
+fn delay_line_error_at_midpoints_follows_the_spacing_formula() {
+    // Between samples spaced Δf, the blend at a midpoint has magnitude
+    // |cos(π·τ·Δf)| against a true |S21| of 1: an error of 1 − cos(π·τ·Δf).
+    let tau = 1.0e-9;
+    let midpoint_error = |spacing: f64| {
+        let step = spacing / tau;
+        let axis: Vec<f64> = (0..=8).map(|k| k as f64 * step).collect();
+        let network = Network::new(
+            axis.clone(),
+            vec![50.0; 2],
+            axis.iter().map(|&f| delay_line(f, tau)).collect(),
+        )
+        .unwrap();
+        let samples = network.resample(&axis, Interpolation::Linear).unwrap();
+        assert!(samples
+            .matrices()
+            .iter()
+            .all(|m| (m[(1, 0)].norm() - 1.0).abs() <= 1e-15));
+        let midpoints: Vec<f64> = (0..8).map(|k| (k as f64 + 0.5) * step).collect();
+        let result = network.resample(&midpoints, Interpolation::Linear).unwrap();
+        let mut worst = 0.0_f64;
+        for (matrix, &f) in result.matrices().iter().zip(&midpoints) {
+            let true_value = Complex::from_polar(1.0, -std::f64::consts::TAU * f * tau);
+            let error = (matrix[(1, 0)] - true_value).norm();
+            let expected = 1.0 - (std::f64::consts::PI * spacing).cos();
+            worst = worst.max((error - expected).abs());
+        }
+        worst
+    };
+    for spacing in [0.5_f64, 0.25, 0.1, 0.01, 0.005] {
+        let worst = midpoint_error(spacing);
+        let expected = 1.0 - (std::f64::consts::PI * spacing).cos();
+        assert!(
+            worst <= 1e-12,
+            "τ·Δf = {spacing}: error differs from 1 − cos(π·τ·Δf) = {expected} by {worst}"
+        );
+    }
+    // Once the phase step is small the error is quadratic in the spacing:
+    // halving the spacing quarters it.
+    let (coarse, fine) = (
+        1.0 - (std::f64::consts::PI * 0.01).cos(),
+        1.0 - (std::f64::consts::PI * 0.005).cos(),
+    );
+    assert!(
+        (coarse / fine - 4.0).abs() <= 4e-3,
+        "ratio {}",
+        coarse / fine
+    );
+}
+
+#[test]
+fn common_axis_merges_both_axes_within_the_shared_range() {
+    let two_port = |axis: &[f64]| {
+        Network::new(
+            axis.to_vec(),
+            vec![50.0, 75.0],
+            vec![turning(1.0e9); axis.len()],
+        )
+        .unwrap()
+    };
+    let three_port = |axis: &[f64]| {
+        Network::new(
+            axis.to_vec(),
+            vec![50.0; 3],
+            vec![ComplexMatrix::zeros(3, 3); axis.len()],
+        )
+        .unwrap()
+    };
+    let a = two_port(&[1.0e9, 2.0e9, 3.0e9, 4.0e9, 5.0e9]);
+    let b = three_port(&[1.5e9, 2.0e9, 3.5e9, 6.0e9]);
+    let expected = CommonAxis {
+        start: 1.5e9,
+        stop: 5.0e9,
+        frequencies: vec![1.5e9, 2.0e9, 3.0e9, 3.5e9, 4.0e9, 5.0e9],
+    };
+    assert_eq!(a.common_axis(&b).unwrap(), expected);
+    assert_eq!(b.common_axis(&a).unwrap(), expected);
+    assert_eq!(
+        a.common_axis(&a).unwrap(),
+        CommonAxis {
+            start: 1.0e9,
+            stop: 5.0e9,
+            frequencies: a.frequencies().to_vec(),
+        }
+    );
+    // A sample inside the other's range, and ranges that touch, give one sample.
+    assert_eq!(
+        a.common_axis(&three_port(&[3.5e9])).unwrap().frequencies,
+        [3.5e9]
+    );
+    assert_eq!(
+        a.common_axis(&three_port(&[5.0e9, 6.0e9])).unwrap(),
+        CommonAxis {
+            start: 5.0e9,
+            stop: 5.0e9,
+            frequencies: vec![5.0e9],
+        }
+    );
+
+    // Frequencies that differ only by rounding both stay, and each network
+    // is evaluated at the other's.
+    let twin = 2.0e9_f64;
+    let next = f64::from_bits(twin.to_bits() + 1);
+    let c = three_port(&[1.0e9, next, 3.0e9, 5.0e9]);
+    let axis = a.common_axis(&c).unwrap();
+    assert_eq!(axis.frequencies, [1.0e9, 2.0e9, next, 3.0e9, 4.0e9, 5.0e9]);
+    let onto = a
+        .resample(&axis.frequencies, Interpolation::Linear)
+        .unwrap();
+    assert_eq!(onto.matrices()[1], a.matrices()[1]);
+    assert_close(
+        &onto.matrices()[2],
+        &a.matrices()[1],
+        "next to its rounded twin",
+    );
+
+    // No shared frequency is an error, from either side.
+    let disjoint = three_port(&[6.0e9, 7.0e9]);
+    assert_eq!(
+        a.common_axis(&disjoint).unwrap_err(),
+        NetworkError::NoOverlap {
+            first: (1.0e9, 5.0e9),
+            second: (6.0e9, 7.0e9),
+        }
+    );
+    assert_eq!(
+        disjoint.common_axis(&a).unwrap_err(),
+        NetworkError::NoOverlap {
+            first: (6.0e9, 7.0e9),
+            second: (1.0e9, 5.0e9),
+        }
+    );
+    let message = a.common_axis(&disjoint).unwrap_err().to_string();
+    assert!(message.contains("share no frequency"), "{message}");
+}
+
+#[test]
+fn resampling_onto_the_common_axis_makes_networks_composable() {
+    let build = |axis: &[f64]| {
+        Network::new(
+            axis.to_vec(),
+            vec![50.0; 2],
+            axis.iter().map(|&f| turning(f)).collect(),
+        )
+        .unwrap()
+    };
+    let first = build(&[1.0e9, 2.0e9, 3.0e9]);
+    let second = build(&[1.2e9, 1.8e9, 2.6e9, 3.0e9]);
+    assert_eq!(
+        first.cascade(&second).unwrap_err(),
+        NetworkError::FrequencyAxis { sample: 0 }
+    );
+
+    let axis = first.common_axis(&second).unwrap();
+    assert_eq!(axis.frequencies, [1.2e9, 1.8e9, 2.0e9, 2.6e9, 3.0e9]);
+    let a = first
+        .resample(&axis.frequencies, Interpolation::Linear)
+        .unwrap();
+    let b = second
+        .resample(&axis.frequencies, Interpolation::Linear)
+        .unwrap();
+    let cascaded = a.cascade(&b).unwrap();
+    assert_eq!(cascaded.frequencies(), axis.frequencies.as_slice());
+
+    // Each network keeps its own samples exactly.
+    for (index, &f) in axis.frequencies.iter().enumerate() {
+        for (resampled, source) in [(&a, &first), (&b, &second)] {
+            if let Some(position) = source.frequencies().iter().position(|&x| x == f) {
+                assert_eq!(resampled.matrices()[index], source.matrices()[position]);
+            }
+        }
+    }
+    // At 3 GHz both are stored samples, so the cascade there is the cascade
+    // of the stored matrices, bit for bit.
+    let other = Network::new(
+        vec![3.0e9],
+        vec![50.0; 2],
+        vec![second.matrices()[3].clone()],
+    )
+    .unwrap();
+    assert_eq!(
+        cascaded.matrices()[4],
+        build(&[3.0e9]).cascade(&other).unwrap().matrices()[0]
+    );
 }

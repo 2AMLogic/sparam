@@ -20,12 +20,15 @@ The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
 |---|---|
 | `network` | S/Y/Z conversions, reference renormalization and pairwise port connections for N ports |
 | `network::twoport` | ABCD and T parameters; two-port cascade, series and parallel connection |
+| `network::noise` | Two-port noise correlation matrices, noise figure and circles, noisy cascade, series and parallel composition, passive thermal noise |
+| `network::resample` | Linear frequency resampling and a shared frequency axis for two networks |
 | `network::termination` | Port termination and reduction |
 | `network::mixed_mode` | Differential and common modes of a four-port |
 | `touchstone` | Touchstone 1.x read and write, including two-port noise data |
 | `vecfit` | Stable reciprocal rational admittance fits by vector fitting |
 | `passivity` | Continuous-frequency passivity verification of a fitted model, and repair by residue perturbation |
 | `causality` | Kramers-Kronig residual of sampled data |
+| `time_domain` | Unwrapped phase, group delay, windowed impulse and step responses, reflection TDR impedance |
 | `spice` | SPICE subcircuits from verified passive admittance models |
 | `checks` | Passivity and reciprocity of sampled data; two-port `K`, `mu`, `mu'`, `\|Delta\|`, MSG, MAG and Mason's `U` |
 | `passives` | Inductor `L(f)`, `R(f)`, `Q(f)`, `Q_max` and self-resonant frequency, single-ended or differential |
@@ -67,8 +70,12 @@ increasing sample frequencies for resonance interpolation.
   Z data with unequal per-port references.
 - Reference impedances are real and positive.
 - Cascade, series and parallel composition take two-ports only. Operations
-  combining two networks need exactly the same frequency list (#50).
+  combining two networks need exactly the same frequency list. Use
+  `Network::common_axis` and `Network::resample` to align different sweeps.
 - Mixed-mode conversion takes a four-port with exactly two port pairs (#49).
+- Impulse, step and TDR responses need a uniform grid from DC, or a gap below
+  it of a whole number of steps and an explicit request to extrapolate. The TDR
+  profile does not de-embed multiple reflections.
 - The fit is of admittance, so the data must have an admittance matrix at every
   sample, and it must be reciprocal.
 - Passivity verification and repair have size and conditioning limits: see
@@ -132,9 +139,11 @@ checked with `ngspice` AC and transient runs, which CI does not run yet (see
 [`sparam/tests/touchstone_skrf.rs`](sparam/tests/touchstone_skrf.rs) run
 `scikit-rf` 2.3.0 as a separate process. They compare the S/Z/Y conversions,
 reference renormalization (1 to 4 ports, real references), four-port network
-connections, the rational admittance fit and Touchstone 1.x files with it. CI
-requires it on `ubuntu-24.04`. With Python 3.12 or later, from the repository
-root:
+connections, linear frequency resampling (3 and 4 ports), group delay,
+impulse and step responses, the rational admittance fit, two-port noise
+(renormalization, spot noise figure and cascade) and Touchstone 1.x files. CI
+requires the checks on
+`ubuntu-24.04`. With Python 3.12 or later, from the repository root:
 
 ```sh
 python3 -m venv target/oracle-venv

@@ -105,10 +105,13 @@
 //!
 //! [`Network::connect`] wires port pairs across two networks.
 //! [`Network::inner_connect`] wires two ports of the same network.
+//! [`noise`] adds two-port noise correlation matrices, noise figure and noisy
+//! composition.
 //! [`twoport`] covers ABCD and T parameters and cascade, series and parallel
 //! composition. [`termination`] reduces loaded ports and [`mixed_mode`]
 //! converts single-ended ports to differential and common modes and back, for
-//! any number of pairs and single-ended ports.
+//! any number of pairs and single-ended ports. Operations that combine two
+//! networks require matching frequency axes. Use [`resample`] to align them.
 //!
 //! # References
 //!
@@ -124,6 +127,8 @@
 
 mod connection;
 pub mod mixed_mode;
+pub mod noise;
+pub mod resample;
 pub mod termination;
 pub mod twoport;
 
@@ -180,6 +185,14 @@ pub enum ConversionStep {
     Termination,
     /// Single-ended to mixed-mode transform or its inverse; inverts nothing.
     MixedMode,
+    /// Frequency resampling; interpolates between samples and inverts nothing.
+    Resampling,
+    /// Arithmetic on noise parameters and correlation matrices.
+    NoiseCorrelation,
+    /// Admittance to chain noise correlation; divides by `Y21`.
+    AdmittanceToChain,
+    /// Impedance to chain noise correlation; divides by `Z21`.
+    ImpedanceToChain,
 }
 
 impl ConversionStep {
@@ -203,6 +216,10 @@ impl ConversionStep {
             Self::LoadReflection => "load reflection coefficient",
             Self::Termination => "port termination",
             Self::MixedMode => "mixed-mode transform",
+            Self::Resampling => "frequency resampling",
+            Self::NoiseCorrelation => "noise correlation arithmetic",
+            Self::AdmittanceToChain => "admittance to chain noise correlation",
+            Self::ImpedanceToChain => "impedance to chain noise correlation",
         }
     }
 
@@ -220,8 +237,14 @@ impl ConversionStep {
             Self::TransferToScattering => "T22",
             Self::Cascade | Self::Connection | Self::Termination => "I − S_tt·Γ",
             Self::LoadReflection => "Z_L + Z0",
-            // These only add, so they never report a singular matrix.
-            Self::SeriesComposition | Self::ParallelComposition | Self::MixedMode => "none",
+            Self::AdmittanceToChain => "Y21",
+            Self::ImpedanceToChain => "Z21",
+            // These only add or blend, so they never report a singular matrix.
+            Self::SeriesComposition
+            | Self::ParallelComposition
+            | Self::MixedMode
+            | Self::Resampling
+            | Self::NoiseCorrelation => "none",
         }
     }
 }
@@ -247,11 +270,6 @@ pub enum NetworkError {
         sample: usize,
         /// The offending value.
         value: f64,
-    },
-    /// An operation requires a strictly increasing frequency axis.
-    FrequencyOrder {
-        /// Index of the first sample at or below the preceding frequency.
-        sample: usize,
     },
     /// The number of reference impedances differs from the number of ports.
     ReferenceCount {
@@ -326,6 +344,31 @@ pub enum NetworkError {
         /// of the two networks has.
         sample: usize,
     },
+    /// A frequency axis is not strictly increasing.
+    FrequencyOrder {
+        /// 0-based index of the first sample that is not above the one
+        /// before it.
+        sample: usize,
+    },
+    /// A requested frequency lies outside the sampled range.
+    FrequencyRange {
+        /// 0-based index of the offending request.
+        sample: usize,
+        /// The requested frequency in hertz.
+        value: f64,
+        /// Lowest sampled frequency in hertz.
+        lowest: f64,
+        /// Highest sampled frequency in hertz.
+        highest: f64,
+    },
+    /// Two networks have no frequency in common.
+    NoOverlap {
+        /// The lowest and the highest sampled frequency of the first network,
+        /// in hertz.
+        first: (f64, f64),
+        /// Those of the second network.
+        second: (f64, f64),
+    },
     /// A load is not finite.
     LoadValue {
         /// 0-based index of the port the load was meant for.
@@ -356,6 +399,47 @@ pub enum NetworkError {
         /// Reference of the common mode in ohms.
         common: f64,
     },
+    /// Noise data that no physical network can have: a correlation matrix
+    /// that is not Hermitian positive semidefinite, or noise parameters with
+    /// none.
+    NonPhysicalNoise {
+        /// 0-based index of the offending sample, if the data is sampled.
+        sample: Option<usize>,
+    },
+    /// The noise has no finite `(F_min, Γ_opt, R_n)`.
+    NoNoiseParameters {
+        /// 0-based index of the offending sample, if the data is sampled.
+        sample: Option<usize>,
+    },
+    /// Thermal noise was asked of a network that is not passive.
+    NonPassive {
+        /// 0-based index of the offending sample, if the data is sampled.
+        sample: Option<usize>,
+    },
+    /// A source reflection coefficient is not inside the unit circle.
+    SourceReflection {
+        /// Its magnitude.
+        magnitude: f64,
+    },
+    /// There is no circle of constant noise figure at the requested level.
+    NoNoiseCircle {
+        /// Requested noise figure in dB.
+        nf_db: f64,
+        /// Minimum noise figure in dB.
+        nf_min_db: f64,
+    },
+    /// A temperature is not a finite, non-negative number of kelvin.
+    TemperatureValue {
+        /// The offending value.
+        value: f64,
+    },
+    /// A sample index is not smaller than the sample count.
+    SampleIndex {
+        /// The offending 0-based index.
+        sample: usize,
+        /// Number of samples.
+        sample_count: usize,
+    },
 }
 
 impl NetworkError {
@@ -367,6 +451,15 @@ impl NetworkError {
             },
             Self::NonFiniteResult { step, .. } => Self::NonFiniteResult {
                 step,
+                sample: Some(sample),
+            },
+            Self::NonPhysicalNoise { .. } => Self::NonPhysicalNoise {
+                sample: Some(sample),
+            },
+            Self::NoNoiseParameters { .. } => Self::NoNoiseParameters {
+                sample: Some(sample),
+            },
+            Self::NonPassive { .. } => Self::NonPassive {
                 sample: Some(sample),
             },
             other => other,
@@ -404,9 +497,6 @@ impl fmt::Display for NetworkError {
                 f,
                 "frequency sample {sample} is not a finite non-negative number of hertz: {value}"
             ),
-            Self::FrequencyOrder { sample } => {
-                write!(f, "frequency must increase at sample {sample}")
-            }
             Self::ReferenceCount { expected, actual } => write!(
                 f,
                 "expected {}, one per port, but received {actual}",
@@ -453,6 +543,24 @@ impl fmt::Display for NetworkError {
             Self::FrequencyAxis { sample } => {
                 write!(f, "frequency axes differ at frequency sample {sample}")
             }
+            Self::FrequencyOrder { sample } => write!(
+                f,
+                "frequencies must be strictly increasing at sample {sample}"
+            ),
+            Self::FrequencyRange {
+                sample,
+                value,
+                lowest,
+                highest,
+            } => write!(
+                f,
+                "requested frequency sample {sample} ({value} Hz) is outside the sampled range {lowest} to {highest} Hz; nothing is extrapolated"
+            ),
+            Self::NoOverlap { first, second } => write!(
+                f,
+                "the networks share no frequency: {} to {} Hz and {} to {} Hz",
+                first.0, first.1, second.0, second.1
+            ),
             Self::LoadValue { port } => write!(f, "the load of port {port} is not finite"),
             Self::PairReference { pair, positive, negative } => write!(
                 f,
@@ -465,6 +573,34 @@ impl fmt::Display for NetworkError {
             Self::ModeReference { pair, differential, common } => write!(
                 f,
                 "mixed-mode pair {pair} has differential reference {differential} ohms, not 4 times its common reference {common} ohms; renormalize first"
+            ),
+            Self::NonPhysicalNoise { sample } => {
+                write!(f, "noise data is not physical{}", at_sample(*sample))
+            }
+            Self::NoNoiseParameters { sample } => write!(
+                f,
+                "the noise has no finite minimum noise figure, optimum source and noise resistance{}",
+                at_sample(*sample)
+            ),
+            Self::NonPassive { sample } => {
+                write!(f, "the network is not passive{}", at_sample(*sample))
+            }
+            Self::SourceReflection { magnitude } => write!(
+                f,
+                "source reflection coefficient must be inside the unit circle, its magnitude is {magnitude}"
+            ),
+            Self::NoNoiseCircle { nf_db, nf_min_db } => write!(
+                f,
+                "no noise circle at {nf_db} dB (minimum noise figure {nf_min_db} dB)"
+            ),
+            Self::TemperatureValue { value } => write!(
+                f,
+                "temperature is not a finite non-negative number of kelvin: {value}"
+            ),
+            Self::SampleIndex { sample, sample_count } => write!(
+                f,
+                "sample index {sample} is out of range for {}",
+                count(*sample_count, "sample", "samples")
             ),
         }
     }
