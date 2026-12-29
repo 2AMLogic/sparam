@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn a_name_is_locked_once_without_touching_it() {
-        let directory = scratch("lock");
+        let directory = scratch("name-lock");
         for name in ["result.sp".to_owned(), "n".repeat(NAME_MAX)] {
             let target = directory.join(&name);
             let lock = OutputLock::acquire(&target).unwrap();
