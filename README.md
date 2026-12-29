@@ -7,8 +7,8 @@ Touchstone (`.sNp`) S-parameter networks.
 files, convert and combine networks, fit and verify rational scattering and
 admittance models, emit verified passive models of either kind as SPICE
 subcircuits, check sampled data for passivity, reciprocity and causality, and
-report two-port stability, inductor and transformer figures as JSON. `sparam fit`
-turns a Touchstone file into a passive SPICE subcircuit.
+report two-port stability, inductor and transformer figures and Π-model branches as
+JSON. `sparam fit` turns a Touchstone file into a passive SPICE subcircuit.
 
 ## Status
 
@@ -35,13 +35,14 @@ runs the `deembed` and `fit` commands.
 | `time_domain` | Unwrapped phase, group delay, windowed impulse and step responses, reflection TDR impedance |
 | `spice` | SPICE subcircuits from verified passive admittance and scattering models |
 | `checks` | Passivity and reciprocity of sampled data; two-port `K`, `mu`, `mu'`, `\|Delta\|`, MSG, MAG and Mason's `U` |
-| `passives` | Inductor `L(f)`, `R(f)`, `Q(f)`, `Q_max` and self-resonant frequency, single-ended or differential; two-winding transformer `L_1`, `L_2`, `R_1`, `R_2`, `M`, `k`, `n`, `Q_1`, `Q_2` and `G_max` |
+| `passives` | Inductor `L(f)`, `R(f)`, `Q(f)`, `Q_max` and self-resonant frequency, single-ended or differential; two-port Π-model series `L`, `R` and shunt `C`, `G`; two-winding transformer `L_1`, `L_2`, `R_1`, `R_2`, `M`, `k`, `n`, `Q_1`, `Q_2` and `G_max` |
 
 ### Command line
 
 ```sh
 cargo run -p sparam -- check amplifier.s2p
 cargo run -p sparam -- inductor spiral.s2p --mode diff
+cargo run -p sparam -- pi spiral.s2p
 cargo run -p sparam -- transformer coupled.s2p
 cargo run -p sparam -- deembed --method open-short --dut meas.s2p \
     --open open.s2p --short short.s2p -o dut.s2p --json report.json
@@ -51,7 +52,11 @@ cargo run -p sparam -- fit spiral.s2p -o spiral.sp --report spiral.json
 `check` reports passivity, reciprocity and, for a two-port, stability and gain.
 `inductor` and `transformer` report the passive-component figures with the same
 passivity and reciprocity summaries; `transformer` takes a two-port with the
-primary on port 1 and the secondary on port 2. The output is deterministic JSON
+primary on port 1 and the secondary on port 2.
+`pi` splits a two-port into the series `L_s`, `R_s` and shunt `C_p`, `G_p` of a
+Π model at every frequency, with port and differential `Q` and self-resonance,
+the `Y12`/`Y21` reciprocity residual and a warning for each shunt too small to
+separate from the series branch. The output is deterministic JSON
 (`schema_version` 1), and its lists are bounded by `--max-violations` (default
 20) and `--max-points` (default 1000), each marked `truncated` when cut.
 Tolerances default to `1e-8` for passivity and `1e-6` for reciprocity.
@@ -60,7 +65,8 @@ passivity or reciprocity fails; `--strict=passivity` or `--strict=reciprocity`
 selects one. Unreadable input exits with status 2. `sparam --help` lists the
 options; the [`checks`](sparam/src/checks.rs) and
 [`passives`](sparam/src/passives.rs) module documentation states the formulas
-and how undefined values are reported.
+and how undefined values are reported; the latter also gives the Π-model
+conditioning metric, Q terminations and resonance convention.
 
 `deembed` removes lumped pad and lead parasitics from a measured two-port.
 With `Y` in siemens and `Z` in ohms, and `m`, `o`, `s` the measurement, open and
@@ -118,7 +124,6 @@ first, as the `passives` module documentation shows.
 
 ### What does not work yet
 
-- No two-port Π-model extraction (#28).
 - The command line has no causality report, and its sampled checks say nothing
   about frequencies between samples.
 

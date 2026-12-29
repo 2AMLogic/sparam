@@ -1,9 +1,9 @@
-//! `sparam check`, `sparam inductor` and `sparam transformer`: deterministic,
-//! bounded JSON reports of a Touchstone file. `sparam deembed` writes a
-//! corrected two-port with an optional JSON report. `sparam fit` writes a fitted
-//! passive SPICE subcircuit and a report; see [`fit`]. [`USAGE`] is the
-//! interface; [`SCHEMA_VERSION`] and that of [`fit`] change when a field is
-//! removed or changes meaning.
+//! `sparam check`, `sparam inductor`, `sparam transformer` and `sparam pi`:
+//! deterministic, bounded JSON reports of a Touchstone file. `sparam deembed`
+//! writes a corrected two-port with an optional JSON report. `sparam fit`
+//! writes a fitted passive SPICE subcircuit and a report; see [`fit`].
+//! [`USAGE`] is the interface; [`SCHEMA_VERSION`] and that of [`fit`] change
+//! when a field is removed or changes meaning.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -38,6 +38,7 @@ const USAGE: &str = "\
 usage: sparam check       <file.sNp> [options]
        sparam inductor    <file.s1p|file.s2p> [--mode se|diff] [options]
        sparam transformer <file.s2p> [options]
+       sparam pi          <file.s2p> [options]
        sparam deembed     --method <open|short|open-short|short-open>
               --dut <meas.s2p> [--open <open.s2p>] [--short <short.s2p>]
               -o <dut.s2p> [--json <report.json>]
@@ -48,6 +49,9 @@ check       passivity and reciprocity of every sample; for a 2-port also
 inductor    L, R, Q, Q_max and the self-resonant frequency
 transformer L_1, L_2, R_1, R_2, M, k, n, Q_1, Q_2 and G_max of a two-winding
             transformer: primary on port 1, secondary on port 2
+pi          series L, R and shunt C, G of a two-port Pi model, the Q and
+            self-resonance of each port and of the differential drive, and
+            reciprocity and shunt conditioning figures
 deembed     remove lumped pads and leads from the measurement --dut and write
             the corrected two-port to -o, in the references of --dut.
             open needs --open (shunt parasitics); short needs --short (series);
@@ -60,7 +64,7 @@ deembed     remove lumped pads and leads from the measurement --dut and write
 fit         fit an admittance model, enforce passivity and write it as a SPICE
             subcircuit (pins p1 .. pN ref) with a JSON report
 
-options of check, inductor and transformer:
+options of check, inductor, transformer and pi:
   --strict[=CHECKS]     exit 1 if a check fails. CHECKS is a comma-separated
                         list of `passivity` and `reciprocity`; default both.
                         Stability never fails. For an active device, use
@@ -116,6 +120,7 @@ struct Options {
 enum Command {
     Check,
     Inductor,
+    Pi,
     Transformer,
 }
 
@@ -124,6 +129,7 @@ fn parse(arguments: &[OsString]) -> Result<Options, String> {
     let command = match arguments.next() {
         Some(name) if name == "check" => Command::Check,
         Some(name) if name == "inductor" => Command::Inductor,
+        Some(name) if name == "pi" => Command::Pi,
         Some(name) if name == "transformer" => Command::Transformer,
         Some(other) => return Err(format!("unknown command `{}`", other.to_string_lossy())),
         None => return Err("missing command".to_owned()),
@@ -318,6 +324,62 @@ fn stability_json(network: &Network, options: &Options) -> Option<Value> {
     }))
 }
 
+/// The Pi model of a two-port; see `sparam::passives`.
+fn pi_json(report: &mut Value, network: &Network, options: &Options) -> Result<(), String> {
+    let model = passives::extract_pi_model_with_limit(network, options.max_points)
+        .map_err(|error| error.to_string())?;
+    let shunt = |summary: &passives::PiConditioning| {
+        json!({
+            "ill_conditioned_samples": summary.ill_conditioned_samples,
+            "min": summary.min.map(|(metric, hertz)| {
+                json!({"metric": number(metric), "frequency_hz": hertz})
+            }),
+        })
+    };
+    let points = model
+        .points
+        .iter()
+        .map(|p| {
+            let warnings: Vec<_> = ["ill_conditioned_shunt_1", "ill_conditioned_shunt_2"]
+                .into_iter()
+                .zip(p.ill_conditioned())
+                .filter_map(|(name, flagged)| flagged.then_some(name))
+                .collect();
+            json!({
+                "frequency_hz": p.frequency_hz,
+                "l_s_h": number(p.l_s_h),
+                "r_s_ohm": number(p.r_s_ohm),
+                "c_p1_f": number(p.c_p1_f),
+                "g_p1_s": number(p.g_p1_s),
+                "c_p2_f": number(p.c_p2_f),
+                "g_p2_s": number(p.g_p2_s),
+                "q_1": number(p.q_1),
+                "q_2": number(p.q_2),
+                "q_diff": number(p.q_diff),
+                "reciprocity_residual": number(p.reciprocity_residual),
+                "conditioning_1": p.conditioning[0].map(number),
+                "conditioning_2": p.conditioning[1].map(number),
+                "warnings": warnings,
+            })
+        })
+        .collect();
+    report["srf_hz"] = json!({
+        "port_1": model.srf_port_1_hz,
+        "port_2": model.srf_port_2_hz,
+        "differential": model.srf_differential_hz,
+    });
+    report["conditioning"] = json!({
+        "threshold": passives::PI_CONDITIONING_THRESHOLD,
+        "shunt_1": shunt(&model.conditioning[0]),
+        "shunt_2": shunt(&model.conditioning[1]),
+    });
+    report["max_reciprocity_residual"] = json!(model
+        .max_reciprocity_residual
+        .map(|(residual, hertz)| { json!({"residual": number(residual), "frequency_hz": hertz}) }));
+    report["points"] = report_list(model.total_points, points);
+    Ok(())
+}
+
 /// The report, and whether a requested `--strict` check failed.
 fn report(options: &Options) -> Result<(Value, bool), String> {
     let network = read_file(&options.file, None)
@@ -347,6 +409,10 @@ fn report(options: &Options) -> Result<(Value, bool), String> {
         "reciprocity": reciprocity_json(&reciprocity, options),
     });
     match options.command {
+        Command::Pi => {
+            report["command"] = json!("pi");
+            pi_json(&mut report, &network, options)?;
+        }
         Command::Check => {
             report["command"] = json!("check");
             report["stability"] = json!(stability_json(&network, options));
