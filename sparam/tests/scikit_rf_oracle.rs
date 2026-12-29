@@ -18,6 +18,8 @@
 //! applies one scalar reference to unequal ports.
 
 mod common;
+#[path = "common/trl_fixture.rs"]
+mod trl_fixture;
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -849,4 +851,94 @@ fn noise_renormalization_figure_and_cascade_agree_with_the_oracle() {
         }
         assert_eq!(numbers.next(), None, "oracle output is too long");
     }
+}
+
+/// Absolute entry tolerance for corrected S, and absolute component tolerance
+/// in Np/m and rad/m for gamma. The external solvers use different eigenvalue
+/// and least-squares routines. The exact synthetic standards share an 8-term
+/// model and a real, constant characteristic impedance.
+const TRL_S_TOLERANCE: f64 = 1e-11;
+const TRL_GAMMA_TOLERANCE: f64 = 1e-9;
+
+fn compare_trl(axis: &[f64], thru_len: f64, lengths: &[f64]) {
+    use sparam::trl::TrlCalibration;
+    use trl_fixture::{
+        reciprocal_dut, reference, standard, Fixtures, LINE_Z, REFLECT_HINT, VELOCITY,
+    };
+
+    let fixture = Fixtures::new(axis);
+    // scikit-rf expects one common impedance across these two-port standards.
+    let at_line_z = |net: Network| net.renormalize(&[LINE_Z; 2]).unwrap();
+    let (thru, reflect) = (
+        at_line_z(fixture.line(thru_len)),
+        at_line_z(fixture.reflect(REFLECT_HINT)),
+    );
+    let lines: Vec<_> = lengths
+        .iter()
+        .map(|&l| at_line_z(fixture.line(l)))
+        .collect();
+    let measured = at_line_z(fixture.embed(&reciprocal_dut(axis)));
+    let standards: Vec<_> = lines
+        .iter()
+        .zip(lengths)
+        .map(|(s, &l)| standard(s, l))
+        .collect();
+    let velocity = VELOCITY * 1.003;
+    let calibration = TrlCalibration::solve(
+        standard(&thru, thru_len),
+        &reflect,
+        &standards,
+        velocity,
+        reference(REFLECT_HINT),
+    )
+    .unwrap();
+    let corrected = calibration.deembed(&measured).unwrap();
+    let mut request = format!("{} {}\n", axis.len(), lengths.len());
+    push_numbers(&mut request, axis);
+    push_numbers(&mut request, &[LINE_Z, velocity, thru_len]);
+    push_numbers(&mut request, lengths);
+    for net in [&thru, &reflect]
+        .into_iter()
+        .chain(&lines)
+        .chain([&measured])
+    {
+        push_matrices(&mut request, net.matrices());
+    }
+    let mut result = oracle("trl", &request).into_iter();
+    let oracle_s = read_matrices(&mut result, axis.len(), 2);
+    for (i, s) in corrected.matrices().iter().enumerate() {
+        assert!(
+            oracle_s[i].iter().all(|v| v.is_finite()),
+            "non-finite oracle S at {i}"
+        );
+        let error = max_abs_error(s, &oracle_s[i]);
+        assert!(error < TRL_S_TOLERANCE, "TRL sample {i}: S error {error:e}");
+        let ours = calibration.sample(i).unwrap().gamma.unwrap();
+        let theirs = c(result.next().unwrap(), result.next().unwrap());
+        assert!(
+            (ours.re - theirs.re).abs() < TRL_GAMMA_TOLERANCE
+                && (ours.im - theirs.im).abs() < TRL_GAMMA_TOLERANCE,
+            "TRL sample {i}: gamma {ours}, oracle {theirs}"
+        );
+    }
+    assert_eq!(result.next(), None);
+}
+
+#[test]
+fn single_line_trl_agrees_with_scikit_rf() {
+    if skipped("single_line_trl_agrees_with_scikit_rf") {
+        return;
+    }
+    let axis: Vec<_> = (0..17).map(|i| (0.31 + 0.5 * f64::from(i)) * 2e9).collect();
+    compare_trl(&axis, 0.0, &[0.05]);
+}
+
+#[test]
+fn multiline_trl_agrees_with_scikit_rf() {
+    if skipped("multiline_trl_agrees_with_scikit_rf") {
+        return;
+    }
+    let axis: Vec<_> = (3..47).map(|i| f64::from(i) * 2e8).collect();
+    // The first line crosses a half-wave relative to the thru at 4 and 8 GHz.
+    compare_trl(&axis, 0.013, &[0.038, 0.052, 0.077]);
 }

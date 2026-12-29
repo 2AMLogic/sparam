@@ -1,6 +1,6 @@
 """Run scikit-rf as an external oracle for the tests of sparam.
 
-Usage: scikit_rf_oracle.py {convert|connect|innerconnect|interpolate|groupdelay|time|fit|noise} < request > response
+Usage: scikit_rf_oracle.py {convert|connect|innerconnect|interpolate|groupdelay|time|fit|noise|trl} < request > response
 
 Requests and responses are whitespace-separated text. A matrix is N*N
 "real imaginary" pairs in row-major order, rows being response ports.
@@ -52,6 +52,12 @@ The response holds, for A renormalized to new_z0 and then for the cascade of
 A and B: per sample nfmin_db, gamma_opt_re, gamma_opt_im and rn_ohms, then the
 linear noise factor of every source (all samples of one source together). The
 cascade is followed by its SAMPLES scattering matrices.
+
+trl: one record, measurements already renormalized to the common real z0
+    SAMPLES LINES  frequency_hz[SAMPLES]  z0 velocity_estimate
+    length_m[1+LINES] (thru first)
+    matrix[SAMPLES] for each of thru, reflect, lines and measured DUT
+The reflect hint is a short. Returns corrected DUT S, then complex gamma.
 
 The wave convention is s_def="power" (Kurokawa power waves) with one real
 reference impedance per port.
@@ -298,6 +304,52 @@ def noise(tokens):
         write(cascade.s)
 
 
+def trl(tokens):
+    from skrf.calibration import NISTMultilineTRL, TRL
+
+    samples, lines = tokens.integers(2)
+    hz = tokens.reals(samples)
+    z0, velocity = tokens.reals(2)
+    lengths = tokens.reals(lines + 1)
+
+    def network(s):
+        return skrf.Network(f=hz, f_unit="hz", s=s, z0=z0, s_def=S_DEF)
+
+    measured = [network(tokens.matrices(samples, 2)) for _ in range(lines + 2)]
+    dut = network(tokens.matrices(samples, 2))
+    if not tokens.done():
+        raise ValueError("trailing TRL measurements")
+    matched = network(np.zeros((samples, 1, 1), dtype=complex))
+    switches = (matched, matched)
+    if lines == 1:
+        # TRL places its planes at the thru midpoint. A flush thru aligns
+        # them with sparam's fixture ends. Only phase is supplied to TRL.
+        if lengths[0] != 0:
+            raise ValueError("the TRL comparison requires a flush thru")
+        phase = 2 * np.pi * hz * lengths[1] / velocity
+        approx = np.zeros((samples, 2, 2), dtype=complex)
+        approx[:, 0, 1] = approx[:, 1, 0] = np.exp(-1j * phase)
+        cal = TRL(measured, ideals=[None, -1, network(approx)], switch_terms=switches)
+        # TRL reports the solved standard as a network. Recover gamma from
+        # its measured one-way transmission, on the requested phase branch.
+        cal.run()
+        transmission = cal.ideals[-1].s[:, 1, 0]
+        angle = -np.angle(transmission)
+        angle += 2 * np.pi * np.rint((phase - angle) / (2 * np.pi))
+        gamma = (-np.log(np.abs(transmission)) + 1j * angle) / lengths[1]
+    else:
+        # NISTMultilineTRL accounts for thru length internally. ref_plane=0
+        # leaves its planes at the physical line ends.
+        cal = NISTMultilineTRL(
+            measured, Grefls=[-1], l=lengths, er_est=(299792458.0 / velocity)**2,
+            ref_plane=0, z0_ref=z0, z0_line=z0, gamma_root_choice="estimate",
+            switch_terms=switches,
+        )
+        gamma = cal.gamma
+    write(cal.apply_cal(dut).s)
+    write(gamma)
+
+
 if __name__ == "__main__":
     mode = sys.argv[1]
     tokens = Tokens(sys.stdin.read())
@@ -311,5 +363,6 @@ if __name__ == "__main__":
             "time": time_domain,
             "fit": fit,
             "noise": noise,
+            "trl": trl,
         }
         modes[mode](tokens)
