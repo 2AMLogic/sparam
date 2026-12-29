@@ -12,6 +12,9 @@
 //! [`time_domain`] gives phase, group delay and time-domain responses.
 //! [`trl`] removes distributed two-port fixtures using thru-reflect-line standards.
 //!
+//! [`adaptive`] chooses the frequencies an expensive solver is run at and
+//! interpolates between them.
+//!
 //! [`checks`] tests sampled data for passivity and reciprocity and computes
 //! two-port stability and gain figures. [`passives`] extracts inductor and
 //! transformer figures and Π-model branches. The `sparam` binary reports the
@@ -19,6 +22,7 @@
 //! command writes a passive SPICE subcircuit fitted to a Touchstone file with a
 //! JSON report of its error against the samples.
 
+pub mod adaptive;
 pub mod causality;
 pub mod checks;
 pub mod network;
