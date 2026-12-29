@@ -7,7 +7,7 @@ Touchstone (`.sNp`) S-parameter networks.
 files, convert and combine networks, fit and verify rational scattering and
 admittance models, emit verified passive admittance models as SPICE subcircuits,
 check sampled data for passivity, reciprocity and causality, and report two-port
-stability and inductor figures as JSON.
+stability, inductor and transformer figures as JSON.
 
 ## Status
 
@@ -32,21 +32,24 @@ The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
 | `time_domain` | Unwrapped phase, group delay, windowed impulse and step responses, reflection TDR impedance |
 | `spice` | SPICE subcircuits from verified passive admittance models |
 | `checks` | Passivity and reciprocity of sampled data; two-port `K`, `mu`, `mu'`, `\|Delta\|`, MSG, MAG and Mason's `U` |
-| `passives` | Inductor `L(f)`, `R(f)`, `Q(f)`, `Q_max` and self-resonant frequency, single-ended or differential |
+| `passives` | Inductor `L(f)`, `R(f)`, `Q(f)`, `Q_max` and self-resonant frequency, single-ended or differential; two-winding transformer `L_1`, `L_2`, `R_1`, `R_2`, `M`, `k`, `n`, `Q_1`, `Q_2` and `G_max` |
 
 ### Command line
 
 ```sh
 cargo run -p sparam -- check amplifier.s2p
 cargo run -p sparam -- inductor spiral.s2p --mode diff
+cargo run -p sparam -- transformer coupled.s2p
 ```
 
 `check` reports passivity, reciprocity and, for a two-port, stability and gain.
-`inductor` reports the passive-component figures with the same passivity and
-reciprocity summaries. The output is deterministic JSON (`schema_version` 1),
-and its lists are bounded by `--max-violations` (default 20) and `--max-points`
-(default 1000), each marked `truncated` when cut. Tolerances default to `1e-8`
-for passivity and `1e-6` for reciprocity. `--strict` exits with status 1 when
+`inductor` and `transformer` report the passive-component figures with the same
+passivity and reciprocity summaries; `transformer` takes a two-port with the
+primary on port 1 and the secondary on port 2. The output is deterministic JSON
+(`schema_version` 1), and its lists are bounded by `--max-violations` (default
+20) and `--max-points` (default 1000), each marked `truncated` when cut.
+Tolerances default to `1e-8` for passivity and `1e-6` for reciprocity.
+`--strict` exits with status 1 when
 passivity or reciprocity fails; `--strict=passivity` or `--strict=reciprocity`
 selects one. Unreadable input exits with status 2. `sparam --help` lists the
 options; the [`checks`](sparam/src/checks.rs) and
@@ -57,11 +60,14 @@ The library's sampled passivity and reciprocity reports retain the first 20
 violating intervals and samples, respectively. `passivity_with_limit` and
 `reciprocity_with_limit` accept a different limit, including zero. Counts and
 worst samples cover the full sweep. Inductor extraction requires strictly
-increasing sample frequencies for resonance interpolation.
+increasing sample frequencies for resonance interpolation. Transformer
+extraction takes a two-port; four-port data is reduced to the differential
+two-port of its windings with `Network::to_mixed_mode` and `Network::terminate`
+first, as the `passives` module documentation shows.
 
 ### What does not work yet
 
-- No transformer figures or lumped open/short de-embedding (#26, #30).
+- No two-port Π-model extraction or lumped open/short de-embedding (#28, #30).
 - The command line has no causality report, and its sampled checks say nothing
   about frequencies between samples.
 
@@ -181,6 +187,9 @@ supported models, the pin order and the realization.
 emitted text by nodal analysis, and runs AC and terminated-step decks in
 `ngspice` when it is installed. The terminations, time windows, bounds and
 tolerances are in the header of that file.
+[`sparam/tests/transformer.rs`](sparam/tests/transformer.rs) runs one AC deck
+the same way: it measures the power transfer of coupled inductors at
+simultaneous conjugate match and compares it with the extracted `G_max`.
 
 ```sh
 SPARAM_REQUIRE_NGSPICE=1 cargo test -p sparam --test spice_synthesis

@@ -13,8 +13,9 @@
 //! [`trl`] removes distributed two-port fixtures using thru-reflect-line standards.
 //!
 //! [`checks`] tests sampled data for passivity and reciprocity and computes
-//! two-port stability and gain figures. [`passives`] extracts inductor figures.
-//! The `sparam` binary reports the checks and inductor figures as JSON.
+//! two-port stability and gain figures. [`passives`] extracts inductor and
+//! transformer figures. The `sparam` binary reports the checks and the
+//! inductor and transformer figures as JSON.
 
 pub mod causality;
 pub mod checks;

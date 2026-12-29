@@ -1,6 +1,6 @@
-//! `sparam check` and `sparam inductor`: deterministic, bounded JSON reports of
-//! a Touchstone file. [`USAGE`] is the interface; [`SCHEMA_VERSION`] changes
-//! when a field is removed or changes meaning.
+//! `sparam check`, `sparam inductor` and `sparam transformer`: deterministic,
+//! bounded JSON reports of a Touchstone file. [`USAGE`] is the interface;
+//! [`SCHEMA_VERSION`] changes when a field is removed or changes meaning.
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -13,7 +13,7 @@ use sparam::checks::{
     DEFAULT_RECIPROCITY_TOLERANCE,
 };
 use sparam::network::{Complex, Network};
-use sparam::passives::{self, Mode};
+use sparam::passives::{self, Mode, TwoPortImpedance};
 use sparam::touchstone::read_file;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -22,12 +22,15 @@ const DEFAULT_MAX_POINTS: usize = 1000;
 const MAX_VECTOR_PORTS: usize = 64;
 
 const USAGE: &str = "\
-usage: sparam check    <file.sNp> [options]
-       sparam inductor <file.s1p|file.s2p> [--mode se|diff] [options]
+usage: sparam check       <file.sNp> [options]
+       sparam inductor    <file.s1p|file.s2p> [--mode se|diff] [options]
+       sparam transformer <file.s2p> [options]
 
-check     passivity and reciprocity of every sample; for a 2-port also
-          K, |Delta|, mu, mu', MSG, MAG and Mason's U
-inductor  L, R, Q, Q_max and the self-resonant frequency
+check       passivity and reciprocity of every sample; for a 2-port also
+            K, |Delta|, mu, mu', MSG, MAG and Mason's U
+inductor    L, R, Q, Q_max and the self-resonant frequency
+transformer L_1, L_2, R_1, R_2, M, k, n, Q_1, Q_2 and G_max of a two-winding
+            transformer: primary on port 1, secondary on port 2
 
 options:
   --strict[=CHECKS]     exit 1 if a check fails. CHECKS is a comma-separated
@@ -41,7 +44,9 @@ options:
 
 Lists that were cut carry \"truncated\": true; summaries always cover every
 sample. A number is null if undefined and \"inf\" or \"-inf\" if infinite.
-Gains are linear power ratios. Ports are numbered from 1.
+Gains are linear power ratios. Ports are numbered from 1. In transformer, M
+and k are signed, n is the turns ratio secondary over primary, and G_max is
+the maximum available gain, null unless the sample is unconditionally stable.
 
 exit status: 0 report written, 1 a --strict check failed (report written),
 2 usage error or unreadable input";
@@ -62,6 +67,7 @@ struct Options {
 enum Command {
     Check,
     Inductor,
+    Transformer,
 }
 
 fn parse(arguments: &[OsString]) -> Result<Options, String> {
@@ -69,6 +75,7 @@ fn parse(arguments: &[OsString]) -> Result<Options, String> {
     let command = match arguments.next() {
         Some(name) if name == "check" => Command::Check,
         Some(name) if name == "inductor" => Command::Inductor,
+        Some(name) if name == "transformer" => Command::Transformer,
         Some(other) => return Err(format!("unknown command `{}`", other.to_string_lossy())),
         None => return Err("missing command".to_owned()),
     };
@@ -321,6 +328,49 @@ fn report(options: &Options) -> Result<(Value, bool), String> {
                             "l_h": number(p.inductance_h),
                             "r_ohm": number(p.resistance_ohm),
                             "q": number(p.q),
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        Command::Transformer => {
+            let extraction = passives::extract_transformer_with_limit(&network, options.max_points)
+                .map_err(|error| error.to_string())?;
+            report["command"] = json!("transformer");
+            report["undefined_samples"] = json!(extraction.undefined_samples);
+            report["undefined_g_max_samples"] = json!(extraction.undefined_g_max_samples);
+            report["points"] = report_list(
+                extraction.total_points,
+                extraction
+                    .points
+                    .iter()
+                    .map(|p| {
+                        let real = |entry: fn(TwoPortImpedance) -> Complex<f64>| {
+                            p.impedance.map(|z| number(entry(z).re))
+                        };
+                        let imaginary = |entry: fn(TwoPortImpedance) -> Complex<f64>| {
+                            p.impedance.map(|z| number(entry(z).im))
+                        };
+                        json!({
+                            "frequency_hz": p.frequency_hz,
+                            "z11_re_ohm": real(|z| z.z11),
+                            "z11_im_ohm": imaginary(|z| z.z11),
+                            "z12_re_ohm": real(|z| z.z12),
+                            "z12_im_ohm": imaginary(|z| z.z12),
+                            "z21_re_ohm": real(|z| z.z21),
+                            "z21_im_ohm": imaginary(|z| z.z21),
+                            "z22_re_ohm": real(|z| z.z22),
+                            "z22_im_ohm": imaginary(|z| z.z22),
+                            "l1_h": number(p.l1_h),
+                            "l2_h": number(p.l2_h),
+                            "r1_ohm": number(p.r1_ohm),
+                            "r2_ohm": number(p.r2_ohm),
+                            "m_h": number(p.m_h),
+                            "k": number(p.k),
+                            "n": number(p.n),
+                            "q1": number(p.q1),
+                            "q2": number(p.q2),
+                            "g_max": p.g_max.map(number),
                         })
                     })
                     .collect(),
