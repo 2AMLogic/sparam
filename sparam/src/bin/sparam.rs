@@ -41,8 +41,8 @@ transformer L_1, L_2, R_1, R_2, M, k, n, Q_1, Q_2 and G_max of a two-winding
 pi          series L, R and shunt C, G of a two-port Pi model, the Q and
             self-resonance of each port and of the differential drive, and
             reciprocity and shunt conditioning figures
-fit         fit an admittance model, enforce passivity and write it as a SPICE
-            subcircuit (pins p1 .. pN ref) with a JSON report
+fit         fit a model, enforce passivity and write a SPICE subcircuit
+            (pins p1 .. pN ref) with a JSON report
 
 options of check, inductor, transformer and pi:
   --strict[=CHECKS]     exit 1 if a check fails. CHECKS is a comma-separated
@@ -64,6 +64,11 @@ fit options:
   -o, --output FILE     the subcircuit
   --report FILE         the JSON report
   --name NAME           subcircuit name [sparam_fit]
+  --formulation admittance|scattering
+                        admittance (default) requires reciprocal data, finite
+                        Y at every sample and realizable capacitor branches
+                        scattering fits general S directly, including ideal
+                        throughs, at the input's per-port references
   --real-poles N        fit order N + 2 * M from N real starting poles and
   --pole-pairs M        M conjugate pairs; an omitted count is 0
 
