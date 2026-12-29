@@ -412,3 +412,39 @@ fn cli_undefined_values_warnings_and_status() {
         Some(2)
     );
 }
+
+#[test]
+fn cli_an_underflowing_transfer_admittance_is_not_zero() {
+    // At 2 GHz only Y12 couples the ports, and it is below the `f64` range.
+    let file = fixture(
+        "pi-underflow.s2p",
+        "1e9 0 0 0.5 0 0.5 0 0 0\n2e9 0 0 0 0 5e-323 0 0 0\n",
+    );
+    for args in [&["pi"][..], &["pi", "--max-points", "1"]] {
+        let json = report(args, &file, 0);
+        assert_eq!(
+            json["max_reciprocity_residual"],
+            json!({"residual": 1.0, "frequency_hz": 2e9})
+        );
+        for (shunt, count) in [("shunt_1", 2), ("shunt_2", 1)] {
+            assert_eq!(
+                json["conditioning"][shunt]["ill_conditioned_samples"],
+                count
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_branch_values_survive_an_unrepresentable_reactance() {
+    // Z_series = 25 + j 25 (1 + a²) / a with a = 1e-307.
+    let file = fixture(
+        "pi-large-reactance.s2p",
+        "1e9 0 -1e-307 0 -1e-307 0 -1e-307 0 0\n",
+    );
+    let json = report(&["pi"], &file, 0);
+    let p = &json["points"]["items"][0];
+    close(p["r_s_ohm"].as_f64().unwrap(), 25.0, "R_s", 1e9);
+    let l = 25.0 / (2.0 * PI * 1e9) / 1e-307;
+    close(p["l_s_h"].as_f64().unwrap(), l, "L_s", 1e9);
+}

@@ -3,12 +3,12 @@
 use std::f64::consts::PI;
 
 use num_rational::BigRational;
-use num_traits::Zero;
+use num_traits::{Signed, Zero};
 
 use super::{point, ResonanceBracket};
 use crate::network::{
-    balanced_impedance, exact_matrix, rational, rounded_surd, Complex, ComplexMatrix, ExactComplex,
-    Network, NetworkError, YParameters,
+    balanced_impedance, exact_matrix, rational, rounded_complex, rounded_surd, Complex,
+    ComplexMatrix, ExactComplex, Network, NetworkError, YParameters,
 };
 
 /// A shunt whose conditioning metric is below this is ill-conditioned; see the
@@ -163,10 +163,74 @@ impl Admittance {
         })
     }
 
-    /// The entry with numerator `n`, each component rounded once.
-    fn rounded(&self, n: &Surd) -> Option<Complex<f64>> {
-        let (p, q) = (&n.p / &self.denominator, &n.q / &self.denominator);
-        rounded_surd(&p, &q, &self.ratio)
+    /// The exact entry with numerator `n`.
+    fn entry(&self, n: &Surd) -> Surd {
+        Surd {
+            p: &n.p / &self.denominator,
+            q: &n.q / &self.denominator,
+        }
+    }
+
+    /// `−1 / Y12`, exactly. `None` if `Y12 = 0`.
+    fn series_impedance(&self) -> Option<Surd> {
+        let y12 = &self.y[1];
+        let minus = -self.denominator.clone();
+        // A transfer numerator is rational (from Y) or a multiple of √r
+        // (from S), never a sum, and `1/√r = √r/r`.
+        if !y12.q.is_zero() {
+            let r = Complex::new(self.ratio.clone(), BigRational::zero());
+            Some(Surd::radical(minus / (&y12.q * r)))
+        } else if !y12.p.is_zero() {
+            Some(Surd::rational(minus / &y12.p))
+        } else {
+            None
+        }
+    }
+
+    /// `(a + b √r) / divisor` rounded once, `None` if it is not finite.
+    fn real(&self, a: &BigRational, b: &BigRational, divisor: &BigRational) -> Option<f64> {
+        let real = |x: &BigRational| Complex::new(x / divisor, BigRational::zero());
+        rounded_surd(&real(a), &real(b), &self.ratio).map(|z| z.re)
+    }
+
+    /// The real part of `value`, and its imaginary part divided by `omega`,
+    /// each rounded once on its own. NaN where undefined.
+    fn branch(&self, value: Option<&Surd>, omega: &BigRational) -> (f64, f64) {
+        let Some(v) = value else {
+            return (f64::NAN, f64::NAN);
+        };
+        let direct = self.real(&v.p.re, &v.q.re, &rational(1.0));
+        let reactive = (!omega.is_zero())
+            .then(|| self.real(&v.p.im, &v.q.im, omega))
+            .flatten();
+        (direct.unwrap_or(f64::NAN), reactive.unwrap_or(f64::NAN))
+    }
+
+    /// `|Im shunt| / |Y_t|` for the transfer entry with numerator `transfer`,
+    /// `None` if that is zero. Both are scaled exactly before rounding, so
+    /// neither can underflow on its own.
+    fn conditioning(&self, shunt: &Surd, transfer: &Surd) -> Option<f64> {
+        let y = self.entry(transfer);
+        let scale = largest_component(&[coefficient(&y)])?;
+        let factor = Complex::new(scale.clone(), BigRational::zero());
+        let norm = rounded_surd(&(&y.p / &factor), &(&y.q / &factor), &self.ratio)?.norm();
+        // The susceptance overflows only if the metric is beyond `f64`.
+        let susceptance = self
+            .real(&shunt.p.im, &shunt.q.im, &scale)
+            .map_or(f64::INFINITY, f64::abs);
+        Some(susceptance / norm)
+    }
+
+    /// `|Y12 − Y21| / max(|Y12|, |Y21|)`, NaN if both are zero. The common
+    /// denominator and `√r` cancel.
+    fn reciprocity_residual(&self) -> f64 {
+        let (a, b) = (coefficient(&self.y[1]), coefficient(&self.y[2]));
+        let Some(scale) = largest_component(&[a, b]) else {
+            return f64::NAN;
+        };
+        let factor = Complex::new(scale, BigRational::zero());
+        let norm = |value: &ExactComplex| rounded_complex(&(value / &factor)).norm();
+        norm(&(a - b)) / norm(a).max(norm(b))
     }
 
     /// `scale` divided by the entry with numerator `n`, rounded once.
@@ -181,67 +245,62 @@ impl Admittance {
     }
 }
 
-/// NaN in both components if there is no value.
-fn or_nan(value: Option<Complex<f64>>) -> Complex<f64> {
-    value.unwrap_or(Complex::new(f64::NAN, f64::NAN))
+/// The nonzero part of a transfer numerator: rational or a multiple of `√r`.
+fn coefficient(n: &Surd) -> &ExactComplex {
+    if n.q.is_zero() {
+        &n.p
+    } else {
+        &n.q
+    }
 }
 
-fn finite(value: f64) -> f64 {
-    if value.is_finite() {
-        value
-    } else {
-        f64::NAN
-    }
+/// The largest real or imaginary magnitude, `None` if all are zero.
+fn largest_component(values: &[&ExactComplex]) -> Option<BigRational> {
+    values
+        .iter()
+        .flat_map(|v| [v.re.abs(), v.im.abs()])
+        .max()
+        .filter(|max| !max.is_zero())
 }
 
 /// The sample's figures, and the three driving-point sample points for the
 /// resonance search.
 fn sample(frequency_hz: f64, admittance: Option<&Admittance>) -> (PiPoint, [super::Point; 3]) {
-    let omega = 2.0 * PI * frequency_hz;
-    let reactive = |value: f64| {
-        if frequency_hz > 0.0 {
-            finite(value / omega)
-        } else {
-            f64::NAN
-        }
-    };
-    let mut series = None;
-    let mut shunts = [None; 2];
-    let mut transfer = [None; 2];
-    let mut residual = None;
+    // Exact, so that only each reported value is ever narrowed.
+    let omega = rational(2.0 * PI) * rational(frequency_hz);
+    let mut series = (f64::NAN, f64::NAN);
+    let mut shunts = [(f64::NAN, f64::NAN); 2];
+    let mut residual = f64::NAN;
+    let mut conditioning = [None; 2];
     let mut impedances = [None; 3];
     if let Some(a) = admittance {
         let [y11, y12, y21, y22] = &a.y;
-        series = a.reciprocal(-1.0, y12);
-        shunts = [y11.add(y12), y22.add(y21)].map(|sum| a.rounded(&sum));
-        transfer = [y12, y21].map(|entry| a.rounded(entry));
-        residual = a.rounded(&y12.sub(y21));
+        series = a.branch(a.series_impedance().as_ref(), &omega);
+        let sums = [y11.add(y12), y22.add(y21)].map(|sum| a.entry(&sum));
+        shunts = [0, 1].map(|i| a.branch(Some(&sums[i]), &omega));
+        if frequency_hz > 0.0 {
+            conditioning = [(0, y12), (1, y21)].map(|(i, y)| a.conditioning(&sums[i], y));
+        }
+        residual = a.reciprocity_residual();
         impedances = [
             a.reciprocal(1.0, y11),
             a.reciprocal(1.0, y22),
             a.reciprocal(4.0, &y11.add(y22).sub(y12).sub(y21)),
         ];
     }
-    let series = or_nan(series);
-    let [shunt_1, shunt_2] = shunts.map(or_nan);
-    let conditioning = [(shunt_1, transfer[0]), (shunt_2, transfer[1])].map(|(shunt, y)| {
-        let y = or_nan(y).norm();
-        (frequency_hz > 0.0 && y > 0.0 && shunt.im.is_finite()).then(|| shunt.im.abs() / y)
-    });
-    let largest = or_nan(transfer[0]).norm().max(or_nan(transfer[1]).norm());
     let ports = impedances.map(|z| point(frequency_hz, z));
     let figures = PiPoint {
         frequency_hz,
-        l_s_h: reactive(series.im),
-        r_s_ohm: series.re,
-        c_p1_f: reactive(shunt_1.im),
-        g_p1_s: shunt_1.re,
-        c_p2_f: reactive(shunt_2.im),
-        g_p2_s: shunt_2.re,
+        l_s_h: series.1,
+        r_s_ohm: series.0,
+        c_p1_f: shunts[0].1,
+        g_p1_s: shunts[0].0,
+        c_p2_f: shunts[1].1,
+        g_p2_s: shunts[1].0,
         q_1: ports[0].q,
         q_2: ports[1].q,
         q_diff: ports[2].q,
-        reciprocity_residual: finite(or_nan(residual).norm() / largest),
+        reciprocity_residual: residual,
         conditioning,
     };
     (figures, ports)

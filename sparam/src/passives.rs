@@ -47,7 +47,10 @@
 //! ```
 //!
 //! Each sum is one quotient, with `√r` kept symbolic, and is rounded once, so
-//! the two nearly opposite admittances are never rounded apart. This removes
+//! the two nearly opposite admittances are never rounded apart. Each branch
+//! value, including its division by `ω`, is rounded on its own, and the
+//! residual and conditioning ratios are scaled exactly first, so a transfer
+//! admittance too small for `f64` is still not zero. This removes
 //! the cancellation error of the arithmetic, not the sensitivity of a small
 //! shunt to errors in `S` itself. A Touchstone file of `Y` or `Z` data is read
 //! as `S` and takes this path.
