@@ -61,6 +61,17 @@ jobs:
           "$venv/bin/python" -m pip install --only-binary=:all: -r sparam/tests/oracle/requirements.txt
           echo "SPARAM_ORACLE_PYTHON=${venv}/bin/python" >> "$GITHUB_ENV"
           echo "SPARAM_REQUIRE_SKRF=1" >> "$GITHUB_ENV"
+      # That runner also requires the ngspice oracle. The variable is tested
+      # for presence only, so it is never set on a runner without ngspice.
+      - name: Install the ngspice oracle
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ngspice
+          echo "SPARAM_REQUIRE_NGSPICE=1" >> "$GITHUB_ENV"
+      - name: Print the ngspice version
+        if: matrix.runner == 'ubuntu-24.04'
+        run: ngspice -v
       - run: cargo test --workspace
       - name: Check and run the README example
         working-directory: sparam
