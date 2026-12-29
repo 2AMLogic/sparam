@@ -5,7 +5,8 @@
 //! rational admittance macromodels, which [`passivity`] verifies at every
 //! frequency and, when they violate, repairs by perturbing their residues;
 //! [`causality`] reports the Kramers-Kronig residual of sampled data and
-//! [`spice`] emits a verified passive model as a SPICE subcircuit. RF
+//! [`spice`] emits a verified passive model as a SPICE subcircuit.
+//! [`time_domain`] gives phase, group delay and time-domain responses. RF
 //! figure extraction follows the workspace plan in
 //! the repository README.
 
@@ -13,5 +14,6 @@ pub mod causality;
 pub mod network;
 pub mod passivity;
 pub mod spice;
+pub mod time_domain;
 pub mod touchstone;
 pub mod vecfit;
