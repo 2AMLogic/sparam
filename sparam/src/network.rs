@@ -464,8 +464,7 @@ impl fmt::Display for NetworkError {
             }
             Self::FrequencyOrder { sample } => write!(
                 f,
-                "frequencies must be strictly increasing: frequency sample {sample} is not above frequency sample {}",
-                sample - 1
+                "frequencies must be strictly increasing at sample {sample}"
             ),
             Self::FrequencyRange {
                 sample,

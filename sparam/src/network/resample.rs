@@ -1,13 +1,12 @@
 //! Resampling a [`Network`] onto other frequencies, and the axis two networks
 //! share.
 //!
-//! [`Network::cascade`], [`Network::series`], [`Network::parallel`],
-//! [`Network::connect`] and [`Network::inner_connect`] need networks sampled at
-//! exactly the same frequencies. Files from different tools or instruments
-//! rarely are. [`Network::resample`] evaluates a network at requested
-//! frequencies, and [`Network::common_axis`] builds the axis that carries
-//! every sample of two networks within the range both cover, so that both can
-//! be resampled onto it:
+//! [`Network::cascade`], [`Network::series`], [`Network::parallel`] and
+//! [`Network::connect`] need two networks sampled at exactly the same
+//! frequencies. Files from different tools or instruments rarely are.
+//! [`Network::resample`] evaluates a network at requested frequencies, and
+//! [`Network::common_axis`] builds the axis that carries every sample of two
+//! networks within the range both cover, so that both can be resampled onto it:
 //!
 //! ```
 //! use sparam::network::resample::Interpolation;
@@ -78,13 +77,12 @@
 //!
 //! [`Network::common_axis`] returns the range both networks cover, from the
 //! higher of the two lowest frequencies to the lower of the two highest, and
-//! every sample of both within that range in increasing order. Two frequencies
-//! are merged when they are equal. Two that differ only by rounding both stay,
-//! and each network is then evaluated at the other's sample, which moves its
-//! values by rounding only. The port counts may differ. Ranges that touch give
-//! a single-sample axis; ranges that do not overlap are
-//! [`NetworkError::NoOverlap`]. Both axes must be strictly increasing, like
-//! the source of [`Network::resample`].
+//! every sample of both within that range in increasing order. Numerically
+//! equal frequencies merge, including `-0.0` and `0.0`. Distinct frequencies
+//! both remain, even when they differ by a single floating-point step. The
+//! port counts may differ. Ranges that touch give a single-sample axis, and
+//! disjoint ranges yield [`NetworkError::NoOverlap`]. Both axes must be
+//! strictly increasing, like the source of [`Network::resample`].
 
 use super::twoport::finite;
 use super::{ComplexMatrix, ConversionStep, Network, NetworkError};
@@ -103,9 +101,9 @@ pub enum Interpolation {
 /// within it; see [`Network::common_axis`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommonAxis {
-    /// Lowest frequency both networks sample, in hertz.
+    /// Lower bound of the shared frequency range, in hertz.
     pub start: f64,
-    /// Highest frequency both networks sample, in hertz.
+    /// Upper bound of the shared frequency range, in hertz.
     pub stop: f64,
     /// Every sample frequency of both networks from `start` to `stop`, in
     /// strictly increasing order.

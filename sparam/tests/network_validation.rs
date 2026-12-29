@@ -792,10 +792,12 @@ fn errors_are_displayable_standard_errors() {
         NetworkError::NoSamples.to_string(),
         "a network needs at least one frequency sample"
     );
-    assert_eq!(
-        NetworkError::FrequencyOrder { sample: 2 }.to_string(),
-        "frequencies must be strictly increasing: frequency sample 2 is not above frequency sample 1"
-    );
+    for sample in [0, 2] {
+        assert_eq!(
+            NetworkError::FrequencyOrder { sample }.to_string(),
+            format!("frequencies must be strictly increasing at sample {sample}")
+        );
+    }
     assert_eq!(
         NetworkError::FrequencyRange {
             sample: 3,

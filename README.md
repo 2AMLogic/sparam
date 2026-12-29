@@ -1,15 +1,91 @@
 # sparam
 
-A from-scratch, MIT-licensed Rust library and CLI for N-port Touchstone (`.sNp`) S-parameter networks — network conversions, passivity/causality/stability verification, spiral-inductor figure extraction, and passivity-enforced SPICE macromodel synthesis.
+A from-scratch, MIT-licensed Rust library for N-port Touchstone (`.sNp`)
+S-parameter networks.
 
-**Status: seed skeleton only.** This repository holds the plan, the clean-room
-MIT licence boundary, and the Cargo workspace skeleton.
+**Status: early library, not released.** You can read and write Touchstone 1.x
+files, convert and combine networks, fit and verify rational admittance models,
+and check sampled data for causality. There is no command-line tool and no SPICE
+output yet.
+
+## Status
+
+### What works
+
+All of it is library API of the [`sparam`](sparam/src/lib.rs) crate.
+
+| Module | Provides |
+|---|---|
+| `network` | S/Y/Z conversions, reference renormalization and pairwise port connections for N ports |
+| `network::twoport` | ABCD and T parameters; two-port cascade, series and parallel connection |
+| `network::resample` | Linear frequency resampling and a shared frequency axis for two networks |
+| `network::termination` | Port termination and reduction |
+| `network::mixed_mode` | Differential and common modes of a four-port |
+| `touchstone` | Touchstone 1.x read and write, including two-port noise data |
+| `vecfit` | Stable reciprocal rational admittance fits by vector fitting |
+| `passivity` | Continuous-frequency passivity verification of a fitted model, and repair by residue perturbation |
+| `causality` | Kramers-Kronig residual of sampled data |
+
+### What does not work yet
+
+- No command-line tool.
+- No SPICE subcircuit emission (#12).
+- No inductor or transformer figures, stability factors, reciprocity check or
+  de-embedding (#2, #26).
+- No passivity check of sampled network data. `passivity` checks fitted models
+  only (#2).
+
+### Limits you may meet first
+
+- The reader rejects Touchstone 2.0 keywords (#8), H and G parameters, and Y or
+  Z data with unequal per-port references.
+- Reference impedances are real and positive.
+- Cascade, series and parallel composition take two-ports only. Operations
+  combining two networks need exactly the same frequency list. Use
+  `Network::common_axis` and `Network::resample` to align different sweeps.
+- Mixed-mode conversion takes a four-port with exactly two port pairs (#49).
+- The fit is of admittance, so the data must have an admittance matrix at every
+  sample, and it must be reciprocal.
+- Passivity verification and repair have size and conditioning limits: see
+  `MAX_STATES`, `MAX_POLE_SPREAD` and `MAX_WORKING_SET_BYTES`.
+- There is no release. The workspace version is `0.0.0`, so depend on the Git
+  repository. The minimum Rust version is 1.90.
+
+## Example
+
+Read a one-port Touchstone file, print its input impedance, and rewrite it for a
+75 Ω reference. From the [`sparam`](sparam) crate directory, run
+`cargo run --example read_touchstone`. CI checks that this block matches
+[`examples/read_touchstone.rs`](sparam/examples/read_touchstone.rs) and runs
+the example.
+
+```rust
+use sparam::touchstone::{read_file, write_string, WriteOptions};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let data = read_file("tests/fixtures/touchstone_v1/load.s1p", None)?;
+
+    let impedance = data.network.to_impedance()?;
+    for (hertz, z) in impedance.frequencies().iter().zip(impedance.matrices()) {
+        let z = z[(0, 0)];
+        println!("{hertz} Hz: {:.3} {:+.3}j ohm", z.re, z.im);
+    }
+
+    let renormalized = data.network.renormalize(&[75.0])?;
+    let text = write_string(&renormalized.into(), WriteOptions::default())?;
+    print!("{text}");
+    Ok(())
+}
+```
 
 ## Why build this
 
-Electromagnetic solvers ([fasterhenry](https://github.com/2AMLogic/fasterhenry), [geode-fem](https://github.com/2AMLogic/geode-fem), openEMS) produce frequency-domain impedance or scattering matrices, while RF and high-speed mixed-signal circuits require guaranteed-passive, time-domain-stable SPICE subcircuits for transient simulation in [capsaicin](https://github.com/2AMLogic/capsaicin) and ngspice. `sparam` provides one clean-room MIT Rust bridge from `.sNp` tables to verified passive RLCK macromodels and structured JSON RF metrics.
+Electromagnetic solvers ([fasterhenry](https://github.com/2AMLogic/fasterhenry), [geode-fem](https://github.com/2AMLogic/geode-fem), openEMS) produce frequency-domain impedance or scattering matrices, while RF and high-speed mixed-signal circuits require guaranteed-passive, time-domain-stable SPICE subcircuits for transient simulation in [capsaicin](https://github.com/2AMLogic/capsaicin) and ngspice. The goal of `sparam` is one clean-room MIT Rust bridge from `.sNp` tables to verified passive RLCK macromodels and structured JSON RF metrics.
 
 ## The plan
+
+These are the goals of the project, not a list of features. [Status](#status)
+says what exists, and [`ROADMAP.md`](ROADMAP.md) what is open.
 
 1. **Licence gate and Touchstone v1.1 / v2.0 (`.s1p`–`.sNp`) parser/writer.** Lossless RI/MA/DB and Hz/kHz/MHz/GHz handling with per-port reference impedances `Z0`, differentially verified against `scikit-rf`.
 2. **N-port network algebra and cascade operations.** Exact S/Y/Z/ABCD/T matrix conversions, port renormalization, de-embedding, series/parallel/cascade composition, pairwise port connections, and mixed-mode differential/common-mode (`Sdd`, `Scc`, `Sdc`) transforms.
@@ -19,25 +95,26 @@ Electromagnetic solvers ([fasterhenry](https://github.com/2AMLogic/fasterhenry),
 
 ## Correctness
 
-Every module is tested against analytical / synthetic cases with known exact
-answers and differentially checked against `scikit-rf` (BSD-3-Clause) and `ngspice` AC/transient sweeps run as external black-box oracles — sharing zero
-oracle source code.
+Modules are tested against analytical and synthetic cases with known answers.
+Some are also checked against `scikit-rf` (BSD-3-Clause), run as an external
+black-box oracle that shares no source code with `sparam`. The plan adds
+`ngspice` AC and transient sweeps as a second oracle; there are none yet.
 
 ### The `scikit-rf` check
 
-[`sparam/tests/scikit_rf_oracle.rs`](sparam/tests/scikit_rf_oracle.rs) runs
-`scikit-rf` 2.3.0 as a separate process and compares the S/Z/Y conversions,
+[`sparam/tests/scikit_rf_oracle.rs`](sparam/tests/scikit_rf_oracle.rs) and
+[`sparam/tests/touchstone_skrf.rs`](sparam/tests/touchstone_skrf.rs) run
+`scikit-rf` 2.3.0 as a separate process. They compare the S/Z/Y conversions,
 reference renormalization (1 to 4 ports, real references), four-port network
-connections, linear frequency resampling (3 and 4 ports) and the rational
-admittance fit with it. CI requires it on
-`ubuntu-24.04`. The `ngspice` checks are not written yet. With Python 3.12 or
-later, from the repository root:
+connections, linear frequency resampling (3 and 4 ports), the rational
+admittance fit and Touchstone 1.x files. CI requires the checks on
+`ubuntu-24.04`. With Python 3.12 or later, from the repository root:
 
 ```sh
 python3 -m venv target/oracle-venv
 target/oracle-venv/bin/python -m pip install -r sparam/tests/oracle/requirements.txt
 SPARAM_REQUIRE_SKRF=1 SPARAM_ORACLE_PYTHON="$PWD/target/oracle-venv/bin/python" \
-    cargo test -p sparam --test scikit_rf_oracle
+    cargo test -p sparam --test scikit_rf_oracle --test touchstone_skrf
 ```
 
 Without `SPARAM_REQUIRE_SKRF=1` these tests pass when `scikit-rf` is not
