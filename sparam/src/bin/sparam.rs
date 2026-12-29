@@ -16,7 +16,7 @@ use sparam::checks::{
 use sparam::deembed::{deembed_open, deembed_open_short, deembed_short, deembed_short_open};
 use sparam::network::{Complex, Network};
 use sparam::passives::{self, Mode};
-use sparam::touchstone::{read_file, write_file, WriteOptions};
+use sparam::touchstone::{port_count_from_path, read_file, write_file, WriteOptions};
 
 const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_MAX_POINTS: usize = 1000;
@@ -39,8 +39,9 @@ deembed   remove lumped pads and leads from the measurement --dut and write
           open-short and short-open need both. open-short has the shunt
           parasitics nearer the probes, short-open the series ones. Standards
           a method does not use are rejected. Frequencies must match. Noise
-          data is dropped. --json writes schema_version, command, method,
-          ports and samples.
+          data is dropped. The -o name must end in .s2p. --json writes
+          schema_version, command, method, ports and samples, to a file
+          other than that of -o.
 
 options of check and inductor:
   --strict[=CHECKS]     exit 1 if a check fails. CHECKS is a comma-separated
@@ -405,7 +406,13 @@ fn parse_deembed(arguments: &[OsString]) -> Result<Deembed, String> {
             return Err(format!("method `{}` {verb} {flag}", method.name()));
         }
     }
-    if json.is_some() && json == output {
+    let output = PathBuf::from(output.ok_or("missing -o")?);
+    // The output is version 1.x, which declares its port count in the name.
+    if port_count_from_path(&output) != Some(2) {
+        return Err("the -o file name must end in .s2p".to_owned());
+    }
+    let json = json.map(PathBuf::from);
+    if json.as_deref().is_some_and(|json| same_file(&output, json)) {
         return Err("-o and --json name the same file".to_owned());
     }
     Ok(Deembed {
@@ -413,9 +420,43 @@ fn parse_deembed(arguments: &[OsString]) -> Result<Deembed, String> {
         dut: dut.ok_or("missing --dut")?.into(),
         open: open.map(PathBuf::from),
         short: short.map(PathBuf::from),
-        output: output.ok_or("missing -o")?.into(),
-        json: json.map(PathBuf::from),
+        output,
+        json,
     })
+}
+
+/// Whether writing to `a` and to `b` would reach one file, existing or not.
+fn same_file(a: &Path, b: &Path) -> bool {
+    // Hard links have distinct canonical paths, so compare the files.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return (a.dev(), a.ino()) == (b.dev(), b.ino());
+        }
+    }
+    destination(a) == destination(b)
+}
+
+/// The path that writing to `path` creates or replaces: symbolic links are
+/// followed, even to a file that does not exist yet.
+fn destination(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    // The bound ends a loop of links; writing to one fails anyway.
+    for _ in 0..40 {
+        let Ok(target) = std::fs::read_link(&path) else {
+            break;
+        };
+        path = path.parent().unwrap_or(Path::new("")).join(target);
+    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    match (std::fs::canonicalize(parent), path.file_name()) {
+        (Ok(parent), Some(name)) => parent.join(name),
+        _ => path,
+    }
 }
 
 fn read_network(path: &Path) -> Result<Network, String> {

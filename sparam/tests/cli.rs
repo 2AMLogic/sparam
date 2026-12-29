@@ -446,3 +446,83 @@ fn deembed_failures_write_nothing_and_say_why() {
     fails("thru", &[], "unknown method");
     fails("open", &[open, open], "more than once");
 }
+
+#[test]
+fn deembed_output_must_be_named_s2p() {
+    let open = fixture(
+        "named-open.s2p",
+        "1e9 1 0 0 0 0 0 1 0\n2e9 1 0 0 0 0 0 1 0\n",
+    );
+    let dut = fixture("named-dut.s2p", AMPLIFIER);
+    let run = |output: &PathBuf| {
+        let _ = std::fs::remove_file(output);
+        deembed(
+            "open",
+            &[("--dut", &dut), ("--open", &open), ("-o", output)],
+        )
+    };
+    for name in ["corrected.ts", "corrected.s3p", "corrected"] {
+        let output = temporary(name);
+        let run = run(&output);
+        assert_eq!(run.status.code(), Some(2), "{name}: {run:?}");
+        assert!(String::from_utf8_lossy(&run.stderr).contains("end in .s2p"));
+        assert!(!output.exists());
+    }
+    let output = temporary("corrected-upper.S2P");
+    let run = run(&output);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert_eq!(read_file(&output, None).unwrap().network.port_count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn deembed_rejects_one_file_for_both_outputs() {
+    use std::os::unix::fs::symlink;
+    let directory = temporary("one-destination");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(directory.join("sub")).unwrap();
+    let dut = fixture("alias-dut.s2p", AMPLIFIER);
+    let open = fixture(
+        "alias-open.s2p",
+        "1e9 1 0 0 0 0 0 1 0\n2e9 1 0 0 0 0 0 1 0\n",
+    );
+    let fails = |output: &PathBuf, json: &PathBuf| {
+        let run = deembed(
+            "open",
+            &[
+                ("--dut", &dut),
+                ("--open", &open),
+                ("-o", output),
+                ("--json", json),
+            ],
+        );
+        assert_eq!(run.status.code(), Some(2), "{json:?}: {run:?}");
+        assert!(String::from_utf8_lossy(&run.stderr).contains("same file"));
+    };
+
+    // Other spellings of a file that does not exist yet.
+    let new = directory.join("new.s2p");
+    let dangling = directory.join("dangling.json");
+    symlink("new.s2p", &dangling).unwrap();
+    for json in [
+        new.clone(),
+        directory.join("./new.s2p"),
+        directory.join("sub/../new.s2p"),
+        dangling,
+    ] {
+        fails(&new, &json);
+        assert!(!new.exists());
+    }
+
+    // Aliases of an existing file, which keeps its contents.
+    let kept = directory.join("kept.s2p");
+    std::fs::write(&kept, "kept").unwrap();
+    let soft = directory.join("soft.json");
+    symlink(&kept, &soft).unwrap();
+    let hard = directory.join("hard.json");
+    std::fs::hard_link(&kept, &hard).unwrap();
+    for json in [directory.join("./kept.s2p"), soft, hard] {
+        fails(&kept, &json);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept");
+    }
+}

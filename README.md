@@ -70,11 +70,13 @@ short:
 
 The open standard leaves the DUT plane empty; the short shorts both DUT
 terminals to ground. All inputs are two-ports on exactly the same frequencies,
-each with its own real positive per-port references. The output has the
+each with its own real positive per-port references. The `-o` file is
+Touchstone 1.x, so its name must end in `.s2p`. The output has the
 references of `--dut` and no noise data; noise is not de-embedded. The optional
 `--json` report holds `schema_version` (1), `command` (`deembed`), `method`,
-`ports` and `samples`. A missing or unused standard, an unreadable file or a
-singular correction exits with status 2. The
+`ports` and `samples`. A missing or unused standard, an unreadable file, a
+singular correction, another `-o` extension, or `-o` and `--json` paths that
+reach one file (including through links) exits with status 2. The
 [`deembed`](sparam/src/deembed.rs) module documentation states the limits.
 
 The library's sampled passivity and reciprocity reports retain the first 20
