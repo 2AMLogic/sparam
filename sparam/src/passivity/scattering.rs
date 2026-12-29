@@ -19,10 +19,12 @@
 //! Eigenvalues locate possible crossings of *any* singular value. Direct
 //! evaluations of the largest singular value between them determine the
 //! violating bands. DC and `D` are evaluated explicitly. Band edges are
-//! refined between evaluations on opposite sides of the threshold. For a
-//! passive verdict we also bound the response between probes using the
-//! linear interpolation error of each pole term.
-//! This guards against a narrow peak being lost in the eigensolve.
+//! refined between evaluations on opposite sides of the threshold. We also
+//! bound the response between probes using the linear interpolation error of
+//! each pole term: from above where it passes, and from below where it
+//! violates. This guards against a narrow peak or gap being lost in the
+//! eigensolve. A passive verdict or a complete band list requires every
+//! interval to be resolved, apart from very narrow brackets of a crossing.
 //!
 //! # Numerical and size limits
 //!
@@ -35,7 +37,7 @@
 //! A reliable gain above threshold takes precedence even when the complete
 //! band list cannot be determined.
 
-use nalgebra::{Schur, SymmetricEigen};
+use nalgebra::{DVector, Schur, SymmetricEigen};
 
 use super::{realization, Unresolved, Verdict, MAX_POLE_SPREAD, MAX_STATES, MAX_VIOLATIONS, TAU};
 use crate::network::{Complex, ComplexMatrix};
@@ -45,6 +47,12 @@ use crate::vecfit::{RationalScattering, RealMatrix};
 pub const GAIN_THRESHOLD: f64 = 1.0 + 1.0e-9;
 
 const MAX_SUBDIVISIONS: usize = 4096;
+// Relative width in `t` below which a crossing bracket is not subdivided.
+const BRACKET_WIDTH: f64 = 1.0e-10;
+
+fn narrow(a: f64, b: f64, width: f64) -> bool {
+    b - a <= width * b.min(1.0 - a)
+}
 
 /// Endpoints of a band where the largest singular value exceeds [`GAIN_THRESHOLD`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,11 +78,13 @@ pub struct ScatteringPassivityReport {
     /// Only [`Verdict::Passive`] establishes passivity within tolerance.
     pub verdict: Verdict,
     /// A confirmed violation, also available if the crossover solve failed.
-    /// This sample is omitted if its finite frequency is out of range in hertz.
+    /// A sample is omitted if its finite frequency is out of range in hertz,
+    /// or if the gain at the rounded frequency no longer shows a violation.
     pub witness: Option<GainWitness>,
     /// Estimated violation bands in ascending frequency, limited to the first [`MAX_VIOLATIONS`].
     pub violations: Vec<ScatteringViolation>,
-    /// False for truncated or numerically incomplete output. In an incomplete
+    /// False for truncated or numerically incomplete output, including edges
+    /// that are no longer distinct when rounded to hertz. In an incomplete
     /// test the list contains estimates from the available brackets. Additional
     /// crossings can split or add bands, and an unlocated band may have only a
     /// witness.
@@ -116,6 +126,19 @@ fn gain(s: &ComplexMatrix) -> Option<f64> {
     }
     let result = eigen.eigenvalues.max().sqrt() * scale;
     result.is_finite().then_some(result)
+}
+
+// Right singular vector of the largest singular value.
+fn leading_vector(s: &ComplexMatrix) -> Option<DVector<Complex<f64>>> {
+    let scale = s.iter().map(|v| v.norm()).fold(0.0, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return None;
+    }
+    let normalized = s.map(|v| v / scale);
+    let gram = normalized.adjoint() * normalized;
+    let eigen = SymmetricEigen::try_new(gram, f64::EPSILON, 100 * s.nrows())?;
+    let index = eigen.eigenvalues.imax();
+    Some(eigen.eigenvectors.column(index).into_owned())
 }
 
 // Hypot preserves very small normalized residues of lightly damped poles.
@@ -179,7 +202,8 @@ impl Response {
         }
     }
 
-    fn sample(&self, t: f64) -> Option<Sample> {
+    // The response at `t` and the magnitude that scales its rounding error.
+    fn matrix(&self, t: f64) -> (ComplexMatrix, f64) {
         let mut s = self.direct.clone();
         let mut magnitude = self.direct_norm;
         if t != 1.0 {
@@ -193,6 +217,11 @@ impl Response {
                 magnitude += term.norm * weight * (1.0 + t / distance);
             }
         }
+        (s, magnitude)
+    }
+
+    fn sample(&self, t: f64) -> Option<Sample> {
+        let (s, magnitude) = self.matrix(t);
         let error = magnitude * (64.0 * f64::EPSILON) * (1 + s.nrows() + self.terms.len()) as f64;
         if !error.is_finite() {
             return None;
@@ -209,42 +238,103 @@ impl Response {
         (hz.is_finite() && (t == 0.0 || hz > 0.0)).then_some(hz)
     }
 
-    // The spectral norm is convex on the straight chord between endpoint
-    // matrices. Add a uniform bound on the distance of the response from it.
-    fn check_passive_interiors(&self, samples: &mut Vec<Sample>) -> bool {
+    // A witness for `sample` at a frequency representable in hertz. Rounding
+    // can move a finite frequency, so evaluate again where it actually lands.
+    fn witness(&self, sample: Sample) -> Option<GainWitness> {
+        if sample.t == 1.0 {
+            return Some(GainWitness {
+                frequency_hz: None,
+                gain: sample.gain,
+            });
+        }
+        let hz = self.hertz(sample.t)?;
+        let omega = (hz / self.unit) * TAU;
+        let landed = self.sample(omega / (1.0 + omega))?;
+        landed.violates().then_some(GainWitness {
+            frequency_hz: Some(hz),
+            gain: landed.gain,
+        })
+    }
+
+    // Bound on the distance of the response from its chord over [a, b].
+    fn remainder(&self, a: f64, b: f64) -> f64 {
+        self.terms
+            .iter()
+            .map(|term| term.interpolation_error(a, b))
+            .sum()
+    }
+
+    // Whether the response between two samples is linear to within rounding.
+    fn flat(&self, a: Sample, b: Sample) -> bool {
+        self.remainder(a.t, b.t) <= a.error + b.error
+    }
+
+    // For unit vectors u and v, Re u*Sv never exceeds the largest singular
+    // value and is linear along the chord between endpoint matrices. Taking
+    // the leading singular pair at the midpoint bounds the gain from below.
+    fn violates_throughout(&self, a: Sample, b: Sample, remainder: f64) -> bool {
+        let (middle, _) = self.matrix(a.t.midpoint(b.t));
+        let Some(v) = leading_vector(&middle) else {
+            return false;
+        };
+        let u = &middle * &v;
+        let length = u.norm();
+        if !length.is_finite() || length == 0.0 {
+            return false;
+        }
+        [a, b].iter().all(|end| {
+            let projected = u.dotc(&(self.matrix(end.t).0 * &v)).re / length;
+            projected - end.error - remainder > GAIN_THRESHOLD
+        })
+    }
+
+    // Subdivide until each interval is certified passive or violating. The
+    // spectral norm is convex on the straight chord between endpoint matrices,
+    // so a uniform bound on the distance of the response from it bounds the
+    // gain from above. Narrow brackets of a crossing, and stretches lost in
+    // rounding error, are left to `bands()`.
+    // Returns false if an interval that could hide a band or gap remains.
+    // New midpoints are added to `samples`.
+    fn resolve_interiors(&self, samples: &mut Vec<Sample>) -> bool {
         let mut pending: Vec<_> = samples.windows(2).map(|w| (w[0], w[1])).collect();
+        let mut added = Vec::new();
+        let mut resolved = true;
         let mut subdivisions = 0;
         while let Some((a, b)) = pending.pop() {
+            let remainder = self.remainder(a.t, b.t);
             let chord = (a.gain + a.error).max(b.gain + b.error);
-            if chord > GAIN_THRESHOLD {
-                return false;
+            if chord + remainder <= GAIN_THRESHOLD
+                || (a.violates() && b.violates() && self.violates_throughout(a, b, remainder))
+            {
+                continue;
             }
-            let remainder: f64 = self
-                .terms
-                .iter()
-                .map(|term| term.interpolation_error(a.t, b.t))
-                .sum();
-            if chord + remainder <= GAIN_THRESHOLD {
+            let t = a.t.midpoint(b.t);
+            let same_side = (a.passes() && b.passes()) || (a.violates() && b.violates());
+            if narrow(a.t, b.t, BRACKET_WIDTH) || t == a.t || t == b.t {
+                resolved &= !same_side || self.flat(a, b);
                 continue;
             }
             if subdivisions == MAX_SUBDIVISIONS {
-                return false;
+                resolved = false;
+                continue;
             }
-            let t = a.t.midpoint(b.t);
             let Some(m) = self.sample(t) else {
-                return false;
+                resolved = false;
+                continue;
             };
-            if m.violates() {
-                samples.insert(samples.partition_point(|s| s.t < t), m);
-                return false;
-            }
-            if t == a.t || t == b.t {
-                return false;
+            // Bisection cannot help once the response is linear to within
+            // rounding and no sign is known at either end or between them.
+            let uncertain = |s: Sample| !s.passes() && !s.violates();
+            added.push(m);
+            if uncertain(a) && uncertain(m) && uncertain(b) && self.flat(a, b) {
+                continue;
             }
             pending.extend([(a, m), (m, b)]);
             subdivisions += 1;
         }
-        true
+        samples.extend(added);
+        samples.sort_by(|a, b| a.t.total_cmp(&b.t));
+        resolved
     }
 
     fn edge(&self, mut a: Sample, mut b: Sample) -> Option<f64> {
@@ -357,12 +447,10 @@ impl ScatteringPassivityReport {
         }
         self.verdict = Verdict::Violating;
         if self.witness.is_none_or(|w| sample.gain > w.gain) {
-            let frequency_hz = response.hertz(sample.t);
-            if frequency_hz.is_some() || sample.t == 1.0 {
-                self.witness = Some(GainWitness {
-                    frequency_hz,
-                    gain: sample.gain,
-                });
+            if let Some(found) = response.witness(sample) {
+                if self.witness.is_none_or(|w| found.gain > w.gain) {
+                    self.witness = Some(found);
+                }
             }
         }
     }
@@ -373,13 +461,21 @@ impl ScatteringPassivityReport {
         let mut signed = samples
             .iter()
             .copied()
-            .filter(|s| s.passes() || s.violates());
-        let Some(mut previous) = signed.next() else {
+            .enumerate()
+            .filter(|(_, s)| s.passes() || s.violates());
+        let Some((mut index, mut previous)) = signed.next() else {
             return false;
         };
         let mut complete = previous.t == 0.0;
         let mut start = (complete && previous.violates()).then_some(0.0);
-        for current in signed {
+        for (next, current) in signed {
+            // Uncertain samples between equal signs may hide a band or gap,
+            // unless they are only rounding noise next to a crossing.
+            complete &= current.violates() != previous.violates()
+                || next == index + 1
+                || (narrow(previous.t, current.t, 100.0 * BRACKET_WIDTH)
+                    && response.flat(previous, current));
+            index = next;
             if current.violates() != previous.violates() {
                 let edge = response.edge(previous, current);
                 complete &= edge.is_some();
@@ -402,6 +498,14 @@ impl ScatteringPassivityReport {
                 });
             }
         }
+        // Rounding to hertz must keep every band and gap distinct.
+        let edges: Vec<_> = self
+            .violations
+            .iter()
+            .flat_map(|v| [Some(v.start_hz), v.end_hz])
+            .flatten()
+            .collect();
+        complete &= edges.windows(2).all(|w| w[0] < w[1]);
         complete && previous.t == 1.0
     }
 }
@@ -484,11 +588,14 @@ pub fn verify_scattering_passivity(model: &RationalScattering) -> ScatteringPass
             unresolved = Some(Unresolved::Rounding);
         }
     }
-    if unresolved.is_none()
-        && !samples.iter().any(|s| s.violates())
-        && !response.check_passive_interiors(&mut samples)
-    {
-        unresolved = Some(Unresolved::Rounding);
+    let mut resolved = false;
+    if unresolved.is_none() {
+        resolved = response.resolve_interiors(&mut samples);
+        if !samples.iter().any(|s| s.violates())
+            && !(resolved && samples.iter().all(|s| s.passes()))
+        {
+            unresolved = Some(Unresolved::Rounding);
+        }
     }
     let mut report = ScatteringPassivityReport::empty(
         unresolved.map_or(Verdict::Passive, Verdict::Inconclusive),
@@ -497,8 +604,7 @@ pub fn verify_scattering_passivity(model: &RationalScattering) -> ScatteringPass
         report.observe(&response, sample);
     }
     let bracketed = report.verdict != Verdict::Violating || report.bands(&response, &samples);
-    report.bands_complete =
-        unresolved.is_none() && bracketed && report.violations.len() <= MAX_VIOLATIONS;
+    report.bands_complete = resolved && bracketed && report.violations.len() <= MAX_VIOLATIONS;
     report.violations.truncate(MAX_VIOLATIONS);
     report
 }

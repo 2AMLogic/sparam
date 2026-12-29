@@ -299,3 +299,72 @@ fn truncated_list_contains_the_first_bands_in_frequency_order() {
         assert!(band.end_hz.unwrap() < centre(i) + 0.5e6);
     }
 }
+
+#[test]
+fn a_barely_violating_band_is_not_lost_beside_a_confirmed_one() {
+    // S11 = 0.2/(s+0.1) violates from DC. S22 = k(a+b)s/((s+a)(s+b))
+    // peaks barely above the threshold, at sqrt(ab). The smaller excess is
+    // within the rounding bound, so the list must not be called complete.
+    let (a, b) = (1.0, 1.002);
+    for (excess, resolvable) in [(2e-9, true), (2e-10, false)] {
+        let k = GAIN_THRESHOLD + excess;
+        let channel = |index: usize, residue: f64| {
+            let mut m = ComplexMatrix::zeros(2, 2);
+            m[(index, index)] = c(residue, 0.0);
+            m
+        };
+        let s = scattering(
+            vec![
+                (c(-0.1, 0.0), channel(0, 0.2)),
+                (c(-a, 0.0), channel(1, -a * (a + b) * k / (b - a))),
+                (c(-b, 0.0), channel(1, b * (a + b) * k / (b - a))),
+            ],
+            &[0.0; 4],
+        );
+        let report = verify(&s);
+        assert_eq!(report.verdict, Verdict::Violating, "{report:?}");
+        if !resolvable && !report.bands_complete {
+            continue;
+        }
+        assert!(report.bands_complete, "{report:?}");
+        assert_eq!(report.violations.len(), 2, "{report:?}");
+        let half = 0.5 * (a + b) * ((k / GAIN_THRESHOLD).powi(2) - 1.0).sqrt();
+        let centre = (a * b).sqrt().hypot(half);
+        let band = report.violations[1];
+        // The flat peak limits the attainable accuracy of these edges.
+        for (actual, expected) in [
+            (band.start_hz, (centre - half) / TAU),
+            (band.end_hz.unwrap(), (centre + half) / TAU),
+        ] {
+            assert!(
+                (actual - expected).abs() < 1e-6 * expected,
+                "{actual} vs {expected} Hz"
+            );
+        }
+    }
+}
+
+#[test]
+fn rounding_to_hertz_neither_fakes_a_witness_nor_a_complete_band() {
+    // Poles and residues at the bottom of the subnormal range.
+    let u = f64::from_bits(1);
+    let pole = c(-u, 128.0 * u);
+    let s = scattering(
+        vec![
+            (pole, complex(&[1.0], c(2.0 * u, 0.0))),
+            (pole.conj(), complex(&[1.0], c(2.0 * u, 0.0))),
+        ],
+        &[0.0],
+    );
+    let report = verify(&s);
+    assert_eq!(report.verdict, Verdict::Violating, "{report:?}");
+    assert!(!report.bands_complete, "{report:?}");
+    if let Some(witness) = report.witness {
+        // The same transfer function with every frequency in units of u.
+        let w = TAU * (witness.frequency_hz.unwrap() / u);
+        let term = |im: f64| Complex::new(2.0, 0.0) / Complex::new(1.0, w - im);
+        let gain = (term(128.0) + term(-128.0)).norm();
+        assert!(gain > GAIN_THRESHOLD, "{gain} {report:?}");
+        assert!((witness.gain - gain).abs() < 1e-9 * gain, "{report:?}");
+    }
+}
