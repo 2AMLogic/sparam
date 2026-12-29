@@ -23,7 +23,7 @@ All of it is library API of the [`sparam`](sparam/src/lib.rs) crate.
 | `network::termination` | Port termination and reduction |
 | `network::mixed_mode` | Differential and common modes of a four-port |
 | `touchstone` | Touchstone 1.x read and write, including two-port noise data |
-| `vecfit` | Stable reciprocal rational admittance fits by vector fitting |
+| `vecfit` | Stable rational fits by vector fitting: reciprocal admittance models, and reciprocal or non-reciprocal scattering models (not passivity-verified, no SPICE output) |
 | `passivity` | Continuous-frequency passivity verification of a fitted model, and repair by residue perturbation |
 | `causality` | Kramers-Kronig residual of sampled data |
 | `trl` | Two-port thru-reflect-line and multiline calibration, fixture de-embedding and line propagation constant |
@@ -54,8 +54,11 @@ All of it is library API of the [`sparam`](sparam/src/lib.rs) crate.
 - Impulse, step and TDR responses need a uniform grid from DC, or a gap below
   it of a whole number of steps and an explicit request to extrapolate. The TDR
   profile does not de-embed multiple reflections.
-- The fit is of admittance, so the data must have an admittance matrix at every
-  sample, and it must be reciprocal.
+- The admittance fit (`fit_admittance`, `fit_scattering`) needs an admittance
+  matrix at every sample and reciprocal data. `fit_scattering_direct` fits `S`
+  itself and needs neither.
+- Scattering models are **not** passivity-verified and cannot be emitted to
+  SPICE. Passivity verification, repair and `spice` take admittance models only.
 - Passivity verification and repair have size and conditioning limits: see
   `MAX_STATES`, `MAX_POLE_SPREAD` and `MAX_WORKING_SET_BYTES`.
 - There is no release. The workspace version is `0.0.0`, so depend on the Git
@@ -118,7 +121,7 @@ checked with `ngspice` AC and transient runs, which CI does not run yet (see
 `scikit-rf` 2.3.0 as a separate process. They compare the S/Z/Y conversions,
 reference renormalization (1 to 4 ports, real references), four-port network
 connections, linear frequency resampling (3 and 4 ports), group delay,
-impulse and step responses, the rational admittance fit, two-port noise
+impulse and step responses, the rational admittance and scattering fits, two-port noise
 (renormalization, spot noise figure and cascade) and Touchstone 1.x files.
 They also compare de-embedded DUT scattering and line propagation against
 `TRL` with a flush thru and `NISTMultilineTRL` with a non-zero thru. CI

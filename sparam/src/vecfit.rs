@@ -1,5 +1,10 @@
-//! Rational admittance models in pole-residue form and their identification
-//! from frequency samples by vector fitting.
+//! Rational models in pole-residue form and their identification from
+//! frequency samples by vector fitting: admittance models, described here, and
+//! scattering models ([`RationalScattering`], [`fit_scattering_direct`]).
+//!
+//! **Scattering models are not passivity-verified and cannot be emitted to
+//! SPICE.** [`crate::passivity`] and [`crate::spice`] take admittance models
+//! only.
 //!
 //! # Model
 //!
@@ -29,6 +34,31 @@
 //! right half-plane, so that a caller can hold a model and ask
 //! [`RationalAdmittance::is_stable`]. The fitter of this module only returns
 //! models whose every pole has a strictly negative real part.
+//!
+//! # Scattering models
+//!
+//! [`RationalScattering`] is `S(s) = D + Σ_m R_m / (s − p_m)` with one real
+//! reference impedance per port: `D` and `R_m` are dimensionless and there is
+//! no `s·E` term. The pole rules and the canonical order are those above; the
+//! matrices are symmetric only for a reciprocal model.
+//! [`fit_scattering_direct`] fits it to `S(jω)` itself, with no conversion
+//! through `Y` or `Z`, so it accepts networks that have no admittance matrix
+//! and, with [`Reciprocity::General`], non-reciprocal ones. The fitter below
+//! is shared, with these differences:
+//!
+//! * There is no `E`.
+//! * [`Reciprocity::Reciprocal`] fits the responses `i ≤ j`, `C = N(N+1)/2`,
+//!   under the symmetry rule of the input policy below, applied to `S`.
+//!   [`Reciprocity::General`] fits all `C = N²` entries and ignores
+//!   [`FitSettings::reciprocity_tolerance`], which must still be valid.
+//! * The sample count must satisfy `2·N_s·C > C·(N_p + 1) + N_p` in both
+//!   modes, otherwise [`FitError::TooFewSamples`].
+//! * The weight of a response is the reciprocal of its peak magnitude, with
+//!   that peak taken as at least `1e-6` times the largest sample magnitude, so
+//!   that rounding noise in an entry that is zero is not fitted as a response.
+//! * An exact time delay is not rational: a fit of a transmission line is an
+//!   approximation on the sample band only. Check it at frequencies between
+//!   the samples.
 //!
 //! # Fitter
 //!
@@ -117,6 +147,9 @@ use nalgebra::{DMatrix, DVector, Schur, QR, SVD};
 
 use crate::network::{ComplexMatrix, Network, NetworkError, YParameters};
 
+mod scattering;
+pub use scattering::{fit_scattering_direct, RationalScattering, Reciprocity};
+
 /// A dense real matrix, nalgebra's column-major `DMatrix<f64>`.
 pub type RealMatrix = DMatrix<f64>;
 
@@ -141,7 +174,8 @@ impl ModelMatrix {
     }
 }
 
-/// Everything that can go wrong while building a [`RationalAdmittance`].
+/// Everything that can go wrong while building a [`RationalAdmittance`] or a
+/// [`RationalScattering`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum ModelError {
@@ -171,6 +205,20 @@ pub enum ModelError {
         pole: usize,
         /// The offending value.
         value: Complex<f64>,
+    },
+    /// A scattering model needs one reference impedance per port.
+    ReferenceCount {
+        /// Number of reference impedances.
+        references: usize,
+        /// Number of ports.
+        ports: usize,
+    },
+    /// A reference impedance is not a finite strictly positive number.
+    Reference {
+        /// 0-based port.
+        port: usize,
+        /// The offending value.
+        value: f64,
     },
     /// A matrix entry is not finite.
     MatrixValue {
@@ -234,6 +282,14 @@ impl fmt::Display for ModelError {
                 matrix.description()
             ),
             Self::PoleValue { pole, value } => write!(f, "pole {pole} is not finite: {value}"),
+            Self::ReferenceCount { references, ports } => write!(
+                f,
+                "the model has {ports} port(s) but {references} reference impedance(s)"
+            ),
+            Self::Reference { port, value } => write!(
+                f,
+                "the reference impedance of port {port} must be a finite positive number, got {value}"
+            ),
             Self::MatrixValue {
                 matrix,
                 row,
@@ -311,6 +367,61 @@ fn is_conjugate_of(matrix: &ComplexMatrix, other: &ComplexMatrix) -> bool {
     (0..matrix.nrows()).all(|row| {
         (0..matrix.ncols()).all(|column| matrix[(row, column)] == other[(row, column)].conj())
     })
+}
+
+/// Pairs every complex pole with its conjugate, checks the residues of real
+/// and conjugate poles and returns both lists in the canonical order.
+fn canonical_order(
+    poles: &[Complex<f64>],
+    residues: &[ComplexMatrix],
+) -> Result<(Vec<Complex<f64>>, Vec<ComplexMatrix>), ModelError> {
+    let count = poles.len();
+    let mut used = vec![false; count];
+    let mut reals = Vec::new();
+    let mut pairs = Vec::new();
+    for pole in 0..count {
+        if used[pole] {
+            continue;
+        }
+        let value = poles[pole];
+        if value.im == 0.0 {
+            if let Some((row, column)) = first_complex_entry(&residues[pole]) {
+                return Err(ModelError::ComplexResidue { pole, row, column });
+            }
+            used[pole] = true;
+            reals.push(pole);
+            continue;
+        }
+        let partner =
+            (0..count).find(|&other| other != pole && !used[other] && poles[other] == value.conj());
+        let partner = partner.ok_or(ModelError::UnpairedPole { pole, value })?;
+        if !is_conjugate_of(&residues[partner], &residues[pole]) {
+            return Err(ModelError::UnpairedResidue { pole, partner });
+        }
+        used[pole] = true;
+        used[partner] = true;
+        if value.im > 0.0 {
+            pairs.push((pole, partner));
+        } else {
+            pairs.push((partner, pole));
+        }
+    }
+    reals.sort_by(|&a, &b| poles[a].re.total_cmp(&poles[b].re));
+    pairs.sort_by(|&(a, _), &(b, _)| {
+        poles[a]
+            .re
+            .total_cmp(&poles[b].re)
+            .then_with(|| poles[a].im.total_cmp(&poles[b].im))
+    });
+
+    let order = reals.into_iter().chain(
+        pairs
+            .into_iter()
+            .flat_map(|(first, second)| [first, second]),
+    );
+    Ok(order
+        .map(|pole| (poles[pole], residues[pole].clone()))
+        .unzip())
 }
 
 impl RationalAdmittance {
@@ -436,57 +547,7 @@ impl RationalAdmittance {
             }
         }
 
-        let count = poles.len();
-        let mut used = vec![false; count];
-        let mut reals = Vec::new();
-        let mut pairs = Vec::new();
-        for pole in 0..count {
-            if used[pole] {
-                continue;
-            }
-            let value = poles[pole];
-            if value.im == 0.0 {
-                if let Some((row, column)) = first_complex_entry(&residues[pole]) {
-                    return Err(ModelError::ComplexResidue { pole, row, column });
-                }
-                used[pole] = true;
-                reals.push(pole);
-                continue;
-            }
-            let partner = (0..count)
-                .find(|&other| other != pole && !used[other] && poles[other] == value.conj());
-            let partner = partner.ok_or(ModelError::UnpairedPole { pole, value })?;
-            if !is_conjugate_of(&residues[partner], &residues[pole]) {
-                return Err(ModelError::UnpairedResidue { pole, partner });
-            }
-            used[pole] = true;
-            used[partner] = true;
-            if value.im > 0.0 {
-                pairs.push((pole, partner));
-            } else {
-                pairs.push((partner, pole));
-            }
-        }
-        reals.sort_by(|&a, &b| poles[a].re.total_cmp(&poles[b].re));
-        pairs.sort_by(|&(a, _), &(b, _)| {
-            poles[a]
-                .re
-                .total_cmp(&poles[b].re)
-                .then_with(|| poles[a].im.total_cmp(&poles[b].im))
-        });
-
-        let mut ordered_poles = Vec::with_capacity(count);
-        let mut ordered_residues = Vec::with_capacity(count);
-        for &pole in &reals {
-            ordered_poles.push(poles[pole]);
-            ordered_residues.push(residues[pole].clone());
-        }
-        for &(first, second) in &pairs {
-            ordered_poles.push(poles[first]);
-            ordered_poles.push(poles[second]);
-            ordered_residues.push(residues[first].clone());
-            ordered_residues.push(residues[second].clone());
-        }
+        let (ordered_poles, ordered_residues) = canonical_order(&poles, &residues)?;
         Ok(Self {
             poles: ordered_poles,
             residues: ordered_residues,
@@ -635,7 +696,8 @@ pub enum FitError {
         row: usize,
         /// Column of the offending pair of entries.
         column: usize,
-        /// `|Y_ij − Y_ji| / max|Y|` of the pair.
+        /// `|M_ij − M_ji| / max|M|` of the pair, `M` being the sampled matrix
+        /// (`Y` or `S`).
         asymmetry: f64,
         /// The tolerance it exceeds.
         tolerance: f64,
@@ -716,7 +778,7 @@ impl fmt::Display for FitError {
                 tolerance,
             } => write!(
                 f,
-                "sample {sample} is not reciprocal: |Y({row}, {column}) − Y({column}, {row})| / max|Y| is {asymmetry:e}, above the tolerance {tolerance:e}"
+                "sample {sample} is not reciprocal: |M({row}, {column}) − M({column}, {row})| / max|M| is {asymmetry:e}, above the tolerance {tolerance:e}"
             ),
             Self::UnstablePole { iteration, pole } => write!(
                 f,
@@ -752,16 +814,16 @@ impl std::error::Error for FitError {}
 
 /// The outcome of a successful fit.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FitResult {
-    model: RationalAdmittance,
+pub struct FitResult<M = RationalAdmittance> {
+    model: M,
     iterations: usize,
     pole_shift: f64,
     rms_error: f64,
 }
 
-impl FitResult {
+impl<M> FitResult<M> {
     /// The identified model; every pole has a strictly negative real part.
-    pub fn model(&self) -> &RationalAdmittance {
+    pub fn model(&self) -> &M {
         &self.model
     }
 
@@ -776,8 +838,8 @@ impl FitResult {
     }
 
     /// Root mean square of the deviation of the fitted from the sampled
-    /// admittance over all samples and matrix entries, relative to the largest
-    /// sample magnitude; dimensionless.
+    /// matrices (admittance or scattering, as the model) over all samples and
+    /// matrix entries, relative to the largest sample magnitude; dimensionless.
     pub fn rms_error(&self) -> f64 {
         self.rms_error
     }
@@ -907,16 +969,38 @@ fn terms_from_poles(poles: &[Complex<f64>]) -> Vec<Term> {
     terms
 }
 
-/// The samples as the fitter uses them: one response per entry of the upper
-/// triangle including the diagonal.
+/// The samples as the fitter uses them: one response per fitted entry.
 struct Prepared {
     s: Vec<Complex<f64>>,
     samples: Vec<ComplexMatrix>,
+    /// The fitted entries; the upper triangle including the diagonal of a
+    /// symmetric fit, every entry otherwise.
     entries: Vec<(usize, usize)>,
+    /// Whether an entry also stands for its mirror.
+    symmetric: bool,
+    /// Whether the model has the `s·E` term.
+    proportional: bool,
     values: Vec<Vec<Complex<f64>>>,
     weights: Vec<f64>,
     peak: f64,
     band: (f64, f64),
+}
+
+impl Prepared {
+    /// Unknowns of one response in a solve, without those of `σ`.
+    fn per_response(&self, width: usize) -> usize {
+        width + 1 + usize::from(self.proportional)
+    }
+}
+
+/// What the fitted model and its input look like.
+#[derive(Clone, Copy)]
+struct Form {
+    /// The tolerated asymmetry of a symmetric fit; `None` fits every entry.
+    symmetry: Option<f64>,
+    proportional: bool,
+    /// Smallest response peak used for weighting, relative to the largest.
+    weight_floor: f64,
 }
 
 fn band_of(frequencies: &[f64]) -> (f64, f64) {
@@ -934,22 +1018,29 @@ fn band_of(frequencies: &[f64]) -> (f64, f64) {
 }
 
 impl Prepared {
-    fn new(samples: &YParameters, tolerance: f64) -> Result<Self, FitError> {
-        let ports = samples.port_count();
+    fn new(frequencies: &[f64], samples: &[ComplexMatrix], form: Form) -> Result<Self, FitError> {
+        let ports = samples[0].nrows();
+        let symmetric = form.symmetry.is_some();
         let entries: Vec<(usize, usize)> = (0..ports)
-            .flat_map(|row| (row..ports).map(move |column| (row, column)))
+            .flat_map(|row| {
+                let first = if symmetric { row } else { 0 };
+                (first..ports).map(move |column| (row, column))
+            })
             .collect();
         let peak = samples
-            .matrices()
             .iter()
             .flat_map(|matrix| matrix.iter().map(|value| value.norm()))
             .fold(0.0, f64::max);
-        let mut values = vec![Vec::with_capacity(samples.sample_count()); entries.len()];
-        for (sample, matrix) in samples.matrices().iter().enumerate() {
+        let mut values = vec![Vec::with_capacity(samples.len()); entries.len()];
+        for (sample, matrix) in samples.iter().enumerate() {
             for (response, &(row, column)) in entries.iter().enumerate() {
-                let upper = matrix[(row, column)];
-                let lower = matrix[(column, row)];
-                let asymmetry = (upper - lower).norm();
+                let value = matrix[(row, column)];
+                let Some(tolerance) = form.symmetry else {
+                    values[response].push(value);
+                    continue;
+                };
+                let mirrored = matrix[(column, row)];
+                let asymmetry = (value - mirrored).norm();
                 if asymmetry > tolerance * peak {
                     return Err(FitError::NonReciprocal {
                         sample,
@@ -959,7 +1050,7 @@ impl Prepared {
                         tolerance,
                     });
                 }
-                values[response].push((upper + lower) * 0.5);
+                values[response].push((value + mirrored) * 0.5);
             }
         }
         let weights = values
@@ -968,7 +1059,8 @@ impl Prepared {
                 let response_peak = response
                     .iter()
                     .map(|value| value.norm())
-                    .fold(0.0, f64::max);
+                    .fold(0.0, f64::max)
+                    .max(form.weight_floor * peak);
                 if response_peak > 0.0 {
                     response_peak.recip()
                 } else {
@@ -976,21 +1068,22 @@ impl Prepared {
                 }
             })
             .collect();
-        let band = band_of(samples.frequencies());
+        let band = band_of(frequencies);
         if band.1 == 0.0 {
             return Err(FitError::DegenerateBand {
-                samples: samples.sample_count(),
+                samples: samples.len(),
             });
         }
-        let s = samples
-            .frequencies()
+        let s = frequencies
             .iter()
             .map(|&frequency| Complex::new(0.0, 2.0 * std::f64::consts::PI * frequency))
             .collect();
         Ok(Self {
             s,
-            samples: samples.matrices().to_vec(),
+            samples: samples.to_vec(),
             entries,
+            symmetric,
+            proportional: form.proportional,
             values,
             weights,
             peak,
@@ -1128,7 +1221,8 @@ fn least_squares(
 }
 
 /// The overdetermined system of one solve in its unknowns: per response the
-/// basis residues, then `D` and `E`; with `σ`, its coefficients last. Each
+/// basis residues, then `D` and, if the model has it, `E`; with `σ`, its
+/// coefficients last. Each
 /// row pair is the real and the imaginary part of one sampled equation,
 /// scaled by the response weight.
 fn assemble(
@@ -1137,7 +1231,7 @@ fn assemble(
     with_sigma: bool,
 ) -> (DMatrix<f64>, DVector<f64>, Option<std::ops::Range<usize>>) {
     let width = basis_width(terms);
-    let per_response = width + 2;
+    let per_response = prepared.per_response(width);
     let responses = prepared.entries.len();
     let sigma_offset = responses * per_response;
     let columns = sigma_offset + if with_sigma { width } else { 0 };
@@ -1162,8 +1256,10 @@ fn assemble(
                 }
             }
             design[real * columns + offset + width] = weight;
-            design[real * columns + offset + width + 1] = s.re * weight;
-            design[(real + 1) * columns + offset + width + 1] = s.im * weight;
+            if prepared.proportional {
+                design[real * columns + offset + width + 1] = s.re * weight;
+                design[(real + 1) * columns + offset + width + 1] = s.im * weight;
+            }
             rhs[real] = value.re * weight;
             rhs[real + 1] = value.im * weight;
         }
@@ -1314,7 +1410,7 @@ fn relocate(
         let solution = least_squares(design, rhs, preferred)
             .map_err(|failure| failure.at(FitStep::PoleRelocation, iteration))?;
         let width = basis_width(&terms);
-        let sigma = &solution.as_slice()[responses * (width + 2)..];
+        let sigma = &solution.as_slice()[responses * prepared.per_response(width)..];
         let zeros =
             sigma_zeros(&terms, sigma).ok_or(FitError::PoleRelocationFailed { iteration })?;
         let new_poles = stabilize(zeros, iteration)?;
@@ -1333,14 +1429,19 @@ fn relocate(
     }
 }
 
-fn identify(
-    terms: &[Term],
-    solution: &DVector<f64>,
-    prepared: &Prepared,
-) -> Result<RationalAdmittance, ModelError> {
+/// The poles, residues, `D` and `E` of a solution; `E` is zero if the model
+/// has none.
+struct Parts {
+    poles: Vec<Complex<f64>>,
+    residues: Vec<ComplexMatrix>,
+    direct: RealMatrix,
+    proportional: RealMatrix,
+}
+
+fn unpack(terms: &[Term], solution: &DVector<f64>, prepared: &Prepared) -> Parts {
     let ports = prepared.samples[0].nrows();
     let width = basis_width(terms);
-    let per_response = width + 2;
+    let per_response = prepared.per_response(width);
     let mut direct = RealMatrix::zeros(ports, ports);
     let mut proportional = RealMatrix::zeros(ports, ports);
     let mut residues: Vec<ComplexMatrix> = terms
@@ -1349,24 +1450,20 @@ fn identify(
         .collect();
     for (response, &(row, column)) in prepared.entries.iter().enumerate() {
         let values = &solution.as_slice()[response * per_response..(response + 1) * per_response];
-        direct[(row, column)] = values[width];
-        direct[(column, row)] = values[width];
-        proportional[(row, column)] = values[width + 1];
-        proportional[(column, row)] = values[width + 1];
-        let mut index = 0;
-        for (term_index, term) in terms.iter().enumerate() {
-            let value = match *term {
-                Term::Real(_) => {
-                    index += 1;
-                    Complex::from(values[index - 1])
-                }
-                Term::Pair(_, _) => {
-                    index += 2;
-                    Complex::new(values[index - 2], values[index - 1])
-                }
-            };
-            residues[term_index][(row, column)] = value;
-            residues[term_index][(column, row)] = value;
+        let mirror = prepared.symmetric.then_some((column, row));
+        for target in [Some((row, column)), mirror].into_iter().flatten() {
+            direct[target] = values[width];
+            if prepared.proportional {
+                proportional[target] = values[width + 1];
+            }
+            let mut index = 0;
+            for (term, residue) in terms.iter().zip(&mut residues) {
+                residue[target] = match *term {
+                    Term::Real(_) => Complex::from(values[index]),
+                    Term::Pair(_, _) => Complex::new(values[index], values[index + 1]),
+                };
+                index += term.width();
+            }
         }
     }
     let mut poles = Vec::with_capacity(terms.len());
@@ -1385,14 +1482,22 @@ fn identify(
             }
         }
     }
-    RationalAdmittance::new(poles, all_residues, direct, proportional)
+    Parts {
+        poles,
+        residues: all_residues,
+        direct,
+        proportional,
+    }
 }
 
-fn relative_rms_error(model: &RationalAdmittance, prepared: &Prepared) -> f64 {
-    let ports = model.ports();
+fn relative_rms_error(
+    evaluate: impl Fn(Complex<f64>) -> ComplexMatrix,
+    prepared: &Prepared,
+) -> f64 {
+    let ports = prepared.samples[0].nrows();
     let mut sum = 0.0;
     for (&s, sample) in prepared.s.iter().zip(&prepared.samples) {
-        let fitted = model.evaluate_at(s);
+        let fitted = evaluate(s);
         for row in 0..ports {
             for column in 0..ports {
                 sum += (fitted[(row, column)] - sample[(row, column)]).norm_sqr();
@@ -1403,6 +1508,27 @@ fn relative_rms_error(model: &RationalAdmittance, prepared: &Prepared) -> f64 {
         return 0.0;
     }
     (sum / (prepared.s.len() * ports * ports) as f64).sqrt() / prepared.peak
+}
+
+/// The part of a fit that is common to every model: the sample count check,
+/// the pole relocation and the residue identification.
+fn identify(prepared: &Prepared, settings: &FitSettings) -> Result<(Parts, usize, f64), FitError> {
+    let order = settings.real_poles + 2 * settings.conjugate_pairs;
+    let responses = prepared.entries.len();
+    let unknowns = responses * prepared.per_response(order) + order;
+    let count = prepared.s.len();
+    if 2 * count * responses <= unknowns {
+        return Err(FitError::TooFewSamples {
+            samples: count,
+            required: unknowns / (2 * responses) + 1,
+        });
+    }
+    let (terms, iterations, pole_shift) =
+        relocate(initial_terms(prepared.band, settings), prepared, settings)?;
+    let (design, rhs, _) = assemble(&terms, prepared, false);
+    let solution = least_squares(design, rhs, None)
+        .map_err(|failure| failure.at(FitStep::ResidueIdentification, iterations))?;
+    Ok((unpack(&terms, &solution, prepared), iterations, pole_shift))
 }
 
 /// Identifies a stable reciprocal rational admittance from admittance samples;
@@ -1450,27 +1576,24 @@ pub fn fit_admittance(
     settings: &FitSettings,
 ) -> Result<FitResult, FitError> {
     validate_settings(settings)?;
-    let prepared = Prepared::new(samples, settings.reciprocity_tolerance)?;
-    let order = settings.real_poles + 2 * settings.conjugate_pairs;
-    let responses = prepared.entries.len();
-    let unknowns = responses * (order + 2) + order;
-    let count = prepared.s.len();
-    if 2 * count * responses <= unknowns {
-        return Err(FitError::TooFewSamples {
-            samples: count,
-            required: unknowns / (2 * responses) + 1,
-        });
-    }
-    let (terms, iterations, pole_shift) =
-        relocate(initial_terms(prepared.band, settings), &prepared, settings)?;
-    let (design, rhs, _) = assemble(&terms, &prepared, false);
-    let solution = least_squares(design, rhs, None)
-        .map_err(|failure| failure.at(FitStep::ResidueIdentification, iterations))?;
-    let model = identify(&terms, &solution, &prepared).map_err(|_| FitError::NonFinite {
+    let form = Form {
+        symmetry: Some(settings.reciprocity_tolerance),
+        proportional: true,
+        weight_floor: 0.0,
+    };
+    let prepared = Prepared::new(samples.frequencies(), samples.matrices(), form)?;
+    let (parts, iterations, pole_shift) = identify(&prepared, settings)?;
+    let model = RationalAdmittance::new(
+        parts.poles,
+        parts.residues,
+        parts.direct,
+        parts.proportional,
+    )
+    .map_err(|_| FitError::NonFinite {
         step: FitStep::ResidueIdentification,
         iteration: iterations,
     })?;
-    let rms_error = relative_rms_error(&model, &prepared);
+    let rms_error = relative_rms_error(|s| model.evaluate_at(s), &prepared);
     Ok(FitResult {
         model,
         iterations,
@@ -1483,6 +1606,9 @@ pub fn fit_admittance(
 /// order as [`Network::matrices`]. The port references stay with the caller:
 /// `fit.model().to_admittance(frequencies)?.to_scattering(references)`
 /// converts the fit back to scattering parameters.
+///
+/// Despite its name this fits `Y`, so the network must have an admittance
+/// matrix and be reciprocal; [`fit_scattering_direct`] fits `S` itself.
 pub fn fit_scattering(network: &Network, settings: &FitSettings) -> Result<FitResult, FitError> {
     let samples = network.to_admittance().map_err(FitError::Network)?;
     fit_admittance(&samples, settings)

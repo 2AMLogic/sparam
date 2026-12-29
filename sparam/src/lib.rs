@@ -6,6 +6,8 @@
 //! frequency and, when they violate, repairs by perturbing their residues;
 //! [`causality`] reports the Kramers-Kronig residual of sampled data and
 //! [`spice`] emits a verified passive model as a SPICE subcircuit.
+//! [`vecfit`] also fits rational scattering models directly from `S`; those are
+//! not passivity-verified and cannot be emitted to SPICE.
 //! [`time_domain`] gives phase, group delay and time-domain responses.
 //! [`trl`] removes distributed two-port fixtures using thru-reflect-line standards.
 //! RF figure extraction follows the workspace plan in the repository README.
