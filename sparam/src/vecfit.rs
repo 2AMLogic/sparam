@@ -1544,8 +1544,11 @@ mod tests {
 
     #[test]
     fn least_squares_is_right_where_the_unchecked_decomposition_is_not() {
-        // Columns 0 and 3 are equal, and the triangular factor of the QR is
-        // one that nalgebra 0.35.0 decomposes wrongly.
+        // Columns 0 and 3 are equal, so the design has rank 3. Every column
+        // has peak 1, so the triangular factor the solve decomposes is that
+        // of the Householder QR, and nalgebra 0.35.0 decomposes it wrongly.
+        // A fixed release makes the first assertion fail; the solve below then
+        // takes the checked nalgebra path instead of the fallback.
         #[rustfmt::skip]
         let design = DMatrix::from_row_slice(6, 4, &[
             0.0, -0.5, -0.75, 0.0,
@@ -1555,13 +1558,17 @@ mod tests {
             0.25, -1.0, 1.0, 0.25,
             -0.75, 1.0, 0.75, -0.75,
         ]);
+        let upper = QR::new(design.clone()).r();
+        let error = crate::svd::unchecked_error(&upper, 5.0 * f64::EPSILON, 1400);
+        assert!(error > 1e-9, "reconstruction error {error}");
         // A consistent right-hand side whose smallest solution is known.
         let smallest = DVector::from_column_slice(&[1.0, 2.0, 3.0, 1.0]);
         let rhs = &design * &smallest;
         let solution = least_squares(design.clone(), rhs.clone(), None).unwrap();
         assert!((&design * &solution - &rhs).amax() < 1e-13, "{solution}");
         assert!((&solution - &smallest).amax() < 1e-13, "{solution}");
-        // Preferring column 3 moves its share to column 0.
+        // Preferring column 3 moves its share to column 0, through the
+        // re-solve on the basis of the dependent direction.
         let solution = least_squares(design.clone(), rhs.clone(), Some(3..4)).unwrap();
         let expected = DVector::from_column_slice(&[2.0, 2.0, 3.0, 0.0]);
         assert!((&solution - &expected).amax() < 1e-13, "{solution}");

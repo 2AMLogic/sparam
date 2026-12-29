@@ -1259,12 +1259,18 @@ mod tests {
 
     #[test]
     fn range_solve_is_right_where_the_unchecked_decomposition_is_not() {
+        // The input is one that nalgebra 0.35.0 decomposes wrongly. A fixed
+        // release makes the first assertion fail; the solve below then takes
+        // the checked nalgebra path instead of the fallback.
         let matrix = crate::svd::defective_input();
+        let error = crate::svd::unchecked_error(&matrix, f64::EPSILON, 1600);
+        assert!(error > 1e-9, "reconstruction error {error}");
         // A right-hand side in the range, with its smallest preimage known:
         // the multiple of (2, 1, 1) in each block.
         let smallest = unit(&[2.0, 1.0, 1.0, -4.0, -2.0, -2.0]);
         let rhs = &matrix * &smallest;
         let solution = range_solve(&matrix, &rhs).unwrap();
+        assert!((&matrix * &solution - &rhs).amax() < 1e-13, "{solution}");
         assert!(
             (&solution - &smallest).amax() < 1e-13,
             "smallest solution {solution}"

@@ -2,14 +2,15 @@
 //! checked before use.
 //!
 //! nalgebra 0.35.0 can report success and return factors that do not
-//! reproduce a rank-deficient input, so a rank-truncated solve built on them
-//! is wrong without any error. [`Factors::new`] verifies what such a solve
-//! relies on and, when nalgebra's factors fail, computes them again by the
-//! one-sided Jacobi method (M. R. Hestenes, "Inversion of matrices by
-//! biorthogonalization and related results", J. SIAM 6, 1958; J. Demmel and
-//! K. Veselić, "Jacobi's method is more accurate than QR", SIAM J. Matrix
-//! Anal. Appl. 13, 1992). Jacobi is not the first choice only because it
-//! costs several times as much on large matrices.
+//! reproduce a rank-deficient input (dimforge/nalgebra#1650), so a
+//! rank-truncated solve built on them is wrong without any error.
+//! [`Factors::new`] verifies what such a solve relies on and, when nalgebra's
+//! factors fail, computes them again by the one-sided Jacobi method
+//! (M. R. Hestenes, "Inversion of matrices by biorthogonalization and related
+//! results", J. SIAM 6, 1958; J. Demmel and K. Veselić, "Jacobi's method is
+//! more accurate than QR", SIAM J. Matrix Anal. Appl. 13, 1992). Jacobi is
+//! not the first choice only because it costs several times as much on large
+//! matrices.
 
 use nalgebra::{DMatrix, DVector, SVD};
 
@@ -62,10 +63,20 @@ impl Factors {
     }
 
     /// Whether the factors reproduce `matrix`, with orthonormal right
-    /// singular vectors and orthonormal retained left ones.
+    /// singular vectors, orthonormal retained left ones, and the singular
+    /// values in descending order, so that the retained directions are a
+    /// prefix of the columns and of the rows.
     fn reproduces(&self, matrix: &DMatrix<f64>, cutoff: f64) -> bool {
         // `<=` is false for a NaN, which `amax` could pass over.
         let within = |error: DMatrix<f64>, limit: f64| error.iter().all(|e| e.abs() <= limit);
+        if !self
+            .singular_values
+            .as_slice()
+            .windows(2)
+            .all(|pair| pair[0] >= pair[1] && pair[1] >= 0.0)
+        {
+            return false;
+        }
         let mut scaled = self.u.clone();
         for (mut column, &value) in scaled.column_iter_mut().zip(self.singular_values.iter()) {
             column *= value;
@@ -213,6 +224,15 @@ pub(crate) fn defective_input() -> DMatrix<f64> {
     })
 }
 
+/// The relative error of `U·Σ·Vᵀ` against `matrix` in the factors nalgebra
+/// returns for it unchecked, with the arguments a caller passes to
+/// [`Factors::new`].
+#[cfg(test)]
+pub(crate) fn unchecked_error(matrix: &DMatrix<f64>, epsilon: f64, iterations: usize) -> f64 {
+    let svd = SVD::try_new(matrix.clone(), true, true, epsilon, iterations).unwrap();
+    (svd.recompose().unwrap() - matrix).amax() / matrix.amax()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,9 +244,7 @@ mod tests {
     /// the other tests of this input then no longer exercise the fallback.
     #[test]
     fn nalgebra_0_35_returns_wrong_factors_for_a_rank_deficient_input() {
-        let matrix = defective_input();
-        let svd = SVD::try_new(matrix.clone(), true, true, f64::EPSILON, 1600).unwrap();
-        let error = (svd.recompose().unwrap() - &matrix).amax() / matrix.amax();
+        let error = unchecked_error(&defective_input(), f64::EPSILON, 1600);
         assert!(error > 1e-9, "reconstruction error {error}");
     }
 
@@ -267,5 +285,75 @@ mod tests {
     fn non_finite_input_is_rejected() {
         let matrix = DMatrix::from_row_slice(2, 2, &[1.0, f64::NAN, 0.0, 1.0]);
         assert!(Factors::new(&matrix, f64::EPSILON, 100, CUTOFF).is_none());
+    }
+
+    /// The Jacobi factors of seeded full-rank, dependent and zero-column
+    /// matrices of several shapes reproduce the input; where nalgebra's own
+    /// factors also reproduce it, they are an independent reference for the
+    /// singular values.
+    #[test]
+    fn jacobi_singular_values_match_nalgebra_on_seeded_matrices() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut uniform = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut compared = 0;
+        for _ in 0..200 {
+            let rows = 1 + (uniform() * 9.0) as usize;
+            let columns = 1 + (uniform() * 6.0) as usize;
+            let mut matrix = DMatrix::from_fn(rows, columns, |_, _| uniform() - 0.5);
+            match (uniform() * 4.0) as usize {
+                0 => {}
+                1 => {
+                    let first = (uniform() * columns as f64) as usize;
+                    let second = (uniform() * columns as f64) as usize;
+                    if first != second {
+                        let repeat = matrix.column(second).into_owned();
+                        matrix.set_column(first, &repeat);
+                    }
+                }
+                2 => {
+                    let zero = (uniform() * columns as f64) as usize;
+                    matrix.set_column(zero, &DVector::zeros(rows));
+                }
+                _ if columns >= 3 => {
+                    let combination = matrix.column(0) + matrix.column(1);
+                    matrix.set_column(2, &combination);
+                }
+                _ => {}
+            }
+            let factors = Factors::jacobi(&matrix).unwrap();
+            assert!(factors.reproduces(&matrix, CUTOFF), "{matrix}");
+            let reference = SVD::try_new(matrix.clone(), true, true, f64::EPSILON, 1000).unwrap();
+            let (Some(left), Some(right)) = (reference.u, reference.v_t) else {
+                continue;
+            };
+            let mut scaled = left.clone();
+            for (mut column, &value) in scaled
+                .column_iter_mut()
+                .zip(reference.singular_values.iter())
+            {
+                column *= value;
+            }
+            let peak = reference.singular_values[0];
+            if (scaled * &right - &matrix).amax() <= 1e-13 * matrix.amax() {
+                for (k, (&value, &expected)) in factors
+                    .singular_values
+                    .iter()
+                    .zip(reference.singular_values.iter())
+                    .enumerate()
+                {
+                    assert!(
+                        (value - expected).abs() <= 1e-12 * peak,
+                        "{k}: {value} against {expected} of {matrix}"
+                    );
+                }
+                compared += 1;
+            }
+        }
+        assert!(compared >= 100, "compared {compared}");
     }
 }
