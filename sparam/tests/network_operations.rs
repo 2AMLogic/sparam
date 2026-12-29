@@ -1183,6 +1183,43 @@ fn linear_resample_blends_the_two_neighbouring_samples() {
 }
 
 #[test]
+fn resampling_preserves_a_constant_singular_matrix() {
+    // Both rows sum to one, so I − S is singular and no impedance matrix
+    // exists, at the samples or between them.
+    let matrix = from_rows(&[[real(0.25), real(0.75)], [real(0.75), real(0.25)]]);
+    let network = Network::new(
+        vec![1.0e9, 2.0e9],
+        vec![50.0; 2],
+        vec![matrix.clone(), matrix.clone()],
+    )
+    .unwrap();
+    let result = network.resample(&[1.3e9], Interpolation::Linear).unwrap();
+    assert_eq!(result.matrices()[0], matrix);
+    assert!(matches!(
+        result.to_impedance(),
+        Err(NetworkError::Singular { .. })
+    ));
+}
+
+#[test]
+fn resampling_next_to_a_sample_keeps_the_small_weight() {
+    // (f − f₀)/(f₁ − f₀) rounds to one here, although f is below f₁.
+    let network = Network::new(
+        vec![0.3, 1.0],
+        vec![50.0],
+        vec![diag(&[real(-1.0)]), diag(&[real(1.0)])],
+    )
+    .unwrap();
+    let result = network
+        .resample(&[1.0_f64.next_down()], Interpolation::Linear)
+        .unwrap();
+    assert_eq!(result.matrices()[0][(0, 0)], real(0.999_999_999_999_999_7));
+    let z11 = result.to_impedance().unwrap().matrices()[0][(0, 0)];
+    assert!((z11.re / 3.0024e17 - 1.0).abs() < 1e-4, "{z11}");
+    assert_eq!(z11.im, 0.0);
+}
+
+#[test]
 fn resample_needs_a_strictly_increasing_source_axis() {
     let matrix = turning(1.0e9);
     let order = |sample| NetworkError::FrequencyOrder { sample };

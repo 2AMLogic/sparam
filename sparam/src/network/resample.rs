@@ -32,7 +32,9 @@
 //! samples `f₀ < f < f₁`, every entry of the result is
 //! `(1 − t)·S(f₀) + t·S(f₁)` with `t = (f − f₀)/(f₁ − f₀)`. That is linear
 //! interpolation of the real and of the imaginary part. Ports and reference
-//! impedances are unchanged.
+//! impedances are unchanged. It is evaluated from the nearer sample, so that a
+//! frequency next to a sample keeps the other one's small weight, and a part
+//! that both samples share is returned unchanged.
 //!
 //! * A requested frequency that equals a stored one returns the stored matrix
 //!   exactly, the first and the last included; nothing is recomputed.
@@ -68,8 +70,8 @@
 //! phase of each entry of a multiport separately, can produce a non-passive
 //! matrix from passive samples; neither is offered here.
 //!
-//! [`sparam::passivity::verify_passivity`] judges a fitted
-//! [`RationalAdmittance`](sparam::vecfit::RationalAdmittance) model, not
+//! [`verify_passivity`](crate::passivity::verify_passivity) judges a fitted
+//! [`RationalAdmittance`](crate::vecfit::RationalAdmittance) model, not
 //! sampled data, so it does not apply to a resampled network. The crate has no
 //! passivity check of sampled networks.
 //!
@@ -85,7 +87,7 @@
 //! strictly increasing, like the source of [`Network::resample`].
 
 use super::twoport::finite;
-use super::{ComplexMatrix, ConversionStep, Network, NetworkError};
+use super::{Complex, ComplexMatrix, ConversionStep, Network, NetworkError};
 
 /// How [`Network::resample`] evaluates a frequency between two samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -118,6 +120,19 @@ fn unsorted_sample(axis: &[f64]) -> Option<usize> {
         .map(|sample| sample + 1)
 }
 
+/// The value `weight ≤ 1/2` of the way from `near` to `far`. Stepping from
+/// `near` returns a value that both samples share unchanged. The difference
+/// overflows only for huge values of opposite sign, where the two weighted
+/// terms cannot.
+fn blend(near: f64, far: f64, weight: f64) -> f64 {
+    let step = far - near;
+    if step.is_finite() {
+        near + weight * step
+    } else {
+        (1.0 - weight) * near + weight * far
+    }
+}
+
 /// The matrix at a stored `frequency`, otherwise the linear blend of its two
 /// neighbours. `frequency` lies within `axis`, so that `below` exists unless
 /// the stored matrix is returned.
@@ -127,8 +142,18 @@ fn linear(axis: &[f64], matrices: &[ComplexMatrix], frequency: f64) -> ComplexMa
         return matrices[above].clone();
     }
     let below = above - 1;
-    let t = (frequency - axis[below]) / (axis[above] - axis[below]);
-    matrices[below].scale(1.0 - t) + matrices[above].scale(t)
+    // Weigh from the nearer sample: the small weight stays representable,
+    // where `1 − t` would be zero for a `t` that rounds to one.
+    let (from_below, from_above) = (frequency - axis[below], axis[above] - frequency);
+    let (near, far, distance) = if from_below <= from_above {
+        (below, above, from_below)
+    } else {
+        (above, below, from_above)
+    };
+    let weight = distance / (axis[above] - axis[below]);
+    matrices[near].zip_map(&matrices[far], |a, b| {
+        Complex::new(blend(a.re, b.re, weight), blend(a.im, b.im, weight))
+    })
 }
 
 impl Network {
