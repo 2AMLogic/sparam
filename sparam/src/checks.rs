@@ -445,6 +445,21 @@ impl Passivity {
     }
 }
 
+/// Whether `σmax ≤ threshold`, decided as [`passivity`] decides it: exactly when
+/// the estimate is within its error of the threshold. An undetermined matrix is
+/// not within the limit.
+pub(crate) fn within_passivity_limit(matrix: &ComplexMatrix, threshold: f64) -> bool {
+    dominant_with_error(matrix).is_some_and(|(dominant, error)| {
+        let sigma = if (dominant.sigma - threshold).abs() <= error {
+            let gram = exact_gram(&exact_matrix(matrix));
+            resolved_sigma(&gram, dominant.sigma, error, threshold)
+        } else {
+            dominant.sigma
+        };
+        sigma <= threshold
+    })
+}
+
 /// Checks `σmax(S) ≤ 1 + tolerance` at every sample.
 /// Retains at most [`DEFAULT_MAX_VIOLATIONS`] violating runs.
 /// Returns [`InvalidTolerance`] for a negative or nonfinite tolerance.

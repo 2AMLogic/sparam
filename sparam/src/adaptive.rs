@@ -19,7 +19,9 @@
 //! Comput.* 40(3), 2018). Further fits each leave out about a quarter of the
 //! interior samples. The *estimated error* of an interval between neighbouring
 //! samples is the largest disagreement between the full fit and those, over
-//! points inside the interval:
+//! points inside the interval. The error of one matrix `r′` against another
+//! `r`, used here and wherever a fit is compared with a solved sample, is the
+//! larger of:
 //!
 //! * `|r_ij − r′_ij| / max(|r_ij|, floor)` for every entry, with
 //!   [`magnitude_floor`](AdaptiveConfig::magnitude_floor), and
@@ -61,7 +63,7 @@ use std::fmt;
 
 use serde_json::{json, Value};
 
-use crate::checks::{passivity_with_limit, Passivity};
+use crate::checks::{passivity_with_limit, within_passivity_limit, Passivity};
 use crate::network::{s_to_y, Complex, ComplexMatrix, Network, NetworkError};
 use crate::passives::{self, Mode};
 use rational::Barycentric;
@@ -225,6 +227,8 @@ pub enum AdaptiveError {
     },
     /// Fewer than two samples have been recorded.
     TooFewSamples,
+    /// Only part of the current round has been recorded.
+    PartialRound,
     /// The output grid is empty, not strictly increasing, or leaves the sweep.
     OutputGrid,
     /// Saved planner state that cannot be restored.
@@ -245,6 +249,7 @@ impl fmt::Display for AdaptiveError {
                 "sample at {frequency_hz} Hz has the wrong shape or a non-finite entry"
             ),
             Self::TooFewSamples => f.write_str("fewer than two samples have been recorded"),
+            Self::PartialRound => f.write_str("the current round is only partly recorded"),
             Self::OutputGrid => f.write_str(
                 "output frequencies must be non-empty, strictly increasing and inside the sweep",
             ),
@@ -676,10 +681,11 @@ impl AdaptiveSweepPlanner {
         self.pending = next.into_iter().map(|f| (f, None)).collect();
     }
 
-    /// Largest relative difference of `value` from `reference` over the
-    /// entries, infinite if either is not finite.
+    /// Error of `value` against `reference`: the largest relative difference
+    /// over the entries and, where both have one, of `Q`. Infinite if either is
+    /// not finite.
     fn difference(&self, value: &[Complex<f64>], reference: &[Complex<f64>]) -> f64 {
-        value
+        let entries = value
             .iter()
             .zip(reference)
             .map(|(v, r)| {
@@ -690,7 +696,17 @@ impl AdaptiveSweepPlanner {
                     f64::INFINITY
                 }
             })
-            .fold(0.0, f64::max)
+            .fold(0.0, f64::max);
+        let q = |entries: &[Complex<f64>]| {
+            let mode = self.config.drive()?;
+            self.q(&self.matrix(entries.to_vec()), mode)
+        };
+        match (q(value), q(reference)) {
+            (Some(v), Some(r)) if entries.is_finite() => {
+                entries.max((v - r).abs() / r.abs().max(1.0))
+            }
+            _ => entries,
+        }
     }
 
     fn fit(&self, keep: impl Fn(usize) -> bool) -> Barycentric {
@@ -721,36 +737,10 @@ impl AdaptiveSweepPlanner {
         Some(z.im / z.re).filter(|q| q.is_finite())
     }
 
-    /// Whether `σmax(S) <= 1 + tol`, to floating-point accuracy: the pivots of
-    /// `(1 + tol)²·I − SᴴS` are not negative. The reported passivity of
-    /// samples and output is that of [`checks`](crate::checks) instead; this
-    /// is the cheap guard applied to every interpolated point.
+    /// Whether `σmax(S) <= 1 + tol`, by the same decision as the reported
+    /// passivity of [`checks`](crate::checks).
     fn passive(&self, s: &ComplexMatrix) -> bool {
-        const ROUNDOFF: f64 = 1e-12;
-        let n = s.nrows();
-        let mut h = -(s.adjoint() * s);
-        let bound = (1.0 + self.config.passivity_tolerance).powi(2);
-        for i in 0..n {
-            h[(i, i)] += Complex::from(bound);
-        }
-        for k in 0..n {
-            let pivot = h[(k, k)].re;
-            let coupled = (k + 1..n).any(|i| h[(i, k)].norm() > ROUNDOFF.sqrt());
-            let non_negative = pivot >= -ROUNDOFF;
-            if !non_negative || (pivot <= ROUNDOFF && coupled) {
-                return false;
-            }
-            if pivot <= ROUNDOFF {
-                continue;
-            }
-            for i in k + 1..n {
-                for j in k + 1..n {
-                    let correction = h[(i, k)] * h[(k, j)] / pivot;
-                    h[(i, j)] -= correction;
-                }
-            }
-        }
-        true
+        within_passivity_limit(s, 1.0 + self.config.passivity_tolerance)
     }
 
     fn analyze(&self) -> Analysis {
@@ -814,17 +804,8 @@ impl AdaptiveSweepPlanner {
                 if passive[k] && passive[k + 1] && !self.passive(&s) {
                     suspicion = suspicion.or(Some(Suspicion::Passivity));
                 }
-                let q = self.config.drive().and_then(|mode| self.q(&s, mode));
                 for other in &others {
-                    let alternative = other.evaluate(x);
-                    let mut difference = self.difference(&alternative, s.as_slice());
-                    if let (Some(mode), Some(q)) = (self.config.drive(), q) {
-                        if difference.is_finite() {
-                            if let Some(p) = self.q(&self.matrix(alternative), mode) {
-                                difference = difference.max((p - q).abs() / q.abs().max(1.0));
-                            }
-                        }
-                    }
+                    let difference = self.difference(&other.evaluate(x), s.as_slice());
                     if difference > error {
                         error = difference;
                         worst = t;
@@ -913,18 +894,20 @@ impl AdaptiveSweepPlanner {
         let grid = network.frequencies();
         let mut q_max = coarse.q_max;
         let mut boundary_limited_peak = false;
-        if let Some((q, f)) = coarse.q_max {
+        if let Some((_, f)) = coarse.q_max {
             let i = grid.partition_point(|&g| g < f);
-            if i + 1 == grid.len() {
-                let below = &coarse.points[i - 1];
-                boundary_limited_peak = q > below.q;
-            }
             let (a, b) = (grid[i.saturating_sub(1)], grid[(i + 1).min(grid.len() - 1)]);
-            let zoom = (0..=ZOOM_STEPS)
+            let zoom = (1..ZOOM_STEPS)
                 .map(|n| a + (b - a) * n as f64 / ZOOM_STEPS as f64)
-                .chain([f])
+                .chain([a, f, b])
                 .collect();
-            q_max = extract(zoom)?.0.q_max;
+            let (refined, _) = extract(zoom)?;
+            q_max = refined.q_max;
+            // Only the refined samples can tell a peak at the upper edge from
+            // one that turns over just below it.
+            if let (Some((q, f)), [.., below, _]) = (q_max, refined.points.as_slice()) {
+                boundary_limited_peak = f == self.config.f_max_hz && q > below.q;
+            }
         }
         Ok(Some(Figures {
             q_max,
@@ -935,12 +918,17 @@ impl AdaptiveSweepPlanner {
 
     /// Interpolates the samples so far onto `output_frequencies`, strictly
     /// increasing within the sweep. It may be called before the sweep ends,
-    /// with [`Status::InProgress`], once the seed round, which includes both
-    /// band edges, is complete.
+    /// with [`Status::InProgress`], between rounds once the seed round, which
+    /// includes both band edges, is complete. A partly recorded round gives
+    /// [`AdaptiveError::PartialRound`], so that no solved sample is left out of
+    /// the result.
     pub fn finish(&self, output_frequencies: &[f64]) -> Result<AdaptiveSweepResult, AdaptiveError> {
         self.check_output(output_frequencies)?;
         if self.samples.len() < 2 {
             return Err(AdaptiveError::TooFewSamples);
+        }
+        if self.pending.iter().any(|(_, p)| p.is_some()) {
+            return Err(AdaptiveError::PartialRound);
         }
         let analysis = self.analyze();
         let passive: Vec<bool> = self.samples.iter().map(|p| self.passive(&p.s)).collect();

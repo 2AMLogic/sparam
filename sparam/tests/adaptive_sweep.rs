@@ -423,3 +423,82 @@ fn rejects_bad_configurations_and_samples() {
         assert_eq!(planner.next_frequencies(), outstanding);
     }
 }
+
+/// A one-port from a function of the frequency in GHz.
+fn one_port(s11: impl Fn(f64) -> C) -> impl Fn(f64) -> ComplexMatrix {
+    move |f| ComplexMatrix::from_element(1, 1, s11(f / 1e9))
+}
+
+#[test]
+fn gain_between_passive_samples_is_not_interpolated() {
+    // Passive everywhere, with a plateau at exactly σmax = 1 that no seed
+    // sample sees. A fit of the parabola overshoots it, and the coupling is
+    // small beside the pivots.
+    let c = 2.5e-7_f64;
+    let model = |f: f64| {
+        let x = f / 1e9 - 5.5;
+        let d = C::from((1.0 - c).min(1.000_000_01 - 0.01 * x * x));
+        ComplexMatrix::from_row_slice(2, 2, &[d, C::from(c), C::from(c), d])
+    };
+    let mut config = AdaptiveConfig::new(1e9, 9e9, vec![50.0; 2]);
+    config.q_mode = None;
+    let result = run(config, &[1e9, 5.5e9, 9e9], model);
+    let d = &result.diagnostics;
+    assert_eq!(d.sample_passivity.violating_samples, 0);
+    assert_eq!(d.interpolated_passivity.violating_samples, 0);
+}
+
+#[test]
+fn a_missed_q_prediction_does_not_converge() {
+    // S11 barely moves, but Q falls below the fit of the seed by 8e-3.
+    let model = one_port(|f| C::new(-1.0 + 1e-9 + 8e-12 * (PI * f).sin().powi(2), 1e-8));
+    let mut planner = AdaptiveSweepPlanner::new(AdaptiveConfig::new(1e9, 9e9, vec![50.0])).unwrap();
+    for _ in 0..2 {
+        let points: Vec<_> = planner
+            .next_frequencies()
+            .into_iter()
+            .map(|frequency_hz| NetworkPoint {
+                frequency_hz,
+                s: model(frequency_hz),
+            })
+            .collect();
+        planner.record_samples(&points).unwrap();
+    }
+    assert_eq!(planner.status(), Status::InProgress);
+}
+
+#[test]
+fn a_peak_just_below_the_upper_edge_is_not_boundary_limited() {
+    let model = one_port(|f| {
+        let z = C::new(50.0, 10.0 - (f - 1.9997).powi(2));
+        (z - 50.0) / (z + 50.0)
+    });
+    let config = AdaptiveConfig::new(1e9, 2e9, vec![50.0]);
+    let result = run(config, &[1e9, 2e9], model);
+    let figures = result.diagnostics.figures.unwrap();
+    assert!(close(figures.q_max.unwrap().1, 1.9997e9));
+    assert!(!figures.boundary_limited_peak);
+}
+
+#[test]
+fn finish_rejects_a_partly_recorded_round() {
+    let mut planner = AdaptiveSweepPlanner::new(AdaptiveConfig::new(1e9, 9e9, vec![50.0])).unwrap();
+    let point = |frequency_hz, value| NetworkPoint {
+        frequency_hz,
+        s: ComplexMatrix::from_element(1, 1, C::from(value)),
+    };
+    let seed: Vec<_> = planner
+        .next_frequencies()
+        .into_iter()
+        .map(|f| point(f, 0.0))
+        .collect();
+    planner.record_samples(&seed).unwrap();
+    assert!(planner.finish(&[1.5e9]).is_ok());
+    let next = planner.next_frequencies();
+    assert!(next.len() > 1);
+    planner.record_samples(&[point(next[0], 1.2)]).unwrap();
+    assert_eq!(
+        planner.finish(&[next[0]]).unwrap_err(),
+        AdaptiveError::PartialRound
+    );
+}
