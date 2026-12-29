@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-27T19:06:51Z (snapshot; compare against live labels)_
+_Generated: 2026-12-29T00:59:25Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -18,14 +18,13 @@ _None._
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#6**: Implement Touchstone v1.1 N-port reader and writer including noise data *(held)*
+- **#2**: Add passivity, reciprocity, stability (Rollett K/mu), and spiral-inductor L/Q/SRF JSON analyzer CLI
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#7**: Add two-port cascade and composition, port reduction and mixed-mode transforms *(held)*
-- **#8**: Extend Touchstone reader and writer to v2.0 with per-port references *(held)*
+- **#50**: Resample networks onto a common frequency axis
 
 ## Ready
 
@@ -43,7 +42,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#5**: Implement N-port network model, S/Y/Z conversions and reference renormalization
+- **#50**: Resample networks onto a common frequency axis
 
 ## PRs Awaiting Review
 
@@ -55,17 +54,17 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides), and PRs marked `*(draft: not queued)*` are drafts the Champion queue skips.
 
-- **#20**: feat: add N-port network model with S, Z and Y conversions — closes #5
+_None._
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#5**: Implement N-port network model, S/Y/Z conversions and reference renormalization *(curated)*
+- **#50**: Resample networks onto a common frequency axis *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-_None._
+- **#54**: Reuse the checked frequency grid during passivity repair *(hermit)*
 
 ## Epics
 
@@ -77,13 +76,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 1 |
-| Important | 2 |
+| Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 1 |
-| Held, no other bucket | 15 |
+| Held, no other bucket | 8 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 1 |
+| Approved PRs awaiting merge | 0 |
 | Curated | 1 |
-| Architect / Hermit proposals | 0 |
+| Architect / Hermit proposals | 1 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
