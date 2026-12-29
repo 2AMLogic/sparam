@@ -1,7 +1,7 @@
 //! `sparam` — clean-room MIT Rust Touchstone (`.snp`) S-parameter toolkit, passivity/causality checker, and passive SPICE macromodel synthesizer.
 //!
 //! [`network`] holds the N-port network model and its S, Z and Y conversions.
-//! [`touchstone`] reads and writes Touchstone 1.x files. [`vecfit`] fits
+//! [`touchstone`] reads and writes Touchstone 1.x and 2.0 files. [`vecfit`] fits
 //! rational admittance macromodels, which [`passivity`] verifies at every
 //! frequency and, when they violate, repairs by perturbing their residues;
 //! [`causality`] reports the Kramers-Kronig residual of sampled data. RF

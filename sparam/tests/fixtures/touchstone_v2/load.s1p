@@ -1,0 +1,12 @@
+! One-port, real-imaginary, reference from [Reference]
+[Version] 2.0
+# MHz S RI R 50
+[Number of Ports] 1
+[Number of Frequencies] 2
+[Reference] 75
+[Network Data]
+100  0.5 -0.25
+200
+  -0.125
+  0.375
+[End]
