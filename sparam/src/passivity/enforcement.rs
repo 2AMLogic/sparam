@@ -796,16 +796,6 @@ struct QpSolution {
     active: Vec<(usize, f64)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Step {
-    /// The target constraint became tight.
-    Full,
-    /// An active constraint's multiplier reached zero.
-    Drop(usize),
-    /// An inactive constraint became tight.
-    Add(usize),
-}
-
 /// Minimizes `½ uᵀ H u` subject to `rows[i]ᵀ u ≥ bounds[i]`, with `H`
 /// symmetric positive definite, and returns the point with the multipliers
 /// of the constraints that are tight and carry a multiplier.
@@ -814,13 +804,15 @@ enum Step {
 /// point starts at the unconstrained minimizer, which here is the origin,
 /// and each step moves it along the direction that makes the most violated
 /// constraint tight while keeping the active constraints tight, until a
-/// multiplier would turn negative (that constraint leaves the active set),
-/// another constraint becomes tight (it joins), or the target is reached
-/// (it joins with its multiplier). Every step increases the dual objective,
-/// so the method stops; a target that cannot be made tight on the current
-/// face either drops the constraint that blocks it or shows the program
-/// infeasible. The KKT systems are solved through the Schur complement of
-/// `H`, with a range solve that tolerates dependent active constraints.
+/// multiplier would turn negative (that constraint leaves the active set)
+/// or the target is reached (it joins with its multiplier). Inactive rows
+/// may be violated along the way and are reconsidered at the next target
+/// selection. Blocking a step on an inactive row can repeatedly add and
+/// drop a redundant constraint at zero step length. A target that cannot
+/// be made tight on the current face either drops a blocking constraint
+/// or shows the program infeasible. The KKT systems are solved through the
+/// Schur complement of `H`, with a range solve that tolerates dependent
+/// active constraints.
 fn solve_qp(
     hessian: &RealMatrix,
     rows: &[DVector<f64>],
@@ -896,36 +888,17 @@ fn solve_qp(
                 continue;
             }
             let violation = bounds[target] - rows[target].dot(&point);
-            let full_step = violation / curvature;
-            let mut dual_blocking: Option<(usize, f64)> = None;
+            let mut step = violation / curvature;
+            let mut blocking = None;
             for (position, &change) in dual.iter().enumerate() {
                 if change < 0.0 {
                     let limit = multipliers[position].max(0.0) / -change;
-                    if dual_blocking.is_none_or(|(_, best)| limit < best) {
-                        dual_blocking = Some((position, limit));
+                    if limit < step {
+                        step = limit;
+                        blocking = Some(position);
                     }
                 }
             }
-            let mut primal_blocking: Option<(usize, f64)> = None;
-            for index in 0..rows.len() {
-                if is_active[index] {
-                    continue;
-                }
-                let value = rows[index].dot(&point);
-                let slope = rows[index].dot(&direction);
-                let slack = value - bounds[index];
-                if slope < 0.0
-                    && slack >= -CONSTRAINT_TOLERANCE * (bounds[index].abs() + value.abs())
-                {
-                    let limit = slack.max(0.0) / -slope;
-                    if primal_blocking.is_none_or(|(_, best)| limit < best) {
-                        primal_blocking = Some((index, limit));
-                    }
-                }
-            }
-            let dual_limit = dual_blocking.map_or(f64::INFINITY, |(_, limit)| limit);
-            let primal_limit = primal_blocking.map_or(f64::INFINITY, |(_, limit)| limit);
-            let step = full_step.min(dual_limit).min(primal_limit);
             if !step.is_finite() {
                 return Err(QpFailure::NonFinite);
             }
@@ -934,39 +907,15 @@ fn solve_qp(
             for (multiplier, &change) in multipliers.iter_mut().zip(&dual) {
                 *multiplier += step * change;
             }
-            // On a tie the target joins first: it then carries its
-            // multiplier, and the others stay tight with theirs.
-            let event = if full_step == step {
-                Some(Step::Full)
-            } else if primal_limit == step {
-                primal_blocking.map(|(index, _)| Step::Add(index))
-            } else if dual_limit == step {
-                dual_blocking.map(|(position, _)| Step::Drop(position))
-            } else {
-                // A step short of the target is always limited by something.
-                None
-            };
-            let Some(event) = event else {
-                return Err(QpFailure::NonFinite);
-            };
-            match event {
-                Step::Full => {
-                    is_active[target] = true;
-                    active.push(target);
-                    multipliers.push(target_multiplier);
-                }
-                Step::Drop(position) => {
-                    is_active[active[position]] = false;
-                    active.remove(position);
-                    multipliers.remove(position);
-                }
-                Step::Add(index) => {
-                    is_active[index] = true;
-                    active.push(index);
-                    multipliers.push(0.0);
-                }
+            if let Some(position) = blocking {
+                is_active[active[position]] = false;
+                active.remove(position);
+                multipliers.remove(position);
             }
         }
+        is_active[target] = true;
+        active.push(target);
+        multipliers.push(target_multiplier);
     }
 }
 
@@ -1306,6 +1255,20 @@ mod tests {
         );
         assert_eq!(check_working_set(400, 4, SWEEP_POINTS + 64 * 34), Ok(()));
         assert!(check_working_set(usize::MAX, usize::MAX, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn qp_converges_with_a_duplicate_binding_constraint() {
+        // Minimize (x² + y²)/2 subject to x+y ≥ 2 (twice) and x+3y ≥ 4.25.
+        // Both distinct boundaries bind at the minimum. A roundoff-sized
+        // slope against the duplicate used to add and drop it at zero step.
+        let normal = unit(&[1.0, 1.0]).normalize();
+        let rows = [normal.clone(), normal, unit(&[1.0, 3.0]).normalize()];
+        let bounds = [2.0_f64.sqrt(), 2.0_f64.sqrt(), 4.25 / 10.0_f64.sqrt()];
+        let hessian = DMatrix::identity(2, 2);
+        let QpSolution { point, active } = solve_qp(&hessian, &rows, &bounds).unwrap();
+        assert!((&point - unit(&[0.875, 1.125])).amax() < 1e-13);
+        assert!(kkt_residual(&hessian, &rows, &point, &active) < 1e-13);
     }
 
     #[test]

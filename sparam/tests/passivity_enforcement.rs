@@ -591,9 +591,8 @@ fn extreme_errors_keep_their_magnitude() {
     }
 }
 
-/// The fit of a pure 1 pF capacitor has dependent columns, and repairing it
-/// solves a rank-deficient dual system. With unchecked nalgebra 0.35.0
-/// factors the repair failed as not converged.
+/// The fit of a pure 1 pF capacitor has dependent columns. Its residue
+/// repair used to cycle between tight constraints on aarch64.
 #[test]
 fn rank_deficient_repair_of_a_capacitor_fit_converges() {
     let frequencies: Vec<f64> = (1..=15).map(|k| f64::from(k) * 1.0e8).collect();
@@ -612,6 +611,7 @@ fn rank_deficient_repair_of_a_capacitor_fit_converges() {
     let fit = fit_admittance(&samples, &settings).unwrap();
     let network = samples.to_scattering(&[50.0]).unwrap();
     let result = enforce_passivity(fit.model(), &network, &SETTINGS).unwrap();
+    assert!(result.iterations() > 0);
     assert_eq!(result.report().verdict, Verdict::Passive);
     assert!(result.corrected_rms_error() < 1.0e-10);
 }
