@@ -3,22 +3,16 @@
 mod common;
 
 use common::c;
-use common::rational::{complex, model, resonance, square, TAU};
+use common::rational::{complex, model, resonance, scattering, TAU};
 use sparam::network::{Complex, ComplexMatrix};
 use sparam::passivity::scattering::{ScatteringViolation, GAIN_THRESHOLD};
 use sparam::passivity::{
-    verify_passivity, verify_scattering_passivity as verify, Unresolved, Verdict, MAX_STATES,
+    enforce_scattering_passivity, verify_passivity, verify_scattering_passivity as verify,
+    Unresolved, Verdict, MAX_STATES,
 };
 use sparam::vecfit::{
     fit_scattering_direct, FitSettings, RationalScattering, RealMatrix, Reciprocity,
 };
-
-fn scattering(terms: Vec<(Complex<f64>, ComplexMatrix)>, d: &[f64]) -> RationalScattering {
-    let (poles, residues) = terms.into_iter().unzip();
-    let direct = square(d);
-    let z0 = [75.0, 50.0][..direct.nrows()].to_vec();
-    RationalScattering::new(poles, residues, direct, z0).unwrap()
-}
 
 fn one_band(s: &RationalScattering) -> ScatteringViolation {
     let report = verify(s);
@@ -161,6 +155,13 @@ fn direct_fits_with_a_narrow_band_between_or_above_all_samples() {
                 .windows(2)
                 .any(|fs| fs[0] < band.start_hz && fs[1] > band.end_hz.unwrap()));
         }
+        let repaired = enforce_scattering_passivity(fit.model(), &frequencies, 16).unwrap();
+        assert_eq!(verify(&repaired.model).verdict, Verdict::Passive);
+        assert_eq!(repaired.model.poles(), fit.model().poles());
+        assert_eq!(
+            repaired.model.reference_impedances(),
+            data.reference_impedances()
+        );
     }
 }
 
