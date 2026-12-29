@@ -31,6 +31,7 @@ runs the fit-to-SPICE chain.
 | `passivity` | Continuous-frequency passivity verification and repair of fitted admittance and scattering models |
 | `causality` | Kramers-Kronig residual of sampled data |
 | `trl` | Two-port thru-reflect-line and multiline calibration, fixture de-embedding and line propagation constant |
+| `adaptive` | Frequency-sweep planning for solvers driven point by point: rational interpolation onto any grid, passivity flags and `Q_max`, `SRF` and boundary-peak diagnostics |
 | `time_domain` | Unwrapped phase, group delay, windowed impulse and step responses, reflection TDR impedance |
 | `spice` | SPICE subcircuits from verified passive admittance and scattering models |
 | `checks` | Passivity and reciprocity of sampled data; two-port `K`, `mu`, `mu'`, `\|Delta\|`, MSG, MAG and Mason's `U` |
@@ -160,6 +161,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+### Adaptive frequency sweeps
+
+`sparam::adaptive` chooses which frequencies an electromagnetic solver is run
+at. Pass a callback to `adaptive_sweep`, or drive `AdaptiveSweepPlanner` in
+batches from a worker pool and save its state as JSON between them. Its error
+estimate is a heuristic: a resonance that leaves no trace in any solved sample
+is not found. The
+[module documentation](sparam/src/adaptive.rs) states the refinement rule, the
+guardrails and what `boundary_limited_peak` means. It has no command line.
 
 ## Why build this
 

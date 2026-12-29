@@ -70,12 +70,12 @@ Not on `main`:
   model for lossy spiral inductors (#28), signed coupling and power-transfer
   figures for two-winding transformers (#29), and open, short, open-short and
   short-open de-embedding (#30). These need #2.
-- **Adaptive rational frequency-sweep sampler** (#27). Its quality-factor
-  criteria need #2.
+- **Adaptive rational frequency-sweep sampler** (#27), a library module
+  (`sparam::adaptive`) outside the README plan.
 
 ## Blocked and waiting
 
-- #2 waits on #1, and so on #8. #13, #27, #28, #29 and #30 wait on #2.
+- #2 waits on #1, and so on #8. #13, #28, #29 and #30 wait on #2.
 - #1, #3 and #26 are parent issues, held until all their children land.
 
 ## Not planned
@@ -100,4 +100,3 @@ Only what the repository already rules out:
 
 1. Plan item 5 names Foster and Cauer netlists matching fitted `Y(s)`/`Z(s)`, while #9 to #12 cover admittance models only. Are impedance-form fitting and Cauer synthesis wanted, or should the README plan be narrowed to what #3 delivers?
 2. #2 is a single unsplit issue that other issues wait on (#13, #27, #28, #29, #30). Should it be decomposed like #1 and #3, with the shared CLI entry point landing first?
-3. #27 (the adaptive frequency-sweep sampler) is not in the README plan. Is it in scope for this crate, and if so where does it sit relative to plan items 3 to 5?
