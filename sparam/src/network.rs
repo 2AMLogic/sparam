@@ -1106,8 +1106,8 @@ pub fn y_to_z(admittance: &ComplexMatrix) -> Result<ComplexMatrix, NetworkError>
     invert(admittance, ConversionStep::AdmittanceToImpedance)
 }
 
-type ExactComplex = Complex<BigRational>;
-type ExactMatrix = DMatrix<ExactComplex>;
+pub(crate) type ExactComplex = Complex<BigRational>;
+pub(crate) type ExactMatrix = DMatrix<ExactComplex>;
 
 pub(crate) fn rational(value: f64) -> BigRational {
     // All callers use validated finite data or finite scale significands.
@@ -1151,8 +1151,12 @@ fn extreme_normalized_physical(
     false
 }
 
+pub(crate) fn exact_complex(value: Complex<f64>) -> ExactComplex {
+    Complex::new(rational(value.re), rational(value.im))
+}
+
 pub(crate) fn exact_matrix(matrix: &ComplexMatrix) -> ExactMatrix {
-    matrix.map(|v| Complex::new(rational(v.re), rational(v.im)))
+    matrix.map(exact_complex)
 }
 
 /// The binary exponent span of nonzero real and imaginary components. A wide

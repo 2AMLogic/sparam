@@ -18,12 +18,14 @@
 //! *undetermined*: it is counted apart and the data is not reported as passive.
 //! Near the decision threshold the check uses the exact Gram matrix of the
 //! stored scattering entries. It reports the least `f64` upper bound on
-//! `σmax` there, so the reported value preserves the strict comparison.
+//! `σmax` there, so the reported value preserves the strict comparison. A
+//! reported excitation at the boundary is checked against the exact limit.
 //!
 //! # Reciprocity
 //!
 //! `max |S − Sᵀ| ≤ tol`. With real references `S` is symmetric exactly when
 //! `Z` is, even if the references differ from port to port.
+//! Near the tolerance, the comparison uses the exact squared difference.
 //!
 //! # Two-port figures
 //!
@@ -63,12 +65,13 @@
 use std::cmp::Ordering;
 
 use libm::{frexp, scalbn};
-use nalgebra::{DMatrix, SymmetricEigen};
+use nalgebra::{DMatrix, DVector, SymmetricEigen};
 use num_rational::BigRational;
 use num_traits::{Signed, ToPrimitive, Zero};
 
 use crate::network::{
-    exact_matrix, rational, rounded_complex, Complex, ComplexMatrix, Network, NetworkError,
+    exact_complex, exact_matrix, rational, rounded_complex, Complex, ComplexMatrix, ExactComplex,
+    ExactMatrix, Network, NetworkError,
 };
 
 /// Default tolerance on `σmax(S) ≤ 1`.
@@ -209,28 +212,50 @@ fn dominant_with_error(matrix: &ComplexMatrix) -> Option<(Dominant, f64)> {
     ))
 }
 
-/// Compare σmax with a nonnegative bound by testing bound²I − SᴴS.
+enum GramFactor {
+    PositiveDefinite,
+    Singular,
+    Negative {
+        column: usize,
+        coupled_row: Option<usize>,
+    },
+}
+
+fn shifted_gram(gram: &ExactMatrix, bound: f64) -> ExactMatrix {
+    let mut h = -gram;
+    let square = rational(bound).pow(2);
+    for i in 0..h.nrows() {
+        h[(i, i)].re += &square;
+    }
+    h
+}
+
+/// Factor the lower triangle of bound²I − SᴴS in place. Retain the
+/// eliminated columns so a direction from the Schur complement can be lifted
+/// back to the original coordinates.
+///
 /// A positive pivot leaves a Hermitian Schur complement. A zero pivot is
 /// allowed only if its remaining column is zero (every 2×2 principal minor
 /// of a positive semidefinite matrix must be nonnegative).
-fn compare_sigma(gram: &DMatrix<Complex<BigRational>>, bound: f64) -> Ordering {
-    let n = gram.nrows();
-    let mut h = -gram;
-    let square = rational(bound).pow(2);
-    for i in 0..n {
-        h[(i, i)].re += &square;
-    }
-    let mut order = Ordering::Less;
+fn factor_shifted_gram(h: &mut ExactMatrix) -> GramFactor {
+    let n = h.nrows();
+    let mut factor = GramFactor::PositiveDefinite;
     for k in 0..n {
         let pivot = h[(k, k)].re.clone();
         if pivot.is_negative() {
-            return Ordering::Greater;
+            return GramFactor::Negative {
+                column: k,
+                coupled_row: None,
+            };
         }
         if pivot.is_zero() {
-            if (k + 1..n).any(|i| !h[(i, k)].is_zero()) {
-                return Ordering::Greater;
+            if let Some(i) = (k + 1..n).find(|&i| !h[(i, k)].is_zero()) {
+                return GramFactor::Negative {
+                    column: k,
+                    coupled_row: Some(i),
+                };
             }
-            order = Ordering::Equal;
+            factor = GramFactor::Singular;
             continue;
         }
         for j in k + 1..n {
@@ -244,14 +269,10 @@ fn compare_sigma(gram: &DMatrix<Complex<BigRational>>, bound: f64) -> Ordering {
             }
         }
     }
-    order
+    factor
 }
 
-/// Find the least representable upper bound. Try the estimate and its error
-/// interval first, then bisect representable values. The exact comparisons
-/// keep the bracket valid even if the initial interval was too narrow.
-fn resolved_sigma(matrix: &ComplexMatrix, estimate: f64, error: f64, threshold: f64) -> f64 {
-    let s = exact_matrix(matrix);
+fn exact_gram(s: &ExactMatrix) -> ExactMatrix {
     // Each scattering row contributes an outer product. The semidefinite
     // test uses only its lower triangle, including for sparse ideal networks.
     let n = s.nrows();
@@ -269,6 +290,13 @@ fn resolved_sigma(matrix: &ComplexMatrix, estimate: f64, error: f64, threshold: 
             }
         }
     }
+    gram
+}
+
+/// Find the least representable upper bound. Try the estimate and its error
+/// interval first, then bisect representable values. The exact comparisons
+/// keep the bracket valid even if the initial interval was too narrow.
+fn resolved_sigma(gram: &ExactMatrix, estimate: f64, error: f64, threshold: f64) -> f64 {
     // Nonnegative f64 bit patterns are ordered by value.
     let mut low = 0u64;
     let mut high = f64::INFINITY.to_bits();
@@ -286,13 +314,90 @@ fn resolved_sigma(matrix: &ComplexMatrix, estimate: f64, error: f64, threshold: 
             .find(|&bits| low < bits && bits < high)
             .unwrap_or_else(|| low + (high - low) / 2);
         let value = f64::from_bits(probe);
-        match compare_sigma(&gram, value) {
-            Ordering::Greater => low = probe,
-            Ordering::Equal => return value,
-            Ordering::Less => high = probe,
+        match factor_shifted_gram(&mut shifted_gram(gram, value)) {
+            GramFactor::Negative { .. } => low = probe,
+            GramFactor::Singular => return value,
+            GramFactor::PositiveDefinite => high = probe,
         }
     }
     f64::from_bits(high)
+}
+
+/// Recover an excitation with gain above the bound from the same factorization
+/// that proves the violation.
+fn excitation_above(gram: &ExactMatrix, bound: f64) -> Option<DVector<Complex<f64>>> {
+    let mut h = shifted_gram(gram, bound);
+    let GramFactor::Negative {
+        column: k,
+        coupled_row,
+    } = factor_shifted_gram(&mut h)
+    else {
+        return None;
+    };
+    let mut input = DVector::from_element(h.nrows(), ExactComplex::zero());
+    input[k].re = rational(1.0);
+    if let Some(i) = coupled_row {
+        // The diagonal at k is zero. Choose the phase opposite to Hᵢₖ and
+        // cap the step so the cross term outweighs the diagonal at i.
+        let coupling = &h[(i, k)];
+        let scale = h[(i, i)].re.abs() + coupling.re.abs() + coupling.im.abs();
+        input[i] = -coupling / scale;
+    }
+    // Cancel the contributions of the earlier positive pivots by solving
+    // the corresponding rows of Lᴴ x = y backwards.
+    for j in (0..k).rev() {
+        let diagonal = &h[(j, j)].re;
+        if diagonal.is_positive() {
+            let sum = (j + 1..input.len())
+                .map(|i| h[(i, j)].conj() * &input[i])
+                .sum::<ExactComplex>();
+            input[j] = -sum / diagonal;
+        }
+    }
+    // Fix the phase and scale by a largest entry before rounding.
+    let reference = input.iter().rev().max_by_key(|entry| entry.norm_sqr())?;
+    let mut rounded = input.map(|entry| rounded_complex(&(entry / reference)));
+    let norm = rounded.norm();
+    rounded.unscale_mut(norm);
+    Some(rounded)
+}
+
+fn resolved_witness(
+    s: &ExactMatrix,
+    gram: &ExactMatrix,
+    mut dominant: Dominant,
+    threshold: f64,
+) -> Option<Dominant> {
+    let floor = dominant.sigma.next_down();
+    let bounds = std::iter::once(floor).chain((floor > threshold).then_some(threshold));
+    let original = DVector::from_iterator(dominant.input.len(), dominant.input.iter().copied());
+    for bound in bounds {
+        let square = rational(bound).pow(2);
+        let verify = |input: &DVector<Complex<f64>>| {
+            let input = input.map(exact_complex);
+            let output = s * &input;
+            let power = |waves: &DVector<ExactComplex>| {
+                waves.iter().map(Complex::norm_sqr).sum::<BigRational>()
+            };
+            (power(&output) > &square * power(&input)).then_some(output)
+        };
+        if verify(&original).is_some() {
+            return Some(dominant);
+        }
+        if let Some(input) = excitation_above(gram, bound) {
+            if let Some(output) = verify(&input) {
+                // Scale before rounding to keep the outgoing direction finite.
+                let scale = rational(bound);
+                let mut output = output.map(|entry| rounded_complex(&(entry / &scale)));
+                let norm = output.norm();
+                output.unscale_mut(norm);
+                dominant.input = input.as_slice().to_vec();
+                dominant.output = output.as_slice().to_vec();
+                return Some(dominant);
+            }
+        }
+    }
+    None
 }
 
 /// A run of consecutive violating samples.
@@ -323,7 +428,9 @@ pub struct Passivity {
     /// Number of samples whose singular values could not be computed.
     pub undetermined_samples: usize,
     /// Frequency and singular vectors of the violating sample with the largest
-    /// `σmax`.
+    /// `σmax`. Near the threshold the reported input is a verified violating
+    /// excitation. This field is `None` if no sample violates or the excitation
+    /// could not be represented with enough precision to verify it.
     pub worst: Option<(f64, Dominant)>,
     /// Total number of violating runs, including omitted runs.
     pub total_intervals: usize,
@@ -371,11 +478,17 @@ pub fn passivity_with_limit(
             in_run = false;
             continue;
         };
-        if (dominant.sigma - threshold).abs() <= error {
-            dominant.sigma = resolved_sigma(matrix, dominant.sigma, error, threshold);
+        let exact = ((dominant.sigma - threshold).abs() <= error).then(|| {
+            let s = exact_matrix(matrix);
+            let gram = exact_gram(&s);
+            (s, gram)
+        });
+        if let Some((_, gram)) = &exact {
+            dominant.sigma = resolved_sigma(gram, dominant.sigma, error, threshold);
         }
         let sigma = dominant.sigma;
-        if report.max_sigma.is_none_or(|(max, _)| sigma > max) {
+        let new_max = report.max_sigma.is_none_or(|(max, _)| sigma > max);
+        if new_max {
             report.max_sigma = Some((sigma, hertz));
         }
         if sigma <= threshold {
@@ -404,12 +517,12 @@ pub fn passivity_with_limit(
             }
         }
         in_run = true;
-        if report
-            .worst
-            .as_ref()
-            .is_none_or(|(_, worst)| sigma > worst.sigma)
-        {
-            report.worst = Some((hertz, dominant));
+        if new_max {
+            let witness = match &exact {
+                Some((s, gram)) => resolved_witness(s, gram, dominant, threshold),
+                None => Some(dominant),
+            };
+            report.worst = witness.map(|witness| (hertz, witness));
         }
     }
     Ok(report)
@@ -420,7 +533,7 @@ pub fn passivity_with_limit(
 pub struct Asymmetry {
     /// Frequency in hertz.
     pub frequency_hz: f64,
-    /// `|S[(i, j)] − S[(j, i)]|`.
+    /// `|S[(i, j)] − S[(j, i)]|`, rounded to preserve comparison with the tolerance.
     pub magnitude: f64,
     /// The 0-based ports `(i, j)`, `i < j`.
     pub ports: (usize, usize),
@@ -453,6 +566,22 @@ pub fn reciprocity(network: &Network, tolerance: f64) -> Result<Reciprocity, Inv
     reciprocity_with_limit(network, tolerance, DEFAULT_MAX_VIOLATIONS)
 }
 
+fn asymmetry_magnitude(forward: Complex<f64>, reverse: Complex<f64>, tolerance: f64) -> f64 {
+    let magnitude = (forward - reverse).norm();
+    // Account for the subtraction, hypot and subnormal rounding. Identical
+    // entries need no exact calculation, even at a tolerance of zero.
+    let error = 4.0 * f64::EPSILON * magnitude + 4.0 * f64::from_bits(1);
+    if forward == reverse || !magnitude.is_finite() || (magnitude - tolerance).abs() > error {
+        return magnitude;
+    }
+    let square = (exact_complex(forward) - exact_complex(reverse)).norm_sqr();
+    match square.cmp(&rational(tolerance).pow(2)) {
+        Ordering::Less => magnitude.min(tolerance.next_down()),
+        Ordering::Equal => tolerance,
+        Ordering::Greater => magnitude.max(tolerance.next_up()),
+    }
+}
+
 /// As [`reciprocity`], with an explicit limit on the number of stored samples.
 /// The total and the worst asymmetry cover the entire sweep at any limit.
 pub fn reciprocity_with_limit(
@@ -468,7 +597,7 @@ pub fn reciprocity_with_limit(
         let mut sample: Option<Asymmetry> = None;
         for i in 0..s.nrows() {
             for j in i + 1..s.ncols() {
-                let magnitude = (s[(i, j)] - s[(j, i)]).norm();
+                let magnitude = asymmetry_magnitude(s[(i, j)], s[(j, i)], tolerance);
                 if sample.is_none_or(|a| magnitude > a.magnitude) {
                     sample = Some(Asymmetry {
                         frequency_hz,
@@ -572,8 +701,10 @@ pub fn two_port_figures(s: &ComplexMatrix) -> Result<TwoPortFigures, NetworkErro
     let determinant_scale = reflections.norm() + p;
     let scale = 1.0 + s11.norm_sqr() + s22.norm_sqr() + determinant_scale.powi(2) + 2.0 * p;
     let u_numerator = (s21 - s12).norm_sqr();
+    let forward_power = s21.norm_sqr();
     let sensitive = !scale.is_finite()
         || !u_numerator.is_finite()
+        || (!forward_power.is_normal() && !s21.is_zero())
         || delta.norm() < loss * determinant_scale
         || a.abs() <= loss
         || d.abs() <= loss
@@ -581,52 +712,71 @@ pub fn two_port_figures(s: &ComplexMatrix) -> Result<TwoPortFigures, NetworkErro
         || (d - source).abs() <= loss * scale
         || (b - 2.0 * p).abs() <= loss * scale
         || u_denominator.abs() <= loss * scale;
-    let (mu, mu_prime, delta_magnitude, b, discriminant, u) =
-        if sensitive && s.iter().all(|v| v.is_finite()) {
-            let exact = exact_matrix(s);
-            let (x, y, z, w) = (
-                &exact[(0, 0)],
-                &exact[(0, 1)],
-                &exact[(1, 0)],
-                &exact[(1, 1)],
-            );
-            let product = y * z;
-            let determinant = x * w - &product;
-            let a = rational(1.0) - x.norm_sqr();
-            let d = rational(1.0) - w.norm_sqr();
-            let b = &a + &d - rational(1.0) + determinant.norm_sqr();
-            let discriminant = b.pow(2) - rational(4.0) * product.norm_sqr();
-            let u_denominator = &b - rational(2.0) * (z * y.conj()).re;
-            let u_numerator = (z - y).norm_sqr();
-            let u = if u_denominator.is_zero() {
-                if u_numerator.is_zero() {
-                    f64::NAN
-                } else {
-                    f64::INFINITY
-                }
+    let (mu, mu_prime, delta_magnitude, b, mag, u) = if sensitive && s.iter().all(|v| v.is_finite())
+    {
+        let exact = exact_matrix(s);
+        let (x, y, z, w) = (
+            &exact[(0, 0)],
+            &exact[(0, 1)],
+            &exact[(1, 0)],
+            &exact[(1, 1)],
+        );
+        let product = y * z;
+        let determinant = x * w - &product;
+        let a = rational(1.0) - x.norm_sqr();
+        let d = rational(1.0) - w.norm_sqr();
+        let b = &a + &d - rational(1.0) + determinant.norm_sqr();
+        let u_denominator = &b - rational(2.0) * (z * y.conj()).re;
+        let u_numerator = (z - y).norm_sqr();
+        let u = if u_denominator.is_zero() {
+            if u_numerator.is_zero() {
+                f64::NAN
             } else {
-                (u_numerator / u_denominator).to_f64().unwrap()
-            };
-            (
-                exact_mu(&a, &(w - &determinant * x.conj()), &product),
-                exact_mu(&d, &(x - &determinant * w.conj()), &product),
-                rounded_complex(&determinant).norm(),
-                b.to_f64().unwrap_or(f64::NAN),
-                discriminant.to_f64().unwrap_or(f64::NAN),
-                u,
-            )
+                f64::INFINITY
+            }
         } else {
-            (
-                a / load,
-                d / source,
-                delta.norm(),
-                b,
-                (b - 2.0 * p) * (b + 2.0 * p),
-                u_numerator / u_denominator,
-            )
+            (u_numerator / u_denominator).to_f64().unwrap()
         };
+        let mu = exact_mu(&a, &(w - &determinant * x.conj()), &product);
+        let mag = (mu > 1.0).then(|| {
+            let square = b.pow(2);
+            let discriminant = &square - rational(4.0) * product.norm_sqr();
+            if !b.is_positive() || discriminant.is_negative() {
+                return f64::NAN;
+            }
+            // The normalized square root is in [0, 1]. Keep the forward
+            // power and B exact until after the division.
+            let root = (discriminant / square).to_f64().unwrap().sqrt();
+            let denominator = &b * rational(0.5 * (1.0 + root));
+            (z.norm_sqr() / denominator).to_f64().unwrap()
+        });
+        (
+            mu,
+            exact_mu(&d, &(x - &determinant * w.conj()), &product),
+            rounded_complex(&determinant).norm(),
+            b.to_f64().unwrap_or(f64::NAN),
+            mag,
+            u,
+        )
+    } else {
+        let mu = a / load;
+        let mag = (mu > 1.0).then(|| {
+            // Normalize the discriminant by B² before taking the root.
+            // The factor on B stays in [1/2, 1] for a stable device.
+            let twice_p = 2.0 * p;
+            let root = (((b - twice_p) / b) * (1.0 + twice_p / b)).sqrt();
+            forward_power / (b * (0.5 * (1.0 + root)))
+        });
+        (
+            mu,
+            d / source,
+            delta.norm(),
+            b,
+            mag,
+            u_numerator / u_denominator,
+        )
+    };
     let unconditionally_stable = mu > 1.0;
-    let mag = unconditionally_stable.then(|| 2.0 * s21.norm_sqr() / (b + discriminant.sqrt()));
     Ok(TwoPortFigures {
         k: b / (2.0 * p),
         delta_magnitude,

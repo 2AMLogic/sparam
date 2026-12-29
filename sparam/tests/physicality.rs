@@ -135,6 +135,8 @@ fn strict_passivity_detects_a_sub_ulp_complex_gain_excess() {
     let report = passivity(&sweep(&[50.0; 2], vec![s]), 0.0).unwrap();
     assert!(!report.passive);
     assert_eq!(report.max_sigma, Some((1.0_f64.next_up(), 1e9)));
+    let input = report.worst.unwrap().1.input;
+    assert!(input[0].re > 0.0 && input[1].im < 0.0);
 }
 
 #[test]
@@ -212,6 +214,26 @@ fn worst_excitation_resolves_close_but_distinct_gains() {
     let gain = (s * input).norm();
     assert!(gain > 1.0 + DEFAULT_PASSIVITY_TOLERANCE);
     assert!((gain - worst.sigma).abs() <= f64::EPSILON * high);
+}
+
+#[test]
+fn worst_excitation_resolves_a_coupled_port_direction() {
+    let limit = 1.0 + DEFAULT_PASSIVITY_TOLERANCE;
+    let mut s = ComplexMatrix::zeros(3, 3);
+    s[(0, 0)] = c(limit, 0.0);
+    // The lower block has gain |limit + j·2⁻²⁶| along (0, 1, 1)/√2.
+    // Its first Schur pivot is positive, so the witness must back-substitute.
+    s.view_mut((1, 1), (2, 2))
+        .fill(c(limit / 2.0, 2.0_f64.powi(-27)));
+    let report = passivity(&sweep(&[50.0; 3], vec![s]), DEFAULT_PASSIVITY_TOLERANCE).unwrap();
+    let (_, worst) = report.worst.unwrap();
+    assert_eq!(worst.sigma, limit.next_up());
+    assert_eq!(worst.input[0], c(0.0, 0.0));
+    let unit = 0.5_f64.sqrt();
+    for wave in &worst.input[1..] {
+        assert!((wave.re - unit).abs() <= 2.0 * f64::EPSILON);
+        assert_eq!(wave.im, 0.0);
+    }
 }
 
 #[test]
@@ -392,6 +414,32 @@ fn nearly_lossless_unilateral_device_has_finite_gain() {
     let gain = ((1.0 - r) * (1.0 + r)).powi(-2);
     close(figures.mag.unwrap(), gain);
     close(figures.u, gain);
+}
+
+fn assert_unilateral_gain(reflection: f64, forward: f64, expected: f64) {
+    let s = matrix(
+        2,
+        &[reflection, 0.0, forward, reflection].map(Complex::from),
+    );
+    let figures = two_port_figures(&s).unwrap();
+    assert!(figures.unconditionally_stable);
+    let gain = figures.mag.unwrap();
+    assert!(gain.is_finite() && gain > 0.0, "MAG was {gain:e}");
+    assert!((gain / expected - 1.0).abs() <= 2.0 * f64::EPSILON);
+    assert!((gain / figures.u - 1.0).abs() <= 2.0 * f64::EPSILON);
+}
+
+#[test]
+fn unilateral_gain_survives_intermediate_overflow() {
+    assert_unilateral_gain(0.0, 1e154, 1e308);
+}
+
+#[test]
+fn unilateral_gain_survives_intermediate_underflow() {
+    let r = 1.0 - 2.0_f64.powi(-52);
+    let forward = 2.0_f64.powi(-540);
+    let ratio = forward / ((1.0 - r) * (1.0 + r));
+    assert_unilateral_gain(r, forward, ratio * ratio);
 }
 
 #[test]

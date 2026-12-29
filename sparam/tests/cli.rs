@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+use num_rational::BigRational;
 use serde_json::{json, Value};
 
 /// Writes a fixture of hertz, real/imaginary, 50 Ω data.
@@ -206,6 +207,51 @@ fn strict_passivity_resolves_both_sides_of_the_tolerance() {
         let json = report(&["check", "--strict=passivity"], &file, status);
         assert_eq!(json["passivity"]["passive"], status == 0);
         assert_eq!(json["passivity"]["max_sigma"]["sigma_max"], expected);
+    }
+}
+
+#[test]
+fn strict_passivity_reports_an_excitation_above_the_limit() {
+    let limit = 1.0 + sparam::checks::DEFAULT_PASSIVITY_TOLERANCE;
+    let imaginary = 2.0_f64.powi(-26);
+    let file = fixture(
+        "threshold-excitation.s2p",
+        &format!("1e9 {limit} 0 0 0 0 0 {limit} {imaginary}\n"),
+    );
+    let json = report(&["check", "--strict=passivity"], &file, 1);
+    let worst = &json["passivity"]["worst_violation"];
+    assert_eq!(worst["sigma_max"], limit.next_up());
+    let input = &worst["input"]["items"];
+    assert_eq!(
+        input,
+        &json!([
+            {"port": 1, "re": 0.0, "im": 0.0},
+            {"port": 2, "re": 1.0, "im": 0.0}
+        ])
+    );
+    // Compute the gain of the reported direction before taking a rounded norm.
+    let rational = |value| BigRational::from_float(value).unwrap();
+    let incident = rational(input[1]["re"].as_f64().unwrap());
+    let reflected_power =
+        (&incident * rational(limit)).pow(2) + (&incident * rational(imaginary)).pow(2);
+    assert!(reflected_power > rational(limit).pow(2));
+}
+
+#[test]
+fn strict_reciprocity_distinguishes_equality_from_a_sub_ulp_excess() {
+    for (imaginary, status) in [(0.0, 0), (1e-15, 1)] {
+        // The earlier pair is exactly at the limit. Both pairs round to the
+        // same norm unless the excess in the second pair is resolved.
+        let file = fixture(
+            "reciprocity-threshold.s3p",
+            &format!("1e9 0 0 1e-6 0 1e-6 {imaginary}\n0 0 0 0 0 0\n0 0 0 0 0 0\n"),
+        );
+        let json = report(&["check", "--strict=reciprocity"], &file, status);
+        let reciprocity = &json["reciprocity"];
+        assert_eq!(reciprocity["reciprocal"], status == 0);
+        assert_eq!(reciprocity["violations"]["total"], status);
+        let expected_ports = if status == 0 { [1, 2] } else { [1, 3] };
+        assert_eq!(reciprocity["worst"]["ports"], json!(expected_ports));
     }
 }
 
