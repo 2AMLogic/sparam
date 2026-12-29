@@ -28,6 +28,7 @@ The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
 | `vecfit` | Stable reciprocal rational admittance fits by vector fitting |
 | `passivity` | Continuous-frequency passivity verification of a fitted model, and repair by residue perturbation |
 | `causality` | Kramers-Kronig residual of sampled data |
+| `trl` | Two-port thru-reflect-line and multiline calibration, fixture de-embedding and line propagation constant |
 | `time_domain` | Unwrapped phase, group delay, windowed impulse and step responses, reflection TDR impedance |
 | `spice` | SPICE subcircuits from verified passive admittance models |
 | `checks` | Passivity and reciprocity of sampled data; two-port `K`, `mu`, `mu'`, `\|Delta\|`, MSG, MAG and Mason's `U` |
@@ -60,7 +61,7 @@ increasing sample frequencies for resonance interpolation.
 
 ### What does not work yet
 
-- No transformer figures or de-embedding (#26).
+- No transformer figures or lumped open/short de-embedding (#26, #30).
 - The command line has no causality report, and its sampled checks say nothing
   about frequencies between samples.
 
@@ -72,6 +73,10 @@ increasing sample frequencies for resonance interpolation.
 - Cascade, series and parallel composition take two-ports only. Operations
   combining two networks need exactly the same frequency list. Use
   `Network::common_axis` and `Network::resample` to align different sweeps.
+- TRL returns the DUT at the fixture ends with the line's real characteristic
+  impedance. Its reflect and line phase estimates resolve sign and phase
+  ambiguities. At each frequency at least one line must have a phase delay
+  distinct from the thru modulo 180°.
 - Mixed-mode conversion takes a four-port with exactly two port pairs (#49).
 - Impulse, step and TDR responses need a uniform grid from DC, or a gap below
   it of a whole number of steps and an explicit request to extrapolate. The TDR
@@ -141,9 +146,11 @@ checked with `ngspice` AC and transient runs, which CI does not run yet (see
 reference renormalization (1 to 4 ports, real references), four-port network
 connections, linear frequency resampling (3 and 4 ports), group delay,
 impulse and step responses, the rational admittance fit, two-port noise
-(renormalization, spot noise figure and cascade) and Touchstone 1.x files. CI
-requires the checks on
-`ubuntu-24.04`. With Python 3.12 or later, from the repository root:
+(renormalization, spot noise figure and cascade) and Touchstone 1.x files.
+They also compare de-embedded DUT scattering and line propagation against
+`TRL` with a flush thru and `NISTMultilineTRL` with a non-zero thru. CI
+requires the checks on `ubuntu-24.04`. With Python 3.12 or later, from the
+repository root:
 
 ```sh
 python3 -m venv target/oracle-venv
