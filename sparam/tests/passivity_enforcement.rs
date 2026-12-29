@@ -7,6 +7,10 @@
 //! verification, against the structure of the model, and against an
 //! independent computation of the S-parameter error.
 
+mod common;
+
+use common::c;
+use common::rational::{complex, model, resonance, TAU};
 use sparam::network::{Complex, ComplexMatrix, Network, NetworkError, YParameters};
 use sparam::passivity::{
     enforce_passivity, verify_passivity, EnforcementError, EnforcementResult, EnforcementSettings,
@@ -14,7 +18,6 @@ use sparam::passivity::{
 };
 use sparam::vecfit::{RationalAdmittance, RealMatrix};
 
-const TAU: f64 = 2.0 * std::f64::consts::PI;
 /// Largest sample frequency of the fixtures, in hertz.
 const F_MAX: f64 = 1.0e10;
 /// Samples per decade of the logarithmic frequency axis, 1 MHz to 10 GHz.
@@ -22,40 +25,6 @@ const SAMPLES_PER_DECADE: usize = 40;
 /// Bound on the S-parameter error of the repaired fixtures.
 const ERROR_BOUND: f64 = 0.01;
 const SETTINGS: EnforcementSettings = EnforcementSettings { max_iterations: 40 };
-
-fn c(re: f64, im: f64) -> Complex<f64> {
-    Complex::new(re, im)
-}
-
-fn square(rows: &[f64]) -> RealMatrix {
-    let ports = if rows.len() == 1 { 1 } else { 2 };
-    RealMatrix::from_row_slice(ports, ports, rows)
-}
-
-fn complex(rows: &[f64], factor: Complex<f64>) -> ComplexMatrix {
-    square(rows).map(|value| factor * value)
-}
-
-fn model(
-    terms: Vec<(Complex<f64>, ComplexMatrix)>,
-    direct: &[f64],
-    proportional: &[f64],
-) -> RationalAdmittance {
-    let (poles, residues) = terms.into_iter().unzip();
-    RationalAdmittance::new(poles, residues, square(direct), square(proportional)).unwrap()
-}
-
-/// The two terms of `weights · 2σs/(s² + 2σs + ω₀²)`, whose real part on the
-/// axis is `weights · u(ω)`, `u = 4σ²ω²/((ω₀² − ω²)² + 4σ²ω²)`, `u(ω₀) = 1`.
-fn resonance(f0: f64, width_hz: f64, weights: &[f64]) -> Vec<(Complex<f64>, ComplexMatrix)> {
-    let (w0, sigma) = (TAU * f0, TAU * width_hz);
-    let pole = c(-sigma, (w0 * w0 - sigma * sigma).sqrt());
-    let factor = pole * (2.0 * sigma) / (pole - pole.conj());
-    vec![
-        (pole, complex(weights, factor)),
-        (pole.conj(), complex(weights, factor.conj())),
-    ]
-}
 
 /// `weights · a/(s + a)`: a real pole whose DC contribution is `weights`.
 fn real_pole(f_pole: f64, weights: &[f64]) -> Vec<(Complex<f64>, ComplexMatrix)> {

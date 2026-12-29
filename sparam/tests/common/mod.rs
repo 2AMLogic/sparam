@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod oracle;
+pub mod rational;
 
 use sparam::network::{Complex, ComplexMatrix};
 
