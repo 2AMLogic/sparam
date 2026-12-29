@@ -277,7 +277,15 @@ fn noise_data_round_trips_in_every_network_format() {
         assert_noise(&file.noise, expected);
         for format in FORMATS {
             for unit in UNITS {
-                let text = write_string(&file, WriteOptions { format, unit }).unwrap();
+                let text = write_string(
+                    &file,
+                    WriteOptions {
+                        format,
+                        unit,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
                 assert_noise(&parse(&text, 2).unwrap().noise, expected);
             }
         }
@@ -293,7 +301,15 @@ fn assert_round_trip(original: &Touchstone, name: &str) {
     for format in FORMATS {
         for unit in UNITS {
             let what = format!("{name} {format:?} {unit:?}");
-            let text = write_string(original, WriteOptions { format, unit }).unwrap();
+            let text = write_string(
+                original,
+                WriteOptions {
+                    format,
+                    unit,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             let back = parse(&text, ports).unwrap_or_else(|e| panic!("{what}: {e}\n{text}"));
             let (a, b) = (&back.network, &original.network);
             assert_eq!(a.sample_count(), b.sample_count(), "{what}");
@@ -367,6 +383,7 @@ fn zero_entries_written_as_db_stay_finite() {
     let options = WriteOptions {
         format: Format::Db,
         unit: FrequencyUnit::Hz,
+        ..Default::default()
     };
     let text = write_string(&data, options).unwrap();
     for token in text.lines().nth(1).unwrap().split_whitespace() {
@@ -384,6 +401,7 @@ fn largest_finite_magnitude_round_trips_in_db() {
     let options = WriteOptions {
         format: Format::Db,
         unit: FrequencyUnit::Hz,
+        ..Default::default()
     };
     let text = write_string(&data, options).unwrap();
     let back = parse(&text, 1).unwrap().network.matrices()[0][(0, 0)];
@@ -399,6 +417,7 @@ fn first_noise_frequency_is_checked_in_hertz_for_every_output_unit() {
         let options = WriteOptions {
             format: Format::Ri,
             unit,
+            ..Default::default()
         };
         file.noise[0].frequency_hz = highest;
         let text = write_string(&file, options).unwrap();
@@ -440,6 +459,7 @@ fn writer_rejects_what_1x_cannot_express() {
     let options = WriteOptions {
         format: Format::Ma,
         unit: FrequencyUnit::Hz,
+        ..Default::default()
     };
     assert!(refused(&huge, options).contains("out of range"));
 }
@@ -530,7 +550,7 @@ fn malformed_input_gives_descriptive_errors() {
         // Unsupported content.
         ("# H RI\n", 2, "H (hybrid)"),
         ("# g\n", 2, "G (hybrid)"),
-        ("[Version] 2.0\n# S\n", 2, "2.x keyword [Version]"),
+        ("# S\n[Version] 2.0\n", 2, "2.x keyword [Version]"),
         ("# S\n[Number of Ports] 2\n", 2, "[Number of Ports]"),
         (
             "# Z R 50 75\n1 0 0 0 0 0 0 0 0\n",

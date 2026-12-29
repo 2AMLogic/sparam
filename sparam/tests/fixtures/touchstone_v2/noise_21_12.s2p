@@ -1,0 +1,16 @@
+! Decibel-angle, column-major two-port with noise; R differs from port 1
+[Version] 2.0
+# GHz S DB R 50
+[Number of Ports] 2
+[Two-Port Data Order] 21_12
+[Number of Frequencies] 2
+[Number of Noise Frequencies] 2
+[Reference] 25 100
+[Network Data]
+1  -20 0    0 90    -40 180   -20 -90
+2  -20 0    0 90    -40 180
+   -20 -90
+[Noise Data]
+0.5  1.25  0    0   12.5
+1.5  2.5   0.5  0   30
+[End]
