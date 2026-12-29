@@ -1282,7 +1282,7 @@ fn rounded_impedance(numerator: ExactComplex, denominator: ExactComplex) -> Opti
 /// N / (A + B √r) for a balanced drive with r = R1/R2. The coefficients
 /// are complex rationals. Keeping the radical symbolic preserves zeros in
 /// either impedance component as well as an exactly open drive.
-fn balanced_impedance(
+pub(crate) fn balanced_impedance(
     numerator: ExactComplex,
     diagonal: ExactComplex,
     cross: ExactComplex,
@@ -1302,12 +1302,30 @@ fn balanced_impedance(
     let factor = numerator / (&diagonal * &diagonal - &cross * &cross * &ratio);
     let a = &factor * diagonal;
     let b = -factor * cross;
-    // Each component is now a + b √r. Bound the irrational square root
+    rounded_surd(&a, &b, &ratio)
+}
+
+/// `p + q √ratio` for complex rationals `p` and `q` and a positive rational
+/// `ratio`, each component rounded once. `None` if it is not finite.
+pub(crate) fn rounded_surd(
+    p: &ExactComplex,
+    q: &ExactComplex,
+    ratio: &BigRational,
+) -> Option<Complex<f64>> {
+    // √(n/d) = √(nd)/d. A rational root leaves a rational sum, which the
+    // interval refinement below could not resolve if it were exactly zero.
+    let radicand = ratio.numer() * ratio.denom();
+    let root = radicand.sqrt();
+    // Each component is a + b √ratio. Bound the irrational square root
     // between adjacent fixed-point values until both endpoints round alike.
     // With b ≠ 0 the exact component cannot tie at a rational midpoint.
     let component = |a: &BigRational, b: &BigRational| {
         if b.is_zero() {
             return a.to_f64().unwrap();
+        }
+        if &root * &root == radicand {
+            let t = BigRational::new(root.clone(), ratio.denom().clone());
+            return (a + b * t).to_f64().unwrap();
         }
         let mut bits = 64usize;
         loop {
@@ -1322,7 +1340,7 @@ fn balanced_impedance(
             bits *= 2;
         }
     };
-    let z = Complex::new(component(&a.re, &b.re), component(&a.im, &b.im));
+    let z = Complex::new(component(&p.re, &q.re), component(&p.im, &q.im));
     z.is_finite().then_some(z)
 }
 
