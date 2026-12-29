@@ -4,8 +4,7 @@
 //! Each output is written in full to a private directory beside its
 //! destination and then renamed into place, so a failed write leaves the
 //! previous files alone. A process killed during publication can leave the
-//! directory's `.sparam-fit.lock` and any staged or backed-up files for
-//! recovery.
+//! output's `.sparam-publish/<filename>` directory for recovery.
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -38,6 +37,10 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
             return (a.dev(), a.ino()) == (b.dev(), b.ino());
         }
     }
+    #[cfg(not(unix))]
+    if let Ok(same) = same_file::is_same_file(a, b) {
+        return same;
+    }
     resolve(a) == resolve(b)
 }
 
@@ -45,67 +48,104 @@ pub fn cannot_write(path: &Path, error: &io::Error) -> String {
     format!("cannot write {}: {error}", path.display())
 }
 
-pub const STAGED_FIRST: &str = "first.new";
-pub const STAGED_SECOND: &str = "second.new";
-const BACKUP_FIRST: &str = "first.old";
+const STAGED: &str = "new";
+const BACKUP: &str = "old";
+const LOCKS: &str = ".sparam-publish";
 
-/// Creating a directory is exclusive, including through another path to the
-/// same parent. The lock also provides private staging on the destination
-/// filesystem, even when the two outputs are on different filesystems.
-pub struct OutputDirectory(pub PathBuf);
+/// One private staging directory per output name. Using the name as a whole
+/// path component preserves the filesystem's case rules and filename limit.
+pub struct OutputLock {
+    target: PathBuf,
+    directory: PathBuf,
+}
 
-impl OutputDirectory {
-    pub fn lock(destination: &Path) -> Result<Self, String> {
-        let path = parent(destination).join(".sparam-fit.lock");
-        let builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt as _;
+impl OutputLock {
+    fn directory(target: &Path) -> io::Result<PathBuf> {
+        let name = target
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing output filename"))?;
+        Ok(parent(target).join(LOCKS).join(name))
+    }
 
-            let mut builder = builder;
-            builder.mode(0o700);
-            builder
-        };
-        builder.create(&path).map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                format!(
-                    "cannot write {}: output directory is locked ({})",
-                    destination.display(),
-                    path.display()
-                )
-            } else {
-                cannot_write(destination, &error)
+    /// The second output can alias the first even if neither file exists yet.
+    pub fn protects(&self, target: &Path) -> bool {
+        Self::directory(target).is_ok_and(|other| same_file(&self.directory, &other))
+    }
+
+    pub fn acquire(target: &Path) -> Result<Self, String> {
+        let directory = Self::directory(target).map_err(|e| cannot_write(target, &e))?;
+        let root = parent(&directory);
+        loop {
+            match fs::create_dir(root) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    match fs::symlink_metadata(root) {
+                        Ok(metadata) if metadata.is_dir() => {}
+                        Ok(_) => {
+                            return Err(format!(
+                                "cannot write {}: {} is not a staging directory",
+                                target.display(),
+                                root.display()
+                            ))
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(cannot_write(target, &e)),
+                    }
+                }
+                Err(e) => return Err(cannot_write(target, &e)),
             }
-        })?;
-        Ok(Self(path))
-    }
-}
-
-/// Lock the directory of each output, once if the two share it.
-pub fn lock_directories(
-    first: &Path,
-    second: Option<&Path>,
-) -> Result<(OutputDirectory, Option<OutputDirectory>), String> {
-    let lock = OutputDirectory::lock(first)?;
-    let other = match second {
-        Some(second) if !same_file(parent(first), parent(second)) => {
-            Some(OutputDirectory::lock(second)?)
+            match create_private_dir(&directory) {
+                Ok(()) => {
+                    return Ok(Self {
+                        target: target.to_owned(),
+                        directory,
+                    })
+                }
+                // The last concurrent publisher can remove the empty root
+                // between the two directory creations.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(format!(
+                        "cannot write {}: output is locked ({})",
+                        target.display(),
+                        directory.display()
+                    ));
+                }
+                Err(e) => {
+                    let _ = fs::remove_dir(root);
+                    return Err(cannot_write(target, &e));
+                }
+            }
         }
-        _ => None,
-    };
-    Ok((lock, other))
-}
+    }
 
-impl Drop for OutputDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(self.0.join(STAGED_FIRST));
-        let _ = fs::remove_file(self.0.join(STAGED_SECOND));
-        // A backup is retained if restoring it failed.
-        let _ = fs::remove_dir(&self.0);
+    pub fn stage(&self, text: &str, permissions: Option<fs::Permissions>) -> Result<(), String> {
+        stage(&self.directory.join(STAGED), text, permissions)
+            .map_err(|e| cannot_write(&self.target, &e))
     }
 }
 
-pub fn stage(path: &Path, text: &str, permissions: Option<fs::Permissions>) -> io::Result<()> {
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path)
+}
+
+impl Drop for OutputLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.directory.join(STAGED));
+        // A backup is retained if restoring it failed. Other outputs may
+        // still have their own staging directories under the shared root.
+        let _ = fs::remove_dir(&self.directory);
+        let _ = fs::remove_dir(parent(&self.directory));
+    }
+}
+
+fn stage(path: &Path, text: &str, permissions: Option<fs::Permissions>) -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -120,13 +160,13 @@ pub fn stage(path: &Path, text: &str, permissions: Option<fs::Permissions>) -> i
 /// An output name held through publication. Vacant names are claimed with
 /// create_new so their distinctness follows the destination filesystem's
 /// naming rules, even when there was no file to compare at preflight.
-pub struct Destination<'a> {
-    pub path: &'a Path,
+pub struct Destination {
+    pub lock: OutputLock,
     pub remove_on_drop: bool,
 }
 
-impl<'a> Destination<'a> {
-    pub fn reserve(path: &'a Path, vacant: bool) -> io::Result<Self> {
+impl Destination {
+    pub fn reserve(lock: OutputLock, vacant: bool) -> io::Result<Self> {
         if vacant {
             let mut options = fs::OpenOptions::new();
             options.write(true).create_new(true);
@@ -135,43 +175,38 @@ impl<'a> Destination<'a> {
                 use std::os::unix::fs::OpenOptionsExt as _;
                 options.mode(0o600);
             }
-            options.open(path)?;
+            options.open(&lock.target)?;
         }
         Ok(Self {
-            path,
+            lock,
             remove_on_drop: vacant,
         })
     }
 }
 
-impl Drop for Destination<'_> {
+impl Drop for Destination {
     fn drop(&mut self) {
         if self.remove_on_drop {
-            let _ = fs::remove_file(self.path);
+            let _ = fs::remove_file(&self.lock.target);
         }
     }
 }
 
-/// Publish the staged files under the directory locks, restoring the first
-/// destination if the second cannot be published.
-pub fn commit(
-    first: &mut Destination<'_>,
-    first_directory: &Path,
-    second: Option<(&mut Destination<'_>, &Path)>,
-) -> Result<(), String> {
-    let backup = first_directory.join(BACKUP_FIRST);
+/// Publish the staged files while holding both output locks. Restore the
+/// first destination if the second cannot be published.
+pub fn commit(first: &mut Destination, second: Option<&mut Destination>) -> Result<(), String> {
+    let backup = first.lock.directory.join(BACKUP);
+    let first_path = &first.lock.target;
     let had_first = !first.remove_on_drop;
     if had_first {
-        fs::rename(first.path, &backup).map_err(|error| cannot_write(first.path, &error))?;
+        fs::rename(first_path, &backup).map_err(|error| cannot_write(first_path, &error))?;
     }
-    let publish = |directory: &Path, name: &str, destination: &Path| {
-        fs::rename(directory.join(name), destination)
-            .map_err(|error| cannot_write(destination, &error))
+    let publish = |output: &OutputLock| {
+        fs::rename(output.directory.join(STAGED), &output.target)
+            .map_err(|error| cannot_write(&output.target, &error))
     };
-    let result = publish(first_directory, STAGED_FIRST, first.path).and_then(|()| match second {
-        Some((second, directory)) => {
-            publish(directory, STAGED_SECOND, second.path).map(|()| second.remove_on_drop = false)
-        }
+    let result = publish(&first.lock).and_then(|()| match second {
+        Some(second) => publish(&second.lock).map(|()| second.remove_on_drop = false),
         None => Ok(()),
     });
     match result {
@@ -184,10 +219,10 @@ pub fn commit(
         }
         Err(mut message) => {
             if had_first {
-                if let Err(error) = fs::rename(&backup, first.path) {
+                if let Err(error) = fs::rename(&backup, first_path) {
                     message.push_str(&format!(
                         "; {} could not be restored: {error}; its contents are in {}",
-                        first.path.display(),
+                        first_path.display(),
                         backup.display()
                     ));
                 }
@@ -207,11 +242,12 @@ mod tests {
             std::env::temp_dir().join(format!("sparam-reservation-test-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
         let deck = directory.join("result.sp");
+        let lock = OutputLock::acquire(&deck).unwrap();
+        let reservation = Destination::reserve(lock, true).unwrap();
         let alias = directory.join(".").join("result.sp");
-        let reservation = Destination::reserve(&deck, true).unwrap();
-        let Err(error) = Destination::reserve(&alias, true) else {
-            panic!("an alias of a reserved name was reserved again");
-        };
+        assert!(reservation.lock.protects(&alias));
+        assert!(OutputLock::acquire(&alias).is_err());
+        let error = fs::File::create_new(&alias).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         drop(reservation);
         assert!(!deck.exists());
@@ -238,12 +274,17 @@ mod tests {
                 fs::write(&report, text).unwrap();
             }
             {
-                let lock = OutputDirectory::lock(&deck).unwrap();
-                let mut deck = Destination::reserve(&deck, old_deck.is_none()).unwrap();
-                let mut report = Destination::reserve(&report, old_report.is_none()).unwrap();
-                stage(&lock.0.join(STAGED_FIRST), "new deck", None).unwrap();
+                let mut deck =
+                    Destination::reserve(OutputLock::acquire(&deck).unwrap(), old_deck.is_none())
+                        .unwrap();
+                let mut report = Destination::reserve(
+                    OutputLock::acquire(&report).unwrap(),
+                    old_report.is_none(),
+                )
+                .unwrap();
+                deck.lock.stage("new deck", None).unwrap();
                 // There is no staged report, so its rename fails.
-                let failure = commit(&mut deck, &lock.0, Some((&mut report, &lock.0))).unwrap_err();
+                let failure = commit(&mut deck, Some(&mut report)).unwrap_err();
                 assert!(failure.contains("fit.json"), "{failure}");
             }
             assert_eq!(fs::read_to_string(&deck).ok().as_deref(), old_deck);

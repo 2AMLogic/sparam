@@ -27,9 +27,7 @@ mod fit;
 #[path = "sparam/publish.rs"]
 mod publish;
 
-use publish::{
-    cannot_write, commit, lock_directories, stage, Destination, STAGED_FIRST, STAGED_SECOND,
-};
+use publish::{cannot_write, commit, Destination, OutputLock};
 
 const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_MAX_POINTS: usize = 1000;
@@ -516,38 +514,57 @@ fn parse_deembed(arguments: &[OsString]) -> Result<Deembed, String> {
 struct OutputFile {
     file: File,
     created: Option<PathBuf>,
+    lock: Option<OutputLock>,
 }
 
 impl OutputFile {
-    fn open(path: &Path) -> io::Result<Self> {
+    fn open(path: &Path, first: Option<&OutputLock>) -> Result<Self, String> {
+        let err = |e| cannot_write(path, &e);
+        // Pipes and devices need no staging. Open the supplied path directly:
+        // an inherited pipe such as /dev/stdout may have no named target.
         match File::options().write(true).open(path) {
-            Ok(file) => {
+            Ok(file) if !file.metadata().map_err(err)?.is_file() => {
                 return Ok(Self {
                     file,
                     created: None,
-                })
+                    lock: None,
+                });
             }
+            Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(err(e)),
         }
 
-        // Exclusive creation tells us which entry we own and can clean up.
-        // Follow a dangling link so cleanup removes its target and preserves the link.
-        let mut target = path.to_owned();
-        for _ in 0..=40 {
-            match target.read_link() {
-                Ok(link) => target.set_file_name(link),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    let file = File::options().write(true).create_new(true).open(&target)?;
-                    return Ok(Self {
-                        file,
-                        created: Some(target),
-                    });
-                }
-                Err(e) => return Err(e),
-            }
+        let target = output_target(path).map_err(err)?;
+        if first.is_some_and(|lock| lock.protects(&target)) {
+            return Err("-o and --json name the same file".into());
         }
-        Err(io::Error::other("too many symbolic links in output path"))
+        // Hold the lock before creating a vacant name, through cleanup or publication.
+        let lock = OutputLock::acquire(&target)?;
+        let (file, created) = match File::options().write(true).open(&target) {
+            Ok(file) => (file, None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let file = File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)
+                    .map_err(err)?;
+                (file, Some(target))
+            }
+            Err(e) => return Err(err(e)),
+        };
+        Ok(Self {
+            file,
+            created,
+            lock: Some(lock),
+        })
+    }
+
+    fn into_destination(mut self) -> Option<Destination> {
+        Some(Destination {
+            lock: self.lock.take()?,
+            remove_on_drop: self.created.take().is_some(),
+        })
     }
 
     fn identity(&self) -> io::Result<Handle> {
@@ -573,6 +590,25 @@ impl OutputFile {
             Ok(Handle::from_path(path)? == self.identity()?)
         }
     }
+}
+
+/// Follow the final link even when its target has yet to be created. A run
+/// through the link must acquire the same lock as a run naming its target.
+fn output_target(path: &Path) -> io::Result<PathBuf> {
+    let mut target = path.to_owned();
+    for _ in 0..=40 {
+        match target.canonicalize() {
+            Ok(existing) => return Ok(existing),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        match target.read_link() {
+            Ok(link) => target.set_file_name(link),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(target),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("too many symbolic links in output path"))
 }
 
 impl Drop for OutputFile {
@@ -624,87 +660,46 @@ fn write_outputs(options: &Deembed, network: &str, report: &str) -> Result<(), S
         Some((options.output.as_path(), network)),
         options.json.as_deref().map(|path| (path, report)),
     ];
-    let mut outputs = Vec::new();
+    let mut outputs: Vec<(&Path, &str, OutputFile)> = Vec::new();
     for (path, text) in requested.into_iter().flatten() {
-        let open = || -> io::Result<_> {
-            let output = OutputFile::open(path)?;
-            let identity = output.identity()?;
-            Ok((output, identity))
-        };
-        let (output, identity) = open().map_err(|e| cannot_write(path, &e))?;
-        outputs.push((path, text, output, identity));
+        let first_lock = outputs
+            .first()
+            .and_then(|(_, _, first)| first.lock.as_ref());
+        let output = OutputFile::open(path, first_lock)?;
+        outputs.push((path, text, output));
     }
-    if let [(.., first), (.., second)] = &outputs[..] {
+    if let [(a, _, first), (b, _, second)] = &outputs[..] {
+        let first = first.identity().map_err(|e| cannot_write(a, &e))?;
+        let second = second.identity().map_err(|e| cannot_write(b, &e))?;
         if first == second {
             return Err("-o and --json name the same file".into());
         }
     }
 
-    let mut files = Vec::new();
-    let mut streams = Vec::new();
-    for (path, text, output, _) in outputs {
-        let metadata = output.file.metadata().map_err(|e| cannot_write(path, &e))?;
-        if metadata.is_file() {
-            // Replace what a symbolic link leads to, not the link.
-            let target = path.canonicalize().map_err(|e| cannot_write(path, &e))?;
+    for (path, text, output) in &outputs {
+        if let Some(lock) = &output.lock {
+            let metadata = output.file.metadata().map_err(|e| cannot_write(path, &e))?;
             let permissions = output.created.is_none().then(|| metadata.permissions());
-            files.push((target, text, output, permissions));
-        } else {
-            streams.push((path, text, output));
+            lock.stage(text, permissions)?;
+        }
+    }
+    for (path, text, output) in &mut outputs {
+        if output.lock.is_none() {
+            output
+                .file
+                .write_all(text.as_bytes())
+                .map_err(|e| cannot_write(path, &e))?;
         }
     }
 
-    let locks = match files.first() {
-        Some((first, ..)) => Some(lock_directories(
-            first,
-            files.get(1).map(|(second, ..)| second.as_path()),
-        )?),
-        None => None,
-    };
-    let directories = locks.as_ref().map(|(first, other)| {
-        let first = first.0.as_path();
-        [
-            first,
-            other.as_ref().map_or(first, |other| other.0.as_path()),
-        ]
-    });
-    if let Some(directories) = directories {
-        for (((target, text, _, permissions), directory), name) in files
-            .iter()
-            .zip(directories)
-            .zip([STAGED_FIRST, STAGED_SECOND])
-        {
-            stage(&directory.join(name), text, permissions.clone())
-                .map_err(|e| cannot_write(target, &e))?;
-        }
-    }
-    for (path, text, mut output) in streams {
-        output
-            .file
-            .write_all(text.as_bytes())
-            .map_err(|e| cannot_write(path, &e))?;
-    }
-    let Some(directories) = directories else {
-        return Ok(());
-    };
-
-    // Hand cleanup of new names to the publication, and close the handles
-    // before renaming over them.
-    let targets: Vec<_> = files
+    // Close handles before renaming, keeping each lock and its cleanup duty.
+    let mut destinations = outputs
         .into_iter()
-        .map(|(target, _, mut output, _)| (target, output.created.take().is_some()))
-        .collect();
-    let mut destinations: Vec<Destination<'_>> = targets
-        .iter()
-        .map(|(path, remove_on_drop)| Destination {
-            path,
-            remove_on_drop: *remove_on_drop,
-        })
-        .collect();
-    let mut destinations = destinations.iter_mut();
-    let first = destinations.next().expect("a directory was locked");
-    let second = destinations.next().map(|second| (second, directories[1]));
-    commit(first, directories[0], second)
+        .filter_map(|(_, _, file)| file.into_destination());
+    if let Some(mut first) = destinations.next() {
+        commit(&mut first, destinations.next().as_mut())?;
+    }
+    Ok(())
 }
 
 fn usage_error(message: &str) -> ExitCode {
