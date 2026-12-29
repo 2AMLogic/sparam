@@ -6,7 +6,9 @@ conversions, rational admittance and scattering fits, continuous-frequency
 passivity verification, SPICE subcircuits for verified passive admittance and
 scattering models, sampled passivity, reciprocity and causality checks, and
 two-port stability and inductor figures. The `sparam check` and
-`sparam inductor` commands report JSON. Nothing is released.
+`sparam inductor` commands report JSON; `sparam fit <in.sNp> -o <out.sp>
+--report <fit.json>` writes a passive SPICE subcircuit fitted to the file, with
+an error report. Nothing is released.
 
 See the [workspace README](../README.md) for the status, limits, an example and
 the plan.

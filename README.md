@@ -7,14 +7,16 @@ Touchstone (`.sNp`) S-parameter networks.
 files, convert and combine networks, fit and verify rational scattering and
 admittance models, emit verified passive models of either kind as SPICE
 subcircuits, check sampled data for passivity, reciprocity and causality, and
-report two-port stability and inductor figures as JSON.
+report two-port stability and inductor figures as JSON. `sparam fit` turns a
+Touchstone file into a passive SPICE subcircuit.
 
 ## Status
 
 ### What works
 
 The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
-[command line](#command-line) reports the `checks` and `passives` results.
+[command line](#command-line) reports the `checks` and `passives` results and
+runs the fit-to-SPICE chain.
 
 | Module | Provides |
 |---|---|
@@ -39,6 +41,7 @@ The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
 ```sh
 cargo run -p sparam -- check amplifier.s2p
 cargo run -p sparam -- inductor spiral.s2p --mode diff
+cargo run -p sparam -- fit spiral.s2p -o spiral.sp --report spiral.json
 ```
 
 `check` reports passivity, reciprocity and, for a two-port, stability and gain.
@@ -52,6 +55,19 @@ selects one. Unreadable input exits with status 2. `sparam --help` lists the
 options; the [`checks`](sparam/src/checks.rs) and
 [`passives`](sparam/src/passives.rs) module documentation states the formulas
 and how undefined values are reported.
+
+`fit` reads the file with its per-port references, fits a reciprocal admittance
+model, enforces passivity and writes a `.SUBCKT` (pins `p1` … `pN` `ref`) and a
+JSON report with its own `schema_version` 1: the fit order, references,
+passivity verdict, enforcement iterations, and the RMS and maximum error of the
+emitted circuit in linear S, dB and degrees. The order is searched
+deterministically, or set with `--real-poles` and `--pole-pairs`. Both files are
+written only if the RMS `|S_model - S_sample|` is at most 0.01; otherwise the
+command exits nonzero and leaves both paths as they were. The
+[`fit` module documentation](sparam/src/bin/sparam/fit.rs) defines the search
+and the metrics. The input must have an admittance matrix at every sample and be
+reciprocal. Data that needs a negative direct or proportional term, or a
+negative capacitor, is refused.
 
 The library's sampled passivity and reciprocity reports retain the first 20
 violating intervals and samples, respectively. `passivity_with_limit` and
