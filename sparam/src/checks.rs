@@ -13,9 +13,9 @@
 //! the real matrix `[[X, −Y], [Y, X]]`, each appearing twice, and it is that
 //! matrix whose Gram matrix `MᵀM` is diagonalized (its eigenvalues are `σ²`;
 //! nalgebra's `SVD` returns wrong factors for some rank-deficient matrices). A
-//! sample whose decomposition does not converge, or does not reproduce the
-//! Gram matrix, is *undetermined*: it is counted apart and the data is not
-//! reported as passive.
+//! sample whose decomposition does not converge, does not reproduce the
+//! Gram matrix, or gives an excitation that misses the reported gain is
+//! *undetermined*: it is counted apart and the data is not reported as passive.
 //!
 //! # Reciprocity
 //!
@@ -36,7 +36,10 @@
 //! U   = |S21 − S12|² / (B − 2·Re(S21·S12*))               (Mason)
 //! ```
 //!
-//! The two-port is unconditionally stable iff `μ > 1`. Gains are linear power
+//! The two-port is unconditionally stable iff `μ > 1`. Near the boundary the
+//! comparison uses the exact binary inputs. A strictly stable value that
+//! would round to one is reported as the next representable value above one.
+//! Gains are linear power
 //! ratios, not dB. `MAG` is defined only when unconditionally stable; otherwise
 //! it is `None` and `MSG` is the usual figure of merit. The forms of `MAG` and
 //! `U` above stay finite for a unilateral device (`S12 = 0`), where both equal
@@ -54,9 +57,14 @@
 //!   Circuit Theory*, vol. 1, no. 2, pp. 20–25, 1954.
 //! * D. M. Pozar, *Microwave Engineering*, 4th ed. Wiley, 2012, §4.3, ch. 12.
 
+use libm::{frexp, scalbn};
 use nalgebra::{DMatrix, SymmetricEigen};
+use num_rational::BigRational;
+use num_traits::{Signed, ToPrimitive, Zero};
 
-use crate::network::{Complex, ComplexMatrix, Network, NetworkError};
+use crate::network::{
+    exact_matrix, rational, rounded_complex, Complex, ComplexMatrix, Network, NetworkError,
+};
 
 /// Default tolerance on `σmax(S) ≤ 1`.
 pub const DEFAULT_PASSIVITY_TOLERANCE: f64 = 1e-8;
@@ -64,9 +72,25 @@ pub const DEFAULT_PASSIVITY_TOLERANCE: f64 = 1e-8;
 /// Default tolerance on `max |S − Sᵀ|`.
 pub const DEFAULT_RECIPROCITY_TOLERANCE: f64 = 1e-6;
 
-/// Singular values within this relative distance of the largest are treated as
-/// repetitions of it when the singular vectors are chosen.
-const REPEATED: f64 = 1e-9;
+/// A check tolerance must be finite and nonnegative.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InvalidTolerance(pub f64);
+
+impl std::fmt::Display for InvalidTolerance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "expected a finite nonnegative tolerance, got {}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidTolerance {}
+
+fn validate_tolerance(tolerance: f64) -> Result<(), InvalidTolerance> {
+    if tolerance.is_finite() && tolerance >= 0.0 {
+        Ok(())
+    } else {
+        Err(InvalidTolerance(tolerance))
+    }
+}
 
 /// The largest singular value of a matrix and one pair of its singular vectors,
 /// `S·input = sigma·output`.
@@ -102,10 +126,11 @@ pub fn dominant_singular(matrix: &ComplexMatrix) -> Option<Dominant> {
             (false, true) => value.im,
         }
     });
-    // Scaling keeps the Gram matrix finite; its eigenvalues are σ²/scale².
+    // Scale by a power of two to avoid introducing a gap between equal
+    // singular values. The Gram eigenvalues are σ²/scale².
     let scale = match real.amax() {
         0.0 => 1.0,
-        peak => peak,
+        peak => scalbn(1.0, frexp(peak).1 - 1),
     };
     let scaled = real / scale;
     let gram = scaled.transpose() * &scaled;
@@ -113,16 +138,21 @@ pub fn dominant_singular(matrix: &ComplexMatrix) -> Option<Dominant> {
     let vectors = &eigen.eigenvectors;
     let rebuilt = vectors * DMatrix::from_diagonal(&eigen.eigenvalues) * vectors.transpose();
     let square = eigen.eigenvalues.iter().copied().fold(0.0, f64::max);
-    let sigma = square.sqrt() * scale;
-    if !sigma.is_finite() || (rebuilt - &gram).amax() > 1e-10 * gram.amax() {
+    let scaled_sigma = square.sqrt();
+    let sigma = scaled_sigma * scale;
+    let residual = rebuilt - &gram;
+    if !sigma.is_finite() || residual.amax() > 1e-10 * gram.amax() {
         return None;
     }
 
+    // Allow for the reconstruction error of both eigenvalues and rounding
+    // in the Gram matrix itself.
+    let gap = 2.0 * residual.norm() + f64::EPSILON * square;
     // The projector onto the dominant right singular subspace. Each complex
     // dimension appears twice in the real matrix, hence the half.
     let mut projector = ComplexMatrix::zeros(n, n);
     for (k, &value) in eigen.eigenvalues.iter().enumerate() {
-        if value >= square * (1.0 - 2.0 * REPEATED) {
+        if square - value <= gap {
             let w: Vec<_> = (0..n)
                 .map(|i| Complex::new(vectors[(i, k)], vectors[(i + n, k)]))
                 .collect();
@@ -134,14 +164,19 @@ pub fn dominant_singular(matrix: &ComplexMatrix) -> Option<Dominant> {
         }
     }
     let largest = (0..n).map(|i| projector[(i, i)].re).fold(0.0, f64::max);
-    let port = (0..n).find(|&i| projector[(i, i)].re >= largest - REPEATED)?;
+    let roundoff = 8.0 * n as f64 * f64::EPSILON;
+    let port = (0..n).find(|&i| projector[(i, i)].re >= largest - roundoff)?;
     let mut input = projector.column(port).into_owned();
+    input[port].im = 0.0;
     let norm = input.norm();
     input.unscale_mut(norm);
-    input[port].im = 0.0;
-    let mut output = matrix * &input;
-    if sigma > 0.0 {
-        output.unscale_mut(sigma);
+    let mut output = matrix.unscale(scale) * &input;
+    let gain = output.norm();
+    if (gain - scaled_sigma).abs() > roundoff * scaled_sigma {
+        return None;
+    }
+    if gain > 0.0 {
+        output.unscale_mut(gain);
     }
     Some(Dominant {
         sigma,
@@ -185,7 +220,9 @@ pub struct Passivity {
 }
 
 /// Checks `σmax(S) ≤ 1 + tolerance` at every sample.
-pub fn passivity(network: &Network, tolerance: f64) -> Passivity {
+/// Returns [`InvalidTolerance`] for a negative or nonfinite tolerance.
+pub fn passivity(network: &Network, tolerance: f64) -> Result<Passivity, InvalidTolerance> {
+    validate_tolerance(tolerance)?;
     let mut report = Passivity {
         passive: true,
         max_sigma: None,
@@ -238,7 +275,7 @@ pub fn passivity(network: &Network, tolerance: f64) -> Passivity {
             report.worst = Some((hertz, dominant));
         }
     }
-    report
+    Ok(report)
 }
 
 /// The most asymmetric port pair of one sample.
@@ -264,7 +301,9 @@ pub struct Reciprocity {
 }
 
 /// Checks `max |S − Sᵀ| ≤ tolerance` at every sample.
-pub fn reciprocity(network: &Network, tolerance: f64) -> Reciprocity {
+/// Returns [`InvalidTolerance`] for a negative or nonfinite tolerance.
+pub fn reciprocity(network: &Network, tolerance: f64) -> Result<Reciprocity, InvalidTolerance> {
+    validate_tolerance(tolerance)?;
     let mut worst: Option<Asymmetry> = None;
     let mut violations = Vec::new();
     for (&frequency_hz, s) in network.frequencies().iter().zip(network.matrices()) {
@@ -289,11 +328,11 @@ pub fn reciprocity(network: &Network, tolerance: f64) -> Reciprocity {
             worst = Some(sample);
         }
     }
-    Reciprocity {
+    Ok(Reciprocity {
         reciprocal: violations.is_empty(),
         worst,
         violations,
-    }
+    })
 }
 
 /// Stability and gain figures of one two-port sample; see the module
@@ -319,6 +358,31 @@ pub struct TwoPortFigures {
     pub u: f64,
 }
 
+/// Compare a with |c| + |p| before rounding the two square roots. For
+/// positive a, squaring twice gives a strict inequality exactly when
+/// a² − |c|² − |p|² is positive and its square exceeds 4|c|²|p|².
+fn exact_mu(a: &BigRational, c: &Complex<BigRational>, p: &Complex<BigRational>) -> f64 {
+    let mu =
+        a.to_f64().unwrap_or(f64::NAN) / (rounded_complex(c).norm() + rounded_complex(p).norm());
+    if !a.is_positive() || !mu.is_finite() {
+        return mu;
+    }
+    let c2 = c.norm_sqr();
+    let p2 = p.norm_sqr();
+    let difference = a * a - &c2 - &p2;
+    if difference.is_negative() {
+        return mu.min(1.0);
+    }
+    let margin = difference.pow(2) - rational(4.0) * c2 * p2;
+    if margin.is_positive() {
+        mu.max(1.0_f64.next_up())
+    } else if margin.is_zero() {
+        1.0
+    } else {
+        mu.min(1.0)
+    }
+}
+
 /// The figures of one 2×2 scattering matrix with real references.
 pub fn two_port_figures(s: &ComplexMatrix) -> Result<TwoPortFigures, NetworkError> {
     if s.nrows() != 2 || s.ncols() != 2 {
@@ -328,17 +392,61 @@ pub fn two_port_figures(s: &ComplexMatrix) -> Result<TwoPortFigures, NetworkErro
         });
     }
     let (s11, s12, s21, s22) = (s[(0, 0)], s[(0, 1)], s[(1, 0)], s[(1, 1)]);
-    let delta = s11 * s22 - s12 * s21;
-    let p = s12.norm() * s21.norm();
-    let b = 1.0 - s11.norm_sqr() - s22.norm_sqr() + delta.norm_sqr();
-    let mu = (1.0 - s11.norm_sqr()) / ((s22 - delta * s11.conj()).norm() + p);
-    let mu_prime = (1.0 - s22.norm_sqr()) / ((s11 - delta * s22.conj()).norm() + p);
+    let transmission = s12 * s21;
+    let delta = s11 * s22 - transmission;
+    let p = transmission.norm();
+    let a = 1.0 - s11.norm_sqr();
+    let d = 1.0 - s22.norm_sqr();
+    // Factor the reflection terms so a unilateral device has B = a·d.
+    let b = a * d + transmission.norm_sqr() - 2.0 * (s11 * s22 * transmission.conj()).re;
+    let load = (s22 - delta * s11.conj()).norm() + p;
+    let source = (s11 - delta * s22.conj()).norm() + p;
+    let u_denominator = b - 2.0 * (s21 * s12.conj()).re;
+
+    // Near cancellation, retain the exact binary input values through the
+    // differences that determine stability, K, MAG and Mason's U.
+    let loss = f64::EPSILON.sqrt();
+    let scale = 1.0 + s11.norm_sqr() + s22.norm_sqr() + delta.norm_sqr() + 2.0 * p;
+    let sensitive = a.abs() <= loss
+        || d.abs() <= loss
+        || (a - load).abs() <= loss * scale
+        || (d - source).abs() <= loss * scale
+        || (b - 2.0 * p).abs() <= loss * scale
+        || u_denominator.abs() <= loss * scale;
+    let (mu, mu_prime, b, discriminant, u_denominator) =
+        if sensitive && s.iter().all(|v| v.is_finite()) {
+            let exact = exact_matrix(s);
+            let (x, y, z, w) = (
+                &exact[(0, 0)],
+                &exact[(0, 1)],
+                &exact[(1, 0)],
+                &exact[(1, 1)],
+            );
+            let product = y * z;
+            let determinant = x * w - &product;
+            let a = rational(1.0) - x.norm_sqr();
+            let d = rational(1.0) - w.norm_sqr();
+            let b = &a + &d - rational(1.0) + determinant.norm_sqr();
+            let discriminant = b.pow(2) - rational(4.0) * product.norm_sqr();
+            let u_denominator = &b - rational(2.0) * (z * y.conj()).re;
+            (
+                exact_mu(&a, &(w - &determinant * x.conj()), &product),
+                exact_mu(&d, &(x - &determinant * w.conj()), &product),
+                b.to_f64().unwrap_or(f64::NAN),
+                discriminant.to_f64().unwrap_or(f64::NAN),
+                u_denominator.to_f64().unwrap_or(f64::NAN),
+            )
+        } else {
+            (
+                a / load,
+                d / source,
+                b,
+                (b - 2.0 * p) * (b + 2.0 * p),
+                u_denominator,
+            )
+        };
     let unconditionally_stable = mu > 1.0;
-    // B ≥ 2P when unconditionally stable; the clamp only absorbs rounding.
-    let mag = unconditionally_stable.then(|| {
-        let root = ((b - 2.0 * p) * (b + 2.0 * p)).max(0.0).sqrt();
-        2.0 * s21.norm_sqr() / (b + root)
-    });
+    let mag = unconditionally_stable.then(|| 2.0 * s21.norm_sqr() / (b + discriminant.sqrt()));
     Ok(TwoPortFigures {
         k: b / (2.0 * p),
         delta_magnitude: delta.norm(),
@@ -347,6 +455,6 @@ pub fn two_port_figures(s: &ComplexMatrix) -> Result<TwoPortFigures, NetworkErro
         unconditionally_stable,
         msg: s21.norm() / s12.norm(),
         mag,
-        u: (s21 - s12).norm_sqr() / (b - 2.0 * (s21 * s12.conj()).re),
+        u: (s21 - s12).norm_sqr() / u_denominator,
     })
 }

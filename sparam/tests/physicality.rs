@@ -38,7 +38,7 @@ fn close(actual: f64, expected: f64) {
 fn reflection_above_one_is_reported_at_its_frequency() {
     let one = |m: f64| matrix(1, &[polar(m, 40.0)]);
     let network = sweep(&[50.0], vec![one(0.9), one(1.02), one(0.9)]);
-    let report = passivity(&network, DEFAULT_PASSIVITY_TOLERANCE);
+    let report = passivity(&network, DEFAULT_PASSIVITY_TOLERANCE).unwrap();
     assert!(!report.passive);
     assert_eq!(report.violating_samples, 1);
     let (hertz, worst) = report.worst.unwrap();
@@ -51,7 +51,7 @@ fn reflection_above_one_is_reported_at_its_frequency() {
     );
 
     let passive = sweep(&[50.0], vec![one(0.9), one(1.0), one(0.0)]);
-    let report = passivity(&passive, DEFAULT_PASSIVITY_TOLERANCE);
+    let report = passivity(&passive, DEFAULT_PASSIVITY_TOLERANCE).unwrap();
     assert!(report.passive && report.worst.is_none() && report.intervals.is_empty());
 }
 
@@ -59,7 +59,7 @@ fn reflection_above_one_is_reported_at_its_frequency() {
 fn intervals_are_runs_of_consecutive_violating_samples() {
     let one = |m: f64| matrix(1, &[c(m, 0.0)]);
     let magnitudes = [1.1, 1.3, 0.5, 1.2];
-    let report = passivity(&sweep(&[50.0], magnitudes.map(one).to_vec()), 0.0);
+    let report = passivity(&sweep(&[50.0], magnitudes.map(one).to_vec()), 0.0).unwrap();
     let runs: Vec<_> = report
         .intervals
         .iter()
@@ -75,7 +75,8 @@ fn multiport_with_bounded_entries_can_still_be_active() {
     let report = passivity(
         &sweep(&[50.0; 3], vec![s.clone()]),
         DEFAULT_PASSIVITY_TOLERANCE,
-    );
+    )
+    .unwrap();
     let (_, worst) = report.worst.unwrap();
     close(worst.sigma, 1.8);
     for wave in worst.input.iter().chain(&worst.output) {
@@ -118,6 +119,45 @@ fn singular_vectors_satisfy_their_definition_and_are_canonical() {
     close(dominant.sigma, 2.0);
     assert!((dominant.input[0] - c(1.0, 0.0)).norm() < 1e-12);
     assert!((dominant.output[1] - c(1.0, 0.0)).norm() < 1e-12);
+
+    // |9 + 40j| = 41 exactly. Scaling by 41 would round the first squared
+    // magnitude slightly below one, even with a zero eigensolver residual.
+    let repeated = matrix(2, &[c(9.0, 40.0), c(0.0, 0.0), c(0.0, 0.0), c(41.0, 0.0)]);
+    let dominant = dominant_singular(&repeated).unwrap();
+    assert_eq!(dominant.input, [c(1.0, 0.0), c(0.0, 0.0)]);
+}
+
+#[test]
+fn worst_excitation_resolves_close_but_distinct_gains() {
+    let low = 1.0000000098;
+    let high = 1.0000000102;
+    let s = matrix(2, &[c(low, 0.0), c(0.0, 0.0), c(0.0, 0.0), c(high, 0.0)]);
+    let report = passivity(
+        &sweep(&[50.0; 2], vec![s.clone()]),
+        DEFAULT_PASSIVITY_TOLERANCE,
+    )
+    .unwrap();
+    let (_, worst) = report.worst.unwrap();
+    assert_eq!(worst.input, [c(0.0, 0.0), c(1.0, 0.0)]);
+    let input = ComplexMatrix::from_column_slice(2, 1, &worst.input);
+    let gain = (s * input).norm();
+    assert!(gain > 1.0 + DEFAULT_PASSIVITY_TOLERANCE);
+    assert!((gain - worst.sigma).abs() <= f64::EPSILON * high);
+}
+
+#[test]
+fn invalid_tolerances_are_errors() {
+    let network = sweep(
+        &[50.0; 2],
+        vec![matrix(
+            2,
+            &[c(0.0, 0.0), c(0.0, 0.0), c(2.0, 0.0), c(0.0, 0.0)],
+        )],
+    );
+    for tolerance in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+        assert!(reciprocity(&network, tolerance).is_err());
+        assert!(passivity(&network, tolerance).is_err());
+    }
 }
 
 #[test]
@@ -133,6 +173,7 @@ fn reciprocity_with_equal_and_unequal_references() {
             &sweep(&[50.0, 75.0], vec![s]),
             DEFAULT_RECIPROCITY_TOLERANCE
         )
+        .unwrap()
         .reciprocal
     );
 
@@ -142,7 +183,8 @@ fn reciprocity_with_equal_and_unequal_references() {
     let report = reciprocity(
         &sweep(&[50.0, 50.0], vec![symmetric, asymmetric]),
         DEFAULT_RECIPROCITY_TOLERANCE,
-    );
+    )
+    .unwrap();
     assert!(!report.reciprocal);
     assert_eq!(report.violations.len(), 1);
     assert_eq!(report.violations[0].frequency_hz, 2e9);
@@ -241,6 +283,46 @@ fn unilateral_two_ports() {
     close(conditional.mu, 0.8);
     assert!(conditional.mu_prime < 0.0);
     assert!(!conditional.unconditionally_stable && conditional.mag.is_none());
+}
+
+#[test]
+fn marginal_bilateral_device_has_no_mag() {
+    // |S12·S21| = 37/64, so the denominator of μ is exactly one.
+    let reverse = c(0.125, 0.75);
+    let boundary = 27.0 / 64.0;
+    let figures_at = |s22| {
+        let s = matrix(2, &[c(0.0, 0.0), reverse, reverse.conj(), c(s22, 0.0)]);
+        two_port_figures(&s).unwrap()
+    };
+    let figures = figures_at(boundary);
+    assert_eq!(figures.mu, 1.0);
+    assert_eq!(figures.mu_prime, 1.0);
+    assert_eq!(figures.k, 1.0);
+    assert!(!figures.unconditionally_stable);
+    assert_eq!(figures.mag, None);
+
+    // The exact denominator moves across one even though both perturbations
+    // are too small to survive rounding that sum to f64.
+    let stable = figures_at(boundary.next_down());
+    assert!(stable.mu > 1.0 && stable.mu_prime > 1.0);
+    assert!(stable.unconditionally_stable && stable.mag.unwrap().is_finite());
+    let conditional = figures_at(boundary.next_up());
+    assert!(conditional.mu <= 1.0 && conditional.mu_prime <= 1.0);
+    assert!(!conditional.unconditionally_stable && conditional.mag.is_none());
+}
+
+#[test]
+fn nearly_lossless_unilateral_device_has_finite_gain() {
+    let r = 1.0 - 2.0_f64.powi(-28);
+    let s = matrix(2, &[c(r, 0.0), c(0.0, 0.0), c(1.0, 0.0), c(r, 0.0)]);
+    let figures = two_port_figures(&s).unwrap();
+    assert_eq!(figures.mu, 1.0 / r);
+    assert_eq!(figures.mu_prime, 1.0 / r);
+    assert!(figures.unconditionally_stable);
+    assert_eq!(figures.k, f64::INFINITY);
+    let gain = ((1.0 - r) * (1.0 + r)).powi(-2);
+    close(figures.mag.unwrap(), gain);
+    close(figures.u, gain);
 }
 
 #[test]

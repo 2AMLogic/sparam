@@ -965,7 +965,7 @@ pub fn y_to_z(admittance: &ComplexMatrix) -> Result<ComplexMatrix, NetworkError>
 type ExactComplex = Complex<BigRational>;
 type ExactMatrix = DMatrix<ExactComplex>;
 
-fn rational(value: f64) -> BigRational {
+pub(crate) fn rational(value: f64) -> BigRational {
     // All callers use validated finite data or finite scale significands.
     BigRational::from_float(value).unwrap()
 }
@@ -1007,7 +1007,7 @@ fn extreme_normalized_physical(
     false
 }
 
-fn exact_matrix(matrix: &ComplexMatrix) -> ExactMatrix {
+pub(crate) fn exact_matrix(matrix: &ComplexMatrix) -> ExactMatrix {
     matrix.map(|v| Complex::new(rational(v.re), rational(v.im)))
 }
 
@@ -1074,16 +1074,18 @@ fn exact_right_solve(
     Ok(numerator)
 }
 
+pub(crate) fn rounded_complex(value: &ExactComplex) -> Complex<f64> {
+    Complex::new(
+        value.re.to_f64().unwrap_or(f64::NAN),
+        value.im.to_f64().unwrap_or(f64::NAN),
+    )
+}
+
 fn rounded_exact(
     matrix: &ExactMatrix,
     step: ConversionStep,
 ) -> Result<ComplexMatrix, NetworkError> {
-    let result = matrix.map(|value| {
-        Complex::new(
-            value.re.to_f64().unwrap_or(f64::NAN),
-            value.im.to_f64().unwrap_or(f64::NAN),
-        )
-    });
+    let result = matrix.map(|value| rounded_complex(&value));
     if result.iter().all(|v| v.is_finite()) {
         Ok(result)
     } else {
@@ -1096,6 +1098,15 @@ fn scattering_to_physical_exact(
     references: &[f64],
     step: ConversionStep,
 ) -> Result<ComplexMatrix, NetworkError> {
+    let result = physical_rationals(scattering, references, step)?;
+    rounded_exact(&result, step)
+}
+
+fn physical_rationals(
+    scattering: &ComplexMatrix,
+    references: &[f64],
+    step: ConversionStep,
+) -> Result<ExactMatrix, NetworkError> {
     let ports = scattering.nrows();
     let waves = exact_matrix(scattering);
     let identity = exact_matrix(&ComplexMatrix::identity(ports, ports));
@@ -1118,7 +1129,38 @@ fn scattering_to_physical_exact(
             }
         }
     }
-    rounded_exact(&result, step)
+    Ok(result)
+}
+
+/// Input impedance for a balanced two-port drive.
+pub(crate) fn balanced_impedance(
+    scattering: &ComplexMatrix,
+    references: &[f64],
+) -> Result<Option<Complex<f64>>, NetworkError> {
+    // The ordinary conversion validates both inputs and detects singular Y.
+    // If the sum loses half the working precision, or Y itself overflows,
+    // contract the exact admittance with the drive before rounding.
+    match s_to_y(scattering, references) {
+        Ok(y) => {
+            let sum = y[(0, 0)] + y[(1, 1)] - y[(0, 1)] - y[(1, 0)];
+            let peak = y.iter().map(|v| v.norm()).fold(0.0, f64::max);
+            if sum.norm() > f64::EPSILON.sqrt() * peak {
+                return Ok(Some(twoport::quotient(Complex::from(4.0), sum)));
+            }
+        }
+        Err(NetworkError::NonFiniteResult { .. }) => {}
+        Err(error) => return Err(error),
+    }
+    let y = physical_rationals(
+        scattering,
+        references,
+        ConversionStep::ScatteringToAdmittance,
+    )?;
+    let sum = &y[(0, 0)] + &y[(1, 1)] - &y[(0, 1)] - &y[(1, 0)];
+    if sum.is_zero() {
+        return Ok(None);
+    }
+    Ok(Some(rounded_complex(&(sum.inv() * rational(4.0)))))
 }
 
 fn physical_to_scattering_exact(

@@ -24,8 +24,8 @@
 //! * The self-resonant frequency is the first sign change of `Im Z` from
 //!   positive (inductive) to negative (capacitive), interpolated linearly in
 //!   frequency between the two samples, or the first sample with `Im Z = 0` in
-//!   between. Its error is bounded by the grid spacing. Samples without an
-//!   impedance are stepped over.
+//!   between. An undefined impedance breaks the bracket. The search resumes
+//!   at the next inductive sample.
 //!
 //! Samples are taken in the order given, which is increasing frequency in a
 //! Touchstone file.
@@ -39,7 +39,9 @@
 
 use std::f64::consts::PI;
 
-use crate::network::{s_to_y, s_to_z, Complex, ComplexMatrix, Network, NetworkError};
+use crate::network::{
+    balanced_impedance, s_to_y, s_to_z, Complex, ComplexMatrix, Network, NetworkError,
+};
 
 /// How a two-port is driven; see the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -94,26 +96,16 @@ pub fn input_impedance(
             actual: ports,
         });
     }
-    let converted = if one_port {
-        s_to_z(scattering, references)
-    } else {
-        s_to_y(scattering, references)
+    let converted = match mode {
+        Mode::Differential => balanced_impedance(scattering, references),
+        Mode::SingleEnded if one_port => s_to_z(scattering, references).map(|z| Some(z[(0, 0)])),
+        Mode::SingleEnded => s_to_y(scattering, references).map(|y| Some(y[(0, 0)].finv())),
     };
-    let matrix = match converted {
-        Ok(matrix) => matrix,
-        Err(NetworkError::Singular { .. } | NetworkError::NonFiniteResult { .. }) => {
-            return Ok(None)
-        }
-        Err(error) => return Err(error),
-    };
-    let impedance = if one_port {
-        matrix[(0, 0)]
-    } else if mode == Mode::SingleEnded {
-        matrix[(0, 0)].finv()
-    } else {
-        (matrix[(0, 0)] + matrix[(1, 1)] - matrix[(0, 1)] - matrix[(1, 0)]).finv() * 4.0
-    };
-    Ok(impedance.is_finite().then_some(impedance))
+    match converted {
+        Ok(impedance) => Ok(impedance.filter(|z| z.is_finite())),
+        Err(NetworkError::Singular { .. } | NetworkError::NonFiniteResult { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn point(frequency_hz: f64, impedance: Option<Complex<f64>>) -> Point {
@@ -137,7 +129,11 @@ fn self_resonance(points: &[Point]) -> Option<f64> {
     let mut inductive: Option<(f64, f64)> = None;
     let mut zero = None;
     for p in points {
-        let Some(z) = p.impedance else { continue };
+        let Some(z) = p.impedance else {
+            inductive = None;
+            zero = None;
+            continue;
+        };
         if z.im > 0.0 {
             inductive = Some((p.frequency_hz, z.im));
             zero = None;

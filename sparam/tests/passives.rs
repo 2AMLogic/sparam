@@ -162,6 +162,37 @@ fn undefined_samples_do_not_discard_the_sweep() {
 }
 
 #[test]
+fn open_circuit_breaks_the_resonance_bracket() {
+    let one = |s| ComplexMatrix::from_element(1, 1, s);
+    let mut frequencies = vec![1.0, 2.0, 4.0];
+    let mut samples = vec![one(j(1.0)), one(Complex::new(1.0, 0.0)), one(j(-1.0))];
+    let resonance = |frequencies, samples| {
+        let network = sparam::network::Network::new(frequencies, vec![50.0], samples).unwrap();
+        extract(&network, Mode::SingleEnded).unwrap().srf_hz
+    };
+    assert_eq!(resonance(frequencies.clone(), samples.clone()), None);
+    frequencies.extend([6.0, 8.0]);
+    samples.extend([one(j(1.0)), one(j(-1.0))]);
+    assert_eq!(resonance(frequencies, samples), Some(7.0));
+}
+
+#[test]
+fn large_common_mode_admittance_preserves_differential_impedance() {
+    // The common-mode reflection is just above -1. The differential
+    // excitation is in the null space of S and sees the two references in series.
+    let s = ComplexMatrix::from_element(2, 2, Complex::new((-0.5_f64).next_up(), 0.0));
+    let z = sparam::passives::input_impedance(&s, &[50.0; 2], Mode::Differential).unwrap();
+    assert_eq!(z, Some(Complex::new(100.0, 0.0)));
+
+    // With 25 and 100 Ω references, the balanced incident wave is
+    // proportional to (2, -1). The same null-space argument gives 80 Ω.
+    let x = Complex::new((-0.2_f64).next_up(), 0.0);
+    let s = ComplexMatrix::from_row_slice(2, 2, &[x, 2.0 * x, 2.0 * x, 4.0 * x]);
+    let z = sparam::passives::input_impedance(&s, &[25.0, 100.0], Mode::Differential).unwrap();
+    assert_eq!(z, Some(Complex::new(80.0, 0.0)));
+}
+
+#[test]
 fn port_counts_are_checked() {
     let one = one_port(&[1e9], C);
     assert!(one.srf_hz.is_none());

@@ -265,8 +265,10 @@ fn report(options: &Options) -> Result<(Value, bool), String> {
     let network = read_file(&options.file, None)
         .map_err(|error| error.to_string())?
         .network;
-    let passivity = checks::passivity(&network, options.passivity_tolerance);
-    let reciprocity = checks::reciprocity(&network, options.reciprocity_tolerance);
+    let passivity = checks::passivity(&network, options.passivity_tolerance)
+        .map_err(|error| error.to_string())?;
+    let reciprocity = checks::reciprocity(&network, options.reciprocity_tolerance)
+        .map_err(|error| error.to_string())?;
     let failed = (options.strict_passivity && !passivity.passive)
         || (options.strict_reciprocity && !reciprocity.reciprocal);
     let mut report = json!({
