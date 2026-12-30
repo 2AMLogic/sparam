@@ -12,6 +12,45 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-29
 
+- **PR #94**: Expose Kramers-Kronig causality checking on the sparam CLI
+- **PR #93**: Support direct scattering SPICE synthesis in sparam fit
+- **PR #89**: feat: adaptive rational frequency-sweep sampler (sparam::adaptive)
+- **PR #87**: feat: extract a two-port Π model for lossy spiral inductors
+- **PR #84**: feat: extract signed coupling and power-transfer metrics for two-winding transformers
+- **PR #82**: feat: add sparam fit, Touchstone to passive SPICE
+- **PR #85**: feat: emit passive scattering models as SPICE subcircuits
+- **PR #81**: feat: repair scattering passivity with verified gain scaling
+- **PR #61**: feat: physicality checks, inductor figures and the sparam CLI
+- **PR #67**: fix: check SVD factors before rank-truncated solves
+- **PR #76**: feat: verify scattering passivity from DC to infinity
+- **PR #77**: ci: require the ngspice subcircuit check in CI
+- **PR #73**: test: share pole-residue fixture builders between passivity suites
+- **PR #72**: refactor: reuse the checked frequency grid during passivity repair
+- **PR #71**: feat: fit stable scattering S(s) models directly from S-parameters
+- **PR #70**: feat: de-embed two-port fixtures with single-line and multiline TRL
+- **PR #65**: Add phase, group delay and time-domain impulse, step and TDR analysis
+- **PR #64**: Add two-port noise correlation algebra, noise circles and noisy composition
+- **PR #58**: feat: resample networks onto a common frequency axis
+- **Issue #91** (closed): Expose Kramers-Kronig causality checking on the sparam CLI
+- **Issue #90** (closed): Support direct scattering (--formulation scattering) SPICE synthesis in sparam fit
+- **Issue #27** (closed): Add adaptive rational frequency-sweep sampler for callback-driven EM solvers
+- **Issue #28** (closed): Extract a physical two-port Π model for lossy spiral inductors
+- **Issue #29** (closed): Extract signed coupling and power-transfer metrics for two-winding transformers
+- **Issue #3** (closed): Implement Gustavsen-Semlyen rational vector fitting, passivity enforcement, and passive SPICE subcircuit synthesis
+- **Issue #13** (closed): Expose Touchstone-to-SPICE fitting with the sparam fit CLI
+- **Issue #79** (closed): Write a SPICE subcircuit from a passive scattering model
+- **Issue #78** (closed): Repair fitted scattering models that are not passive
+- **Issue #2** (closed): Add passivity, reciprocity, stability (Rollett K/mu), and spiral-inductor L/Q/SRF JSON analyzer CLI
+- **Issue #60** (closed): Check SVD uses against nalgebra returning wrong factors for rank-deficient matrices
+- **Issue #74** (closed): Verify that a fitted scattering model is passive at every frequency
+- **Issue #75** (closed): Install ngspice in CI and require the SPICE subcircuit tests to run
+- **Issue #66** (closed): Share the pole-residue fixture builders between the two passivity test suites
+- **Issue #54** (closed): Reuse the checked frequency grid during passivity repair
+- **Issue #68** (closed): Fit stable scattering S(s) models directly from S-parameters, including non-reciprocal and admittance-singular networks
+- **Issue #69** (closed): Add 2-port Thru-Reflect-Line (TRL) and Multiline TRL error-box calibration and de-embedding verified against scikit-rf
+- **Issue #63** (closed): Add unwrapped phase, group delay and band-limited time-domain impulse/step/TDR analysis, verified against scikit-rf
+- **Issue #62** (closed): Add two-port noise correlation matrix algebra, noise circles and noisy cascade composition, verified against scikit-rf
+- **Issue #50** (closed): Resample networks onto a common frequency axis
 - **PR #57**: feat: emit SPICE subcircuits for verified passive admittance models
 - **PR #52**: feat: mixed-mode conversion for any number of pairs, with inverse
 - **PR #56**: feat: read and write Touchstone 2.0 files with per-port references

@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-29T00:59:25Z (snapshot; compare against live labels)_
+_Generated: 2026-12-30T01:42:57Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -18,13 +18,13 @@ _None._
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#2**: Add passivity, reciprocity, stability (Rollett K/mu), and spiral-inductor L/Q/SRF JSON analyzer CLI
+_None._
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#50**: Resample networks onto a common frequency axis
+_None._
 
 ## Ready
 
@@ -42,7 +42,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#50**: Resample networks onto a common frequency axis
+- **#30**: Remove RF pad and lead fixtures with four two-port de-embedding methods
 
 ## PRs Awaiting Review
 
@@ -60,11 +60,14 @@ _None._
 
 Issues carrying `loom:curated`.
 
-- **#50**: Resample networks onto a common frequency axis *(curated)*
+- **#30**: Remove RF pad and lead fixtures with four two-port de-embedding methods *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#54**: Reuse the checked frequency grid during passivity repair *(hermit)*
+- **#80**: Share two-port matrix validation and construction with noise conversions *(hermit)*
+- **#86**: Reuse sorted_positions for the causality frequency permutation *(hermit)*
+- **#88**: Move owned residue matrices during rational model ordering *(hermit)*
+- **#92**: Skip refinement matrix copies for scalar right_solve calls *(hermit)*
 
 ## Epics
 
@@ -75,14 +78,14 @@ _None._
 | Bucket | Count |
 |------|-------|
 | Operator merge-risk holds | 0 |
-| Very important | 1 |
-| Important | 1 |
+| Very important | 0 |
+| Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 1 |
-| Held, no other bucket | 8 |
+| Held, no other bucket | 2 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 1 |
-| Architect / Hermit proposals | 1 |
+| Architect / Hermit proposals | 4 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
