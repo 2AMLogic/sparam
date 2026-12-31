@@ -78,10 +78,10 @@
 //!   Supplements, no. 10, 1967.
 //! * D. M. Pozar, *Microwave Engineering*, 4th ed. Wiley, 2012, ch. 10 and §12.3.
 
-use super::twoport::s_to_abcd;
+use super::twoport::{matrix2, s_to_abcd, validate_two_port};
 use super::{
-    s_to_y, s_to_z, validate_matrix, validate_references, Complex, ComplexMatrix, ConversionStep,
-    Network, NetworkError, ZERO,
+    s_to_y, s_to_z, validate_references, Complex, ComplexMatrix, ConversionStep, Network,
+    NetworkError, ZERO,
 };
 use crate::touchstone::NoisePoint;
 
@@ -118,20 +118,6 @@ fn non_finite() -> NetworkError {
         step: ConversionStep::NoiseCorrelation,
         sample: None,
     }
-}
-
-fn two_port(matrix: &ComplexMatrix) -> Result<(), NetworkError> {
-    match validate_matrix(matrix)? {
-        2 => Ok(()),
-        actual => Err(NetworkError::PortCount {
-            expected: 2,
-            actual,
-        }),
-    }
-}
-
-fn matrix2(entries: [Complex<f64>; 4]) -> ComplexMatrix {
-    ComplexMatrix::from_row_slice(2, 2, &entries)
 }
 
 fn finite(matrix: ComplexMatrix) -> Result<ComplexMatrix, NetworkError> {
@@ -251,7 +237,7 @@ fn normalized_chain(
     chain: &ComplexMatrix,
     reference: f64,
 ) -> Result<(f64, Complex<f64>, f64, f64), NetworkError> {
-    two_port(chain)?;
+    validate_two_port(chain)?;
     validate_references(&[reference], 1)?;
     let m11 = chain[(0, 0)].re / UNIT / reference;
     let m22 = chain[(1, 1)].re / UNIT * reference;
@@ -409,8 +395,8 @@ pub fn chain_to_admittance_correlation(
     chain: &ComplexMatrix,
     admittance: &ComplexMatrix,
 ) -> Result<ComplexMatrix, NetworkError> {
-    two_port(chain)?;
-    two_port(admittance)?;
+    validate_two_port(chain)?;
+    validate_two_port(admittance)?;
     let t = matrix2([-admittance[(0, 0)], ONE, -admittance[(1, 0)], ZERO]);
     congruence(&t, chain)
 }
@@ -420,8 +406,8 @@ pub fn admittance_to_chain_correlation(
     correlation: &ComplexMatrix,
     admittance: &ComplexMatrix,
 ) -> Result<ComplexMatrix, NetworkError> {
-    two_port(correlation)?;
-    two_port(admittance)?;
+    validate_two_port(correlation)?;
+    validate_two_port(admittance)?;
     let y21 = admittance[(1, 0)];
     if y21 == ZERO {
         return Err(NetworkError::Singular {
@@ -438,8 +424,8 @@ pub fn chain_to_impedance_correlation(
     chain: &ComplexMatrix,
     impedance: &ComplexMatrix,
 ) -> Result<ComplexMatrix, NetworkError> {
-    two_port(chain)?;
-    two_port(impedance)?;
+    validate_two_port(chain)?;
+    validate_two_port(impedance)?;
     let t = matrix2([ONE, -impedance[(0, 0)], ZERO, -impedance[(1, 0)]]);
     congruence(&t, chain)
 }
@@ -449,8 +435,8 @@ pub fn impedance_to_chain_correlation(
     correlation: &ComplexMatrix,
     impedance: &ComplexMatrix,
 ) -> Result<ComplexMatrix, NetworkError> {
-    two_port(correlation)?;
-    two_port(impedance)?;
+    validate_two_port(correlation)?;
+    validate_two_port(impedance)?;
     let z21 = impedance[(1, 0)];
     if z21 == ZERO {
         return Err(NetworkError::Singular {
@@ -469,8 +455,8 @@ pub fn chain_to_wave_correlation(
     scattering: &ComplexMatrix,
     references: &[f64],
 ) -> Result<ComplexMatrix, NetworkError> {
-    two_port(chain)?;
-    two_port(scattering)?;
+    validate_two_port(chain)?;
+    validate_two_port(scattering)?;
     validate_references(references, 2)?;
     let z = references[0];
     let (s11, s21) = (scattering[(0, 0)], scattering[(1, 0)]);
@@ -484,8 +470,8 @@ pub fn wave_to_chain_correlation(
     scattering: &ComplexMatrix,
     references: &[f64],
 ) -> Result<ComplexMatrix, NetworkError> {
-    two_port(correlation)?;
-    two_port(scattering)?;
+    validate_two_port(correlation)?;
+    validate_two_port(scattering)?;
     validate_references(references, 2)?;
     let (s11, s21) = (scattering[(0, 0)], scattering[(1, 0)]);
     if s21 == ZERO {
@@ -522,8 +508,8 @@ pub fn admittance_to_wave_correlation(
     scattering: &ComplexMatrix,
     references: &[f64],
 ) -> Result<ComplexMatrix, NetworkError> {
-    two_port(correlation)?;
-    two_port(scattering)?;
+    validate_two_port(correlation)?;
+    validate_two_port(scattering)?;
     validate_references(references, 2)?;
     let (root, _) = root_diagonal(references);
     let t = (ComplexMatrix::identity(2, 2) + scattering) * root * Complex::from(-0.5);
@@ -537,8 +523,8 @@ pub fn wave_to_admittance_correlation(
     scattering: &ComplexMatrix,
     references: &[f64],
 ) -> Result<ComplexMatrix, NetworkError> {
-    two_port(correlation)?;
-    two_port(scattering)?;
+    validate_two_port(correlation)?;
+    validate_two_port(scattering)?;
     let admittance = s_to_y(scattering, references)?;
     let (root, inverse) = root_diagonal(references);
     congruence(&(inverse + admittance * root), correlation)
@@ -550,8 +536,8 @@ pub fn impedance_to_wave_correlation(
     scattering: &ComplexMatrix,
     references: &[f64],
 ) -> Result<ComplexMatrix, NetworkError> {
-    two_port(correlation)?;
-    two_port(scattering)?;
+    validate_two_port(correlation)?;
+    validate_two_port(scattering)?;
     validate_references(references, 2)?;
     let (_, inverse) = root_diagonal(references);
     let t = (ComplexMatrix::identity(2, 2) - scattering) * inverse * Complex::from(0.5);
@@ -565,8 +551,8 @@ pub fn wave_to_impedance_correlation(
     scattering: &ComplexMatrix,
     references: &[f64],
 ) -> Result<ComplexMatrix, NetworkError> {
-    two_port(correlation)?;
-    two_port(scattering)?;
+    validate_two_port(correlation)?;
+    validate_two_port(scattering)?;
     let impedance = s_to_z(scattering, references)?;
     let (root, inverse) = root_diagonal(references);
     congruence(&(root + impedance * inverse), correlation)
@@ -603,7 +589,7 @@ pub fn thermal_wave_correlation(
     scattering: &ComplexMatrix,
     kelvin: f64,
 ) -> Result<ComplexMatrix, NetworkError> {
-    two_port(scattering)?;
+    validate_two_port(scattering)?;
     check_temperature(kelvin)?;
     let product = scattering * scattering.adjoint();
     let loss = finite(ComplexMatrix::identity(2, 2) - &product)?;
@@ -612,7 +598,7 @@ pub fn thermal_wave_correlation(
 }
 
 fn thermal_immittance(matrix: &ComplexMatrix, kelvin: f64) -> Result<ComplexMatrix, NetworkError> {
-    two_port(matrix)?;
+    validate_two_port(matrix)?;
     check_temperature(kelvin)?;
     let hermitian = finite(matrix + matrix.adjoint())?;
     // Siemens or ohms have no natural unit here, so scale by the matrix.

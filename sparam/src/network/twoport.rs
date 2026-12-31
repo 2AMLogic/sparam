@@ -91,7 +91,7 @@ use super::{
 
 const ONE: Complex<f64> = Complex::new(1.0, 0.0);
 
-fn validate_two_port(matrix: &ComplexMatrix) -> Result<(), NetworkError> {
+pub(super) fn validate_two_port(matrix: &ComplexMatrix) -> Result<(), NetworkError> {
     let actual = validate_matrix(matrix)?;
     if actual == 2 {
         Ok(())
@@ -131,7 +131,7 @@ fn divisor(value: Complex<f64>, step: ConversionStep) -> Result<Complex<f64>, Ne
     }
 }
 
-fn matrix2(entries: [Complex<f64>; 4]) -> ComplexMatrix {
+pub(super) fn matrix2(entries: [Complex<f64>; 4]) -> ComplexMatrix {
     ComplexMatrix::from_row_slice(2, 2, &entries)
 }
 
