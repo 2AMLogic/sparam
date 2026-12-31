@@ -113,7 +113,7 @@ impl RationalScattering {
                 });
             }
         }
-        let (poles, residues) = canonical_order(&poles, &residues)?;
+        let (poles, residues) = canonical_order(&poles, residues)?;
         Ok(Self {
             poles,
             residues,
