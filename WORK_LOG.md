@@ -10,6 +10,17 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-31
+
+- **PR #96**: Reuse sorted_positions for the causality frequency permutation
+- **PR #99**: Move owned residue matrices into canonical pole order
+- **PR #97**: refactor: reuse two-port matrix helpers in noise conversions
+- **PR #98**: Skip refinement matrix copies for scalar right_solve calls
+- **Issue #86** (closed): Reuse sorted_positions for the causality frequency permutation
+- **Issue #88** (closed): Move owned residue matrices during rational model ordering
+- **Issue #80** (closed): Share two-port matrix validation and construction with noise conversions
+- **Issue #92** (closed): Skip refinement matrix copies for scalar right_solve calls
+
 ### 2026-12-29
 
 - **PR #94**: Expose Kramers-Kronig causality checking on the sparam CLI
