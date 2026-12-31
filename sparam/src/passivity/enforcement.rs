@@ -620,7 +620,7 @@ fn linearize(
             .evaluate(frequency)
             .map(|value| value.re)
             .symmetric_eigen();
-        let order = sorted_positions(eigen.eigenvalues.as_slice());
+        let order = crate::sorted_positions(eigen.eigenvalues.as_slice());
         for &position in &order {
             let eigenvalue = eigen.eigenvalues[position];
             let vector = eigen.eigenvectors.column(position).into_owned();
@@ -661,13 +661,6 @@ fn linearize(
         }
     }
     (constraints, rows, bounds)
-}
-
-/// Positions of the values in ascending order.
-fn sorted_positions(values: &[f64]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..values.len()).collect();
-    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
-    order
 }
 
 /// `vᵀ (E_rc + E_cr) w` for the entry of unknown `index`: what a unit of the

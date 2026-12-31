@@ -357,8 +357,7 @@ pub fn kramers_kronig_residual(
     }
     let frequencies = network.frequencies();
     // `order[i]` is the input index of the `i`-th lowest frequency.
-    let mut order: Vec<usize> = (0..samples).collect();
-    order.sort_by(|&a, &b| frequencies[a].total_cmp(&frequencies[b]));
+    let order = crate::sorted_positions(frequencies);
     for pair in order.windows(2) {
         // `==` so that 0.0 and −0.0 count as equal.
         if frequencies[pair[0]] == frequencies[pair[1]] {

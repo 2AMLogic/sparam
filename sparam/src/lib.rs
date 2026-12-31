@@ -34,3 +34,22 @@ pub mod time_domain;
 pub mod touchstone;
 pub mod trl;
 pub mod vecfit;
+
+/// Positions of the values in ascending [`f64::total_cmp`] order; equal values
+/// keep their input order.
+fn sorted_positions(values: &[f64]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+    order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sorted_positions;
+
+    #[test]
+    fn sorted_positions_keeps_ties_in_order_and_splits_signed_zeros() {
+        let values = [2.0, 0.0, -1.0, 2.0, -0.0, 0.0, -0.0];
+        assert_eq!(sorted_positions(&values), [2, 4, 6, 1, 5, 0, 3]);
+    }
+}
