@@ -852,8 +852,13 @@ fn right_solve(
     let mut numerator = numerator.transpose();
     let tolerance =
         ports as f64 * f64::EPSILON * denominator.iter().map(|v| v.norm()).fold(0.0, f64::max);
-    let lu = denominator.clone().lu();
-    let rhs = numerator.clone();
+    // Only coupled refinement needs the originals after factorization.
+    let (lu, refinement) = if ports > 1 {
+        let lu = denominator.clone().lu();
+        (lu, Some((denominator, numerator.clone())))
+    } else {
+        (denominator.lu(), None)
+    };
     if lu
         .u()
         .diagonal()
@@ -865,7 +870,7 @@ fn right_solve(
     }
     // Refine in the equilibrated units. A large transmission can amplify
     // substitution error, including a small load lost in a pivot exchange.
-    if ports > 1 {
+    if let Some((denominator, rhs)) = refinement {
         let mut residual = rhs - denominator * &numerator;
         // The first solve succeeded with this factorization.
         lu.solve_mut(&mut residual);
