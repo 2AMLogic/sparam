@@ -376,7 +376,7 @@ fn is_conjugate_of(matrix: &ComplexMatrix, other: &ComplexMatrix) -> bool {
 /// and conjugate poles and returns both lists in the canonical order.
 fn canonical_order(
     poles: &[Complex<f64>],
-    residues: &[ComplexMatrix],
+    mut residues: Vec<ComplexMatrix>,
 ) -> Result<(Vec<Complex<f64>>, Vec<ComplexMatrix>), ModelError> {
     let count = poles.len();
     let mut used = vec![false; count];
@@ -423,7 +423,7 @@ fn canonical_order(
             .flat_map(|(first, second)| [first, second]),
     );
     Ok(order
-        .map(|pole| (poles[pole], residues[pole].clone()))
+        .map(|pole| (poles[pole], std::mem::take(&mut residues[pole])))
         .unzip())
 }
 
@@ -550,7 +550,7 @@ impl RationalAdmittance {
             }
         }
 
-        let (ordered_poles, ordered_residues) = canonical_order(&poles, &residues)?;
+        let (ordered_poles, ordered_residues) = canonical_order(&poles, residues)?;
         Ok(Self {
             poles: ordered_poles,
             residues: ordered_residues,
@@ -1639,6 +1639,17 @@ mod tests {
 
     fn c(re: f64, im: f64) -> Complex<f64> {
         Complex::new(re, im)
+    }
+
+    #[test]
+    fn canonical_order_moves_residue_buffers_in_stable_order() {
+        let poles = [c(-2.0, -3.0), c(-1.0, 0.0), c(-2.0, 3.0), c(-1.0, 0.0)];
+        let residues = poles.map(|pole| ComplexMatrix::from_element(1, 1, pole));
+        let expected = [1, 3, 2, 0].map(|index| residues[index].as_ptr());
+
+        let (_, ordered) = canonical_order(&poles, residues.into()).unwrap();
+        let buffers: Vec<_> = ordered.iter().map(|residue| residue.as_ptr()).collect();
+        assert_eq!(buffers, expected);
     }
 
     #[test]
