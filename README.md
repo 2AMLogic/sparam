@@ -1,10 +1,10 @@
 # sparam
 
 A from-scratch, MIT-licensed Rust library and command-line tool for N-port
-Touchstone (`.sNp`) S-parameter networks.
+Touchstone (`.sNp`, `.ts`) S-parameter networks.
 
 **Status: early library, not released.** You can read and write Touchstone 1.x
-files, convert and combine networks, fit and verify rational scattering and
+and 2.0 files, convert and combine networks, fit and verify rational scattering and
 admittance models, emit verified passive models of either kind as SPICE
 subcircuits, check sampled data for passivity, reciprocity and causality, and
 report two-port stability, inductor and transformer figures and Π-model branches as
@@ -26,8 +26,8 @@ fit-to-SPICE chain.
 | `network::noise` | Two-port noise correlation matrices, noise figure and circles, noisy cascade, series and parallel composition, passive thermal noise |
 | `network::resample` | Linear frequency resampling and a shared frequency axis for two networks |
 | `network::termination` | Port termination and reduction |
-| `network::mixed_mode` | Differential and common modes of a four-port |
-| `touchstone` | Touchstone 1.x read and write, including two-port noise data |
+| `network::mixed_mode` | Convert any number of port pairs to differential and common modes and back, keeping unpaired ports single-ended |
+| `touchstone` | Read and write Touchstone 1.x and 2.0 with per-port references and two-port noise data |
 | `vecfit` | Stable rational fits of reciprocal admittance models and reciprocal or non-reciprocal scattering models |
 | `passivity` | Continuous-frequency passivity verification and repair of fitted admittance and scattering models |
 | `causality` | Kramers-Kronig residual of sampled data |
@@ -114,14 +114,15 @@ first, as the `passives` module documentation shows.
 
 ### What does not work yet
 
-- No two-port Π-model extraction or lumped open/short de-embedding (#28, #30).
+- The library cannot yet remove lumped open/short fixtures (#30).
 - The command line's sampled checks, including `causality`, say nothing about
   frequencies between samples.
 
 ### Limits you may meet first
 
-- The reader rejects Touchstone 2.0 keywords (#8), H and G parameters, and Y or
-  Z data with unequal per-port references.
+- The reader rejects H and G parameters. For Touchstone 2.0 it requires full
+  matrices and does not support `[Mixed-Mode Order]`. For unequal per-port
+  references, use Touchstone 2.0 for Y data in siemens or Z data in ohms.
 - Reference impedances are real and positive.
 - Cascade, series and parallel composition take two-ports only. Operations
   combining two networks need exactly the same frequency list. Use
@@ -130,7 +131,9 @@ first, as the `passives` module documentation shows.
   impedance. Its reflect and line phase estimates resolve sign and phase
   ambiguities. At each frequency at least one line must have a phase delay
   distinct from the thru modulo 180°.
-- Mixed-mode conversion takes a four-port with exactly two port pairs (#49).
+- For `Network::to_mixed_mode_n`, list each port exactly once, either in a pair
+  or as a single-ended port. Both ports in a pair must have the same reference
+  impedance. Use `Network::to_single_ended` with the same lists to convert back.
 - Impulse, step and TDR responses need a uniform grid from DC, or a gap below
   it of a whole number of steps and an explicit request to extrapolate. The TDR
   profile does not de-embed multiple reflections.
@@ -226,10 +229,12 @@ checked with `ngspice` AC and transient runs, which CI requires on
 [`sparam/tests/touchstone_skrf.rs`](sparam/tests/touchstone_skrf.rs) run
 `scikit-rf` 2.3.0 as a separate process. They compare the S/Z/Y conversions,
 reference renormalization (1 to 4 ports, real references), four-port network
-connections, linear frequency resampling (3 and 4 ports), group delay,
-impulse and step responses, the rational admittance and scattering fits, two-port noise
-(renormalization, spot noise figure and cascade) and Touchstone 1.x files.
-They also compare de-embedded DUT scattering and line propagation against
+connections, mixed-mode conversion (8 and 9 ports), linear frequency resampling
+(3 and 4 ports), group delay, impulse and step responses, the rational admittance
+and scattering fits, two-port noise (renormalization, spot noise figure and
+cascade) and selected Touchstone 1.x and 2.0 files. The tests also check
+Π-model branches against admittances from `scikit-rf` and compare
+de-embedded DUT scattering and line propagation against
 `TRL` with a flush thru and `NISTMultilineTRL` with a non-zero thru. CI
 requires the checks on `ubuntu-24.04`. With Python 3.12 or later, from the
 repository root:
