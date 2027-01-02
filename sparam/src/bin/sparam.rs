@@ -1,8 +1,9 @@
 //! `sparam check`, `sparam causality`, `sparam inductor`, `sparam transformer`
 //! and `sparam pi`: deterministic, bounded JSON reports of a Touchstone file.
+//! `sparam time`: phase, group delay, impulse, step and TDR responses; see [`time`].
 //! `sparam fit`: a passive SPICE subcircuit fitted to it, with its report; see [`fit`].
-//! [`USAGE`] is the interface; [`SCHEMA_VERSION`] and that of [`fit`] change
-//! when a field is removed or changes meaning.
+//! [`USAGE`] is the interface; [`SCHEMA_VERSION`] and those of [`fit`] and
+//! [`time`] change when a field is removed or changes meaning.
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -21,6 +22,8 @@ use sparam::touchstone::read_file;
 
 #[path = "sparam/fit.rs"]
 mod fit;
+#[path = "sparam/time.rs"]
+mod time;
 
 const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_MAX_POINTS: usize = 1000;
@@ -33,6 +36,7 @@ usage: sparam check       <file.sNp> [options]
        sparam inductor    <file.s1p|file.s2p> [--mode se|diff] [options]
        sparam transformer <file.s2p> [options]
        sparam pi          <file.s2p> [options]
+       sparam time        <file.sNp> [time options]
        sparam fit         <file.sNp> -o <out.sp> --report <fit.json> [fit options]
 
 check       passivity and reciprocity of every sample; for a 2-port also
@@ -44,6 +48,8 @@ transformer L_1, L_2, R_1, R_2, M, k, n, Q_1, Q_2 and G_max of a two-winding
 pi          series L, R and shunt C, G of a two-port Pi model, the Q and
             self-resonance of each port and of the differential drive, and
             reciprocity and shunt conditioning figures
+time        unwrapped phase, group delay, impulse and step response of one
+            entry; with --tdr also the TDR impedance profile of a port
 fit         fit a model, enforce passivity and write a SPICE subcircuit
             (pins p1 .. pN ref) with a JSON report
 
@@ -75,6 +81,27 @@ on this grid under the stated bound. It does not prove the data causal. The
 subtraction samples and the highest frequency are not tested. Violations are
 listed in order of sample, row and column; worst has the largest ratio of
 |residual| to estimate, significant or not.
+
+time options:
+  --entry i,j           the entry S_ij: response port i, excitation port j
+                        [1,1 for a one-port, else 2,1]
+  --tdr PORT            also report the TDR impedance seen at PORT
+  --window NAME         frequency window of the time responses: none, hann,
+                        hamming or kaiser:BETA, BETA from 0 to 700 [hamming]
+  --dc require|extrapolate
+                        what to do if the grid starts above DC [require]
+                        extrapolate fills the gap from the lowest two samples
+                        and reports the number filled and the DC value
+  --max-points N        most entries of each list [1000]
+
+Impulse, step and TDR need a uniform grid from DC, or --dc extrapolate and a
+gap below it of a whole number of steps. On other grids time_response is null
+and time_unavailable says why; with --tdr that is an error. A response runs
+from negative to positive time. If cut, it is kept from t = 0 on, and extends
+before t = 0 only if all later samples fit. first_sample (counted from 0 over
+the whole response), first_time_s and last_time_s state the kept slice.
+impulse is the dimensionless weight of one time step, and step its cumulative
+trapezoidal sum. Phase, group delay and impedance are null where undefined.
 
 fit options:
   -o, --output FILE     the subcircuit
@@ -596,14 +623,22 @@ fn main() -> ExitCode {
             }
         };
     }
-    let options = match parse(&arguments) {
-        Ok(options) => options,
-        Err(message) => {
-            eprintln!("sparam: {message}\n\n{USAGE}");
-            return ExitCode::from(2);
+    let usage_error = |message: String| {
+        eprintln!("sparam: {message}\n\n{USAGE}");
+        ExitCode::from(2)
+    };
+    let result = if arguments.first().is_some_and(|name| name == "time") {
+        match time::parse(&arguments[1..]) {
+            Ok(options) => time::report(&options).map(|report| (report, false)),
+            Err(message) => return usage_error(message),
+        }
+    } else {
+        match parse(&arguments) {
+            Ok(options) => report(&options),
+            Err(message) => return usage_error(message),
         }
     };
-    match report(&options) {
+    match result {
         Ok((report, failed)) => print(&report.to_string(), ExitCode::from(u8::from(failed))),
         Err(message) => {
             eprintln!("sparam: {message}");
