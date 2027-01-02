@@ -15,9 +15,8 @@ JSON. `sparam fit` turns a Touchstone file into a passive SPICE subcircuit.
 ### What works
 
 The modules are library API of the [`sparam`](sparam/src/lib.rs) crate; the
-[command line](#command-line) reports the `checks`, `causality` and `passives`
-results and runs the
-fit-to-SPICE chain.
+[command line](#command-line) reports the `checks`, `causality`, `passives`
+and `time_domain` results and runs the fit-to-SPICE chain.
 
 | Module | Provides |
 |---|---|
@@ -46,6 +45,7 @@ cargo run -p sparam -- causality channel.s2p --strict
 cargo run -p sparam -- inductor spiral.s2p --mode diff
 cargo run -p sparam -- pi spiral.s2p
 cargo run -p sparam -- transformer coupled.s2p
+cargo run -p sparam -- time channel.s2p --entry 2,1 --tdr 1
 cargo run -p sparam -- fit spiral.s2p -o spiral.sp --report spiral.json
 cargo run -p sparam -- fit isolator.s2p -o isolator.sp --report isolator.json --formulation scattering
 ```
@@ -83,6 +83,22 @@ not that the data is causal: the samples stop at a finite frequency, and
 behaviour between samples is not seen. The
 [`causality` module documentation](sparam/src/causality.rs) states the method
 and these limits.
+
+`time` reports the unwrapped phase and group delay of one entry at every
+sample, and its impulse and step responses. `--entry i,j` names the response
+and excitation port, counted from 1 (default `1,1` for a one-port, else `2,1`).
+`--tdr PORT` adds the TDR impedance profile seen at that port. `--window` is
+`none`, `hann`, `hamming` (default) or `kaiser:BETA`. The time responses need a
+uniform grid from DC; `--dc extrapolate` fills a gap below the first sample that
+is a whole number of steps, and the report gives the number of samples filled
+and the DC value. On any other grid the phase and group delay are still
+reported, `time_response` is null and `time_unavailable` gives the reason; with
+`--tdr` that is an error with status 2. Each list is bounded by `--max-points`
+(default 1000). A cut time response is kept from `t = 0` on, and reaches back to
+negative times only if all later samples fit; `first_sample`, `first_time_s` and
+`last_time_s` state the slice. The
+[`time_domain` module documentation](sparam/src/time_domain.rs) defines the
+quantities and their limits.
 
 `fit` defaults to `--formulation admittance`. It requires reciprocal data,
 finite admittance at every sample, and a passive realization with non-negative
