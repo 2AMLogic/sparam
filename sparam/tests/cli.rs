@@ -1,31 +1,13 @@
 //! The `sparam` binary: its reports, bounds and exit status.
 
-use std::path::PathBuf;
-use std::process::{Command, Output};
+#[path = "common/cli.rs"]
+mod cli;
 
+use std::path::PathBuf;
+
+use cli::{fixture, report, sparam};
 use num_rational::BigRational;
 use serde_json::{json, Value};
-
-/// Writes a fixture of hertz, real/imaginary, 50 Ω data.
-fn fixture(name: &str, records: &str) -> PathBuf {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    std::fs::write(&path, format!("# Hz S RI R 50\n{records}")).unwrap();
-    path
-}
-
-fn sparam(args: &[&str], file: &PathBuf) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sparam"))
-        .args(args)
-        .arg(file)
-        .output()
-        .unwrap()
-}
-
-fn report(args: &[&str], file: &PathBuf, status: i32) -> Value {
-    let output = sparam(args, file);
-    assert_eq!(output.status.code(), Some(status), "{output:?}");
-    serde_json::from_slice(&output.stdout).unwrap()
-}
 
 /// Active and non-reciprocal at every sample.
 const AMPLIFIER: &str = "1e9 0.5 0 3 0 0.1 0 0.4 0\n2e9 0.5 0 2.5 0 0.1 0 0.4 0\n";
