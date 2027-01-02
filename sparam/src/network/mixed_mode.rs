@@ -190,19 +190,23 @@ fn single_ended_references(
 /// that make up one destination index. Two terms carry a factor `1/√2`.
 type Row = Vec<(usize, f64)>;
 
-/// The rows of `M` (modes from ports) and of `Mᵀ` (ports from modes).
-fn basis(pairs: &[PortPair], single_ended: &[usize]) -> (Vec<Row>, Vec<Row>) {
-    let paired = pairs.len();
+/// The rows of `M` (modes from ports).
+fn mode_rows(pairs: &[PortPair], single_ended: &[usize]) -> Vec<Row> {
     let mode = |sign: f64| {
         pairs
             .iter()
             .map(move |p| vec![(p.positive, 1.0), (p.negative, sign)])
     };
-    let modes: Vec<Row> = mode(-1.0)
+    mode(-1.0)
         .chain(mode(1.0))
         .chain(single_ended.iter().map(|&port| vec![(port, 1.0)]))
-        .collect();
-    let mut ports = vec![Row::new(); modes.len()];
+        .collect()
+}
+
+/// The rows of `Mᵀ` (ports from modes).
+fn port_rows(pairs: &[PortPair], single_ended: &[usize]) -> Vec<Row> {
+    let paired = pairs.len();
+    let mut ports = vec![Row::new(); 2 * paired + single_ended.len()];
     for (k, pair) in pairs.iter().enumerate() {
         ports[pair.positive] = vec![(k, 1.0), (paired + k, 1.0)];
         ports[pair.negative] = vec![(k, -1.0), (paired + k, 1.0)];
@@ -210,7 +214,7 @@ fn basis(pairs: &[PortPair], single_ended: &[usize]) -> (Vec<Row>, Vec<Row>) {
     for (k, &port) in single_ended.iter().enumerate() {
         ports[port] = vec![(2 * paired + k, 1.0)];
     }
-    (modes, ports)
+    ports
 }
 
 /// `T·S·Tᵀ` for the orthogonal `T` described by `rows`.
@@ -266,7 +270,7 @@ pub fn mixed_mode_n_s(
     let ports = validate_matrix(scattering)?;
     validate_references(references, ports)?;
     let modes = mode_references(references, pairs, single_ended)?;
-    let matrix = change_basis(scattering, &basis(pairs, single_ended).0)?;
+    let matrix = change_basis(scattering, &mode_rows(pairs, single_ended))?;
     Ok((matrix, modes))
 }
 
@@ -288,7 +292,7 @@ pub fn single_ended_s(
     let ports = validate_matrix(mixed)?;
     validate_references(mode_references, ports)?;
     let references = single_ended_references(mode_references, pairs, single_ended)?;
-    let matrix = change_basis(mixed, &basis(pairs, single_ended).1)?;
+    let matrix = change_basis(mixed, &port_rows(pairs, single_ended))?;
     Ok((matrix, references))
 }
 
@@ -315,7 +319,7 @@ impl Network {
         single_ended: &[usize],
     ) -> Result<Network, NetworkError> {
         let references = mode_references(&self.references, pairs, single_ended)?;
-        let rows = basis(pairs, single_ended).0;
+        let rows = mode_rows(pairs, single_ended);
         let samples = self.samples.convert(|scattering, sample| {
             change_basis(scattering, &rows).map_err(|error| error.at_sample(sample))
         })?;
@@ -336,7 +340,7 @@ impl Network {
         single_ended: &[usize],
     ) -> Result<Network, NetworkError> {
         let references = single_ended_references(&self.references, pairs, single_ended)?;
-        let rows = basis(pairs, single_ended).1;
+        let rows = port_rows(pairs, single_ended);
         let samples = self.samples.convert(|mixed, sample| {
             change_basis(mixed, &rows).map_err(|error| error.at_sample(sample))
         })?;
