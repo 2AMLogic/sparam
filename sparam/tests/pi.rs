@@ -1,11 +1,13 @@
 //! Π-model extraction against analytic lossy Π networks.
 
+#[path = "common/cli.rs"]
+mod cli;
 mod common;
 
 use std::f64::consts::PI;
 use std::path::PathBuf;
-use std::process::{Command, Output};
 
+use cli::{fixture, report, sparam};
 use common::c;
 use serde_json::{json, Value};
 use sparam::network::{Complex, ComplexMatrix, Network, NetworkError, YParameters};
@@ -309,27 +311,6 @@ fn a_point_limit_keeps_the_full_sweep_summaries() {
             ..full
         }
     );
-}
-
-/// Writes a fixture of hertz, real/imaginary, 50 Ω data.
-fn fixture(name: &str, records: &str) -> PathBuf {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    std::fs::write(&path, format!("# Hz S RI R 50\n{records}")).unwrap();
-    path
-}
-
-fn sparam(args: &[&str], file: &PathBuf) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sparam"))
-        .args(args)
-        .arg(file)
-        .output()
-        .unwrap()
-}
-
-fn report(args: &[&str], file: &PathBuf, status: i32) -> Value {
-    let output = sparam(args, file);
-    assert_eq!(output.status.code(), Some(status), "{output:?}");
-    serde_json::from_slice(&output.stdout).unwrap()
 }
 
 #[test]
